@@ -20,6 +20,10 @@
 # just [watch] run [args..]     - Run the application, passing the provided args to `cargo run`
 # just [watch] build [args..]   - Build the application, passing the provided args to `cargo build`
 # just [watch] sdk-test         - Build `--no-default-features` and run the JS SDK conformance suite
+# just bench-list                          - List all canonical benchmark scenario IDs
+# just bench-save <name> [flags]           - Run benchmarks and save baseline JSON under ./tmp/bench/baselines/
+# just bench-compare <base> <head> [flags] - Compare two saved baselines and render Markdown
+# just bench-profile <scenario> [--leak]   - Capture a symbolized DHAT heap profile for one scenario
 #
 # All commands, except `run` and `build` can be combined sequentially, which is especially useful when using `watch`. For example:
 # `just watch clean doc all test all` or `just watch test emulator-grpc lint emulator-grpc`
@@ -47,7 +51,7 @@ test-no-default-features target:
     set -euo pipefail
     if [ "{{ target }}" = "all" ]; then
         echo 'Running tests without default features'
-        cargo nextest run --workspace --exclude emulator-tests --no-default-features
+        cargo nextest run --workspace --exclude emulator-tests --exclude emulator-bench --no-default-features
     elif [ "{{ target }}" = "firestore-emulator" ]; then
         echo 'Running tests without default features for firestore-emulator'
         cargo nextest run --package firestore-emulator --no-default-features
@@ -81,7 +85,7 @@ fmt-check target="all":
 # Test the given crate with coverage info or the entire workspace if target is omitted
 cov target="all":
     mkdir -p ./tmp/cov
-    TMPDIR="{{ justfile_directory() }}/tmp/cov" cargo llvm-cov nextest {{ if target == "all" { "--workspace" } else { "--package " + target } }} --ignore-filename-regex '(OUT_DIR|google\.firestore\.v1\.rs|ui_assets\.rs|crates[\\/]emulator-tests[\\/])'
+    TMPDIR="{{ justfile_directory() }}/tmp/cov" cargo llvm-cov nextest {{ if target == "all" { "--workspace --exclude emulator-bench" } else { "--package " + target } }} --ignore-filename-regex '(OUT_DIR|google\.firestore\.v1\.rs|ui_assets\.rs|crates[\\/]emulator-(tests|bench)[\\/])'
 
 # Run file-scoped mutation testing with scratch artifacts isolated in ./tmp/mutants
 mutants crate file *args:
@@ -159,3 +163,30 @@ sdk-test: (build "--no-default-features") sdk-deps
 # Watch code and execute just command on change, e.g. `just watch test googleapis`
 watch *cmd:
     cargo watch --ignore test-suite --ignore tmp --ignore lcov.info --clear --shell 'just {{ cmd }}'
+
+[private]
+[positional-arguments]
+_bench-report *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export BENCH_TMP_DIR="${BENCH_TMP_DIR:-{{ justfile_directory() }}/tmp/bench}"
+    export CRITERION_HOME="${CRITERION_HOME:-${BENCH_TMP_DIR}/criterion}"
+    exec env -u RUST_LOG cargo run --quiet --no-default-features --package emulator-bench --bin bench-report -- ${@+"$@"}
+
+# List all canonical benchmark scenario IDs
+bench-list: (_bench-report "list")
+
+# Run benchmarks and save baseline JSON under ./tmp/bench/baselines/
+[positional-arguments]
+bench-save *args:
+    "{{ just_executable() }}" --justfile "{{ justfile() }}" _bench-report save "$@"
+
+# Compare two saved baselines and render Markdown
+[positional-arguments]
+bench-compare *args:
+    "{{ just_executable() }}" --justfile "{{ justfile() }}" _bench-report compare "$@"
+
+# Capture a symbolized DHAT heap profile for one scenario
+[positional-arguments]
+bench-profile *args:
+    "{{ just_executable() }}" --justfile "{{ justfile() }}" _bench-report profile "$@"

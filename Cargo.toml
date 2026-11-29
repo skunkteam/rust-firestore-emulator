@@ -33,6 +33,8 @@ base64 = { version = "0.22", default-features = false, features = ["std"] }
 bytes = "1.12"
 clap = "4.6.7"
 crc32fast = "1.5"
+criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
+dhat = "0.3"
 emulator-database = { path = "crates/emulator-database" }
 emulator-grpc = { path = "crates/emulator-grpc" }
 emulator-http = { path = "crates/emulator-http", default-features = false }
@@ -41,6 +43,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["allo
 googleapis = { path = "crates/googleapis" }
 googletest = "0.14.4"
 http = "1.5"
+http-body = "1"
 http-body-util = "0.1"
 hyper = "1"
 hyper-util = "0.1"
@@ -110,3 +113,9 @@ codegen-units = 1
 lto = "fat"
 panic = "abort"
 strip = true
+
+[profile.bench]
+codegen-units = 16
+debug = "line-tables-only"
+lto = "thin"
+strip = "none"

@@ -1,7 +1,8 @@
 test_tool = "nextest"
 test_workspace = true
 gitignore = true
-exclude_globs = ["crates/emulator-tests/**"]
+exclude_globs = ["crates/emulator-tests/**", "crates/emulator-bench/**"]
+additional_cargo_test_args = ["--exclude", "emulator-bench"]
 exclude_re = [
     'tracing::(trace|debug|info|warn|error)!',
     '#\[tracing::instrument',
