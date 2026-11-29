@@ -1,6 +1,11 @@
-import type { Firestore, Query, VectorQuery } from '@google-cloud/firestore';
+import type { DocumentReference, Firestore, Query, VectorQuery } from '@google-cloud/firestore';
 import type { EventEmitter } from 'events';
 import { connection } from './env';
+
+export interface RawTimestamp {
+    seconds?: string | number | { toString(): string };
+    nanos?: number;
+}
 
 export interface RawProtoValue {
     nullValue?: 'NULL_VALUE' | null;
@@ -9,11 +14,27 @@ export interface RawProtoValue {
     doubleValue?: number;
     stringValue?: string;
     referenceValue?: string;
-    timestampValue?: { seconds?: number | string; nanos?: number };
+    timestampValue?: RawTimestamp;
     bytesValue?: Uint8Array | string;
     geoPointValue?: { latitude?: number; longitude?: number };
     arrayValue?: { values?: RawProtoValue[] };
     mapValue?: { fields?: Record<string, RawProtoValue> };
+}
+
+export function databasePath(firestore: Firestore): string {
+    return (firestore as unknown as { formattedName: string }).formattedName;
+}
+
+export function documentPath(firestore: Firestore, ref: DocumentReference): string {
+    return `${databasePath(firestore)}/documents/${ref.path}`;
+}
+
+export function rawFieldsWithTtl(fields: Record<string, unknown>): Record<string, unknown> {
+    const ttlSeconds = Math.floor(Date.now() / 1_000) + 3_600;
+    return {
+        ...fields,
+        ttl: { timestampValue: { seconds: ttlSeconds, nanos: 0 } },
+    };
 }
 
 export interface RawDocument {

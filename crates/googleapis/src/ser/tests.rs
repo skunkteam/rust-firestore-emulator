@@ -5,6 +5,7 @@ use serde_json::json;
 use time::macros::datetime;
 
 use super::*;
+use crate::timestamp_ext::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
 
 #[gtest]
 fn roundtrip_all_11_storable_value_variants() {
@@ -1856,6 +1857,7 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::timestamp_ext::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
 
     fn arb_valid_timestamp() -> impl Strategy<Value = Timestamp> {
         (

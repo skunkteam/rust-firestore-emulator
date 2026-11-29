@@ -75,6 +75,7 @@ pub(crate) fn ensure_owns_root(expected: &RootRef, actual: &RootRef) -> Result<(
 }
 
 pub(crate) const MAX_EVENT_BACKLOG: usize = 1024;
+const MAX_AUTO_ID_RETRIES: usize = 32;
 const BIT_ENTERPRISE: u8 = 0b01;
 const BIT_OPTIMISTIC: u8 = 0b10;
 
@@ -387,6 +388,8 @@ impl FirestoreDatabase {
         Ok(result)
     }
 
+    /// Creates a document in `parent` (generating a 20-character auto-ID with bounded collision
+    /// retries when `document_id` is empty) and projects the stored result with `mask`.
     #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]
     pub async fn create_doc(
         self: &Arc<Self>,
@@ -395,9 +398,62 @@ impl FirestoreDatabase {
         fields: HashMap<String, Value>,
         mask: Option<DocumentMask>,
     ) -> Result<Document> {
-        reference::validate_document_id_segment(document_id)?;
-        let doc_ref = DocumentRef::new(parent.clone(), document_id);
+        self.create_doc_with_id_gen(
+            parent,
+            document_id,
+            fields,
+            mask,
+            reference::generate_auto_id,
+        )
+        .await
+    }
+
+    async fn create_doc_with_id_gen(
+        self: &Arc<Self>,
+        parent: &CollectionRef,
+        document_id: &str,
+        fields: HashMap<String, Value>,
+        mask: Option<DocumentMask>,
+        mut gen_id: impl FnMut() -> String,
+    ) -> Result<Document> {
+        self.ensure_owns_root(&parent.root_ref)?;
+        if !document_id.is_empty() {
+            reference::validate_document_id_segment(document_id)?;
+        }
         let projection = mask.map(Projection::try_from).transpose()?;
+        validation::validate_writable_fields(&fields)?;
+        if self.is_cleared() {
+            return Err(AbortReason::DatabaseCleared.into());
+        }
+
+        if !document_id.is_empty() {
+            let doc_ref = DocumentRef::new(parent.clone(), document_id);
+            let stored = self.try_create_doc_once(&doc_ref, fields).await?;
+            return Ok(projection.project(&stored));
+        }
+
+        for _ in 0..MAX_AUTO_ID_RETRIES {
+            let candidate_id = gen_id();
+            reference::validate_document_id_segment(&candidate_id)?;
+            let doc_ref = DocumentRef::new(parent.clone(), candidate_id);
+            match self.try_create_doc_once(&doc_ref, fields.clone()).await {
+                Ok(stored) => return Ok(projection.project(&stored)),
+                Err(GenericDatabaseError::AlreadyExists(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(GenericDatabaseError::internal(format!(
+            "failed to allocate unique document ID in {parent} after {MAX_AUTO_ID_RETRIES} \
+             attempts"
+        )))
+    }
+
+    async fn try_create_doc_once(
+        self: &Arc<Self>,
+        doc_ref: &DocumentRef,
+        fields: HashMap<String, Value>,
+    ) -> Result<Arc<StoredDocumentVersion>> {
         let (_, stored) = self
             .write_with_version(Write {
                 update_mask: None,
@@ -413,12 +469,11 @@ impl FirestoreDatabase {
                 })),
             })
             .await?;
-        let stored = stored.ok_or_else(|| {
+        stored.ok_or_else(|| {
             GenericDatabaseError::internal(format!(
                 "created document missing immediately after write: {doc_ref}"
             ))
-        })?;
-        Ok(projection.project(&stored))
+        })
     }
 
     #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]
@@ -1159,7 +1214,6 @@ mod tests {
         // 751 2-byte UTF-8 chars = 1502 bytes (exceeds 1500-byte limit despite <1500 chars).
         let over_1500_utf8 = "é".repeat(751);
         for bad_id in [
-            "",
             "a/b",
             "a/b/c",
             ".",
@@ -1209,6 +1263,180 @@ mod tests {
                 .unwrap_or_else(|e| panic!("expected valid document_id={good_id:?}, got {e:?}"));
             assert_eq!(doc.name, format!("{col}/{good_id}"));
         }
+    }
+
+    #[tokio::test]
+    async fn create_doc_assigns_auto_id_when_empty_and_retries_bounded_collisions() {
+        let project: &'static FirestoreProject =
+            Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+        let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+        let col: CollectionRef = "projects/p/databases/(default)/documents/users"
+            .parse()
+            .unwrap();
+        let sub_col: CollectionRef = "projects/p/databases/(default)/documents/users/alice/posts"
+            .parse()
+            .unwrap();
+
+        // 1. Empty document_id generates valid 20-char [A-Za-z0-9] IDs for top-level and
+        //    subcollection documents, supporting empty fields and projection masks.
+        let top_doc = db
+            .create_doc(
+                &col,
+                "",
+                HashMap::from([
+                    ("a".to_string(), Value::integer(1)),
+                    ("b".to_string(), Value::string("secret")),
+                ]),
+                Some(DocumentMask {
+                    field_paths: vec!["a".to_string()],
+                }),
+            )
+            .await
+            .unwrap();
+        let top_ref: DocumentRef = top_doc.name.parse().unwrap();
+        assert_eq!(top_ref.collection_ref, col);
+        assert_eq!(top_ref.document_id.len(), reference::AUTO_ID_LEN);
+        assert!(
+            top_ref
+                .document_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric())
+        );
+        assert_eq!(top_doc.fields.len(), 1);
+        assert_eq!(top_doc.fields["a"].as_integer(), Some(1));
+        let persisted = db
+            .get_doc(&top_ref, ReadConsistency::Default)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.fields["b"].as_string(), Some("secret"));
+
+        let sub_doc = db
+            .create_doc(&sub_col, "", HashMap::new(), None)
+            .await
+            .unwrap();
+        let sub_ref: DocumentRef = sub_doc.name.parse().unwrap();
+        assert_eq!(sub_ref.collection_ref, sub_col);
+        assert_eq!(sub_ref.document_id.len(), reference::AUTO_ID_LEN);
+        assert!(sub_doc.fields.is_empty());
+
+        // 2. Deterministic collision-retry: colliding generated IDs are skipped until a free ID is
+        //    found.
+        db.create_doc(
+            &col,
+            "collide1",
+            HashMap::from([("keep".to_string(), Value::integer(10))]),
+            None,
+        )
+        .await
+        .unwrap();
+        db.create_doc(
+            &col,
+            "collide2",
+            HashMap::from([("keep".to_string(), Value::integer(20))]),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut candidates = ["collide1", "collide2", "freshAutoId1234567890"].into_iter();
+        let retried = db
+            .create_doc_with_id_gen(
+                &col,
+                "",
+                HashMap::from([("keep".to_string(), Value::integer(30))]),
+                None,
+                || candidates.next().expect("unused candidate").to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.name, format!("{col}/freshAutoId1234567890"));
+        assert_eq!(
+            db.get_doc(
+                &format!("{col}/collide1").parse().unwrap(),
+                ReadConsistency::Default
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .fields["keep"]
+                .as_integer(),
+            Some(10)
+        );
+
+        // 3. Explicit non-empty document_id NEVER retries on AlreadyExists.
+        let mut explicit_gen_calls = 0usize;
+        let explicit_err = db
+            .create_doc_with_id_gen(&col, "collide1", HashMap::new(), None, || {
+                explicit_gen_calls += 1;
+                "should_not_be_called".to_string()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(explicit_err.grpc_code(), tonic::Code::AlreadyExists);
+        assert_eq!(explicit_gen_calls, 0);
+
+        // 4. Upfront validation (foreign root, invalid mask, invalid fields) fails BEFORE gen_id.
+        let foreign_col: CollectionRef = "projects/other/databases/(default)/documents/users"
+            .parse()
+            .unwrap();
+        let mut gen_calls = 0usize;
+        let foreign_err = db
+            .create_doc_with_id_gen(&foreign_col, "", HashMap::new(), None, || {
+                gen_calls += 1;
+                "unused".to_string()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(foreign_err.grpc_code(), tonic::Code::InvalidArgument);
+        assert_eq!(gen_calls, 0);
+
+        let mask_err = db
+            .create_doc_with_id_gen(
+                &col,
+                "",
+                HashMap::new(),
+                Some(DocumentMask {
+                    field_paths: vec!["".to_string()],
+                }),
+                || {
+                    gen_calls += 1;
+                    "unused".to_string()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mask_err.grpc_code(), tonic::Code::InvalidArgument);
+        assert_eq!(gen_calls, 0);
+
+        let field_err = db
+            .create_doc_with_id_gen(
+                &col,
+                "",
+                HashMap::from([("__reserved__".to_string(), Value::integer(1))]),
+                None,
+                || {
+                    gen_calls += 1;
+                    "unused".to_string()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(field_err.grpc_code(), tonic::Code::InvalidArgument);
+        assert_eq!(gen_calls, 0);
+
+        // 5. Bounded retry exhaustion: never loops forever when every generated ID collides.
+        let mut exhausted_calls = 0usize;
+        let exhausted_err = db
+            .create_doc_with_id_gen(&col, "", HashMap::new(), None, || {
+                exhausted_calls += 1;
+                "collide1".to_string()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(exhausted_err.grpc_code(), tonic::Code::Internal);
+        assert_eq!(exhausted_calls, MAX_AUTO_ID_RETRIES);
     }
 
     #[tokio::test]

@@ -1,33 +1,18 @@
 import { DocumentReference, FieldPath, FieldValue, Timestamp } from '@google-cloud/firestore';
 import {
-    RawDocument,
-    RawProtoValue,
     callRawUnaryRpc,
+    connection,
+    databasePath,
+    documentPath,
     editions,
     expectRpcCode,
     notImplementedInJava,
     notImplementedInRust,
+    rawFieldsWithTtl,
+    type RawTimestamp,
     readData,
     writeData,
 } from './utils';
-
-const ONE_HOUR_MS = 60 * 60 * 1_000;
-
-interface RawCommitRequest {
-    database: string;
-    writes: Array<{
-        update: RawDocument;
-        updateTransforms?: Array<{
-            fieldPath: string;
-            appendMissingElements?: { values: RawProtoValue[] };
-        }>;
-    }>;
-}
-
-function rawTtlValue(): RawProtoValue {
-    const ttl = Timestamp.fromMillis(Date.now() + ONE_HOUR_MS);
-    return { timestampValue: { seconds: ttl.seconds, nanos: ttl.nanoseconds } };
-}
 
 describe.each(editions)('$description', fs => {
     let docRef: DocumentReference;
@@ -349,119 +334,244 @@ describe.each(editions)('$description', fs => {
         });
 
         describe('timestampValue bounds', () => {
-            type RawTimestampValue = NonNullable<RawProtoValue['timestampValue']>;
-
-            async function commitRawWrite(write: RawCommitRequest['writes'][number], label: string): Promise<void> {
-                const database = (fs.firestore as unknown as { formattedName: string }).formattedName;
-                const req: RawCommitRequest = {
-                    database,
-                    writes: [write],
-                };
-                await callRawUnaryRpc<RawCommitRequest>(fs.firestore, 'commit', req, label);
+            interface RawTimestampDoc {
+                fields?: Record<string, { timestampValue?: RawTimestamp }>;
             }
 
-            async function commitTimestamp(ref: DocumentReference, timestampValue: RawTimestampValue, label: string): Promise<void> {
-                const database = (fs.firestore as unknown as { formattedName: string }).formattedName;
-                await commitRawWrite(
-                    {
-                        update: {
-                            name: `${database}/documents/${ref.path}`,
-                            fields: {
-                                ts: { timestampValue },
-                                ttl: rawTtlValue(),
+            test('accepts Proto3 boundary timestamps via raw Commit and UpdateDocument', async () => {
+                const minRaw = { timestampValue: { seconds: '-62135596800', nanos: 0 } };
+                const preEpochRaw = { timestampValue: { seconds: '-1', nanos: 500_000_000 } };
+                const maxMicroRaw = { timestampValue: { seconds: '253402300799', nanos: 999_999_000 } };
+                const maxNanoRaw = { timestampValue: { seconds: '253402300799', nanos: 999_999_999 } };
+
+                // Cloud Firestore truncates sub-microsecond nanoseconds toward zero to microseconds on
+                // storage; non-Cloud targets (Rust and Java emulators) preserve full nanosecond
+                // precision.
+                const expectedMaxNanoNanos = connection === 'CLOUD FIRESTORE' ? 999_999_000 : 999_999_999;
+
+                const commitRef = fs.collection.doc();
+                await callRawUnaryRpc(fs.firestore, 'commit', {
+                    database: databasePath(fs.firestore),
+                    writes: [
+                        {
+                            update: {
+                                name: documentPath(fs.firestore, commitRef),
+                                fields: rawFieldsWithTtl({
+                                    min: minRaw,
+                                    preEpoch: preEpochRaw,
+                                    maxMicro: maxMicroRaw,
+                                    nested: { mapValue: { fields: { min: minRaw, maxMicro: maxMicroRaw } } },
+                                    arr: { arrayValue: { values: [minRaw, preEpochRaw] } },
+                                }),
                             },
+                            updateTransforms: [
+                                {
+                                    fieldPath: 'arr',
+                                    appendMissingElements: { values: [maxMicroRaw] },
+                                },
+                            ],
                         },
+                    ],
+                });
+
+                const expectedMin = new Timestamp(-62_135_596_800, 0);
+                const expectedPreEpoch = new Timestamp(-1, 500_000_000);
+                const expectedMaxMicro = new Timestamp(253_402_300_799, 999_999_000);
+                expect(await getDoc(commitRef)).toEqual({
+                    min: expectedMin,
+                    preEpoch: expectedPreEpoch,
+                    maxMicro: expectedMaxMicro,
+                    nested: { min: expectedMin, maxMicro: expectedMaxMicro },
+                    arr: [expectedMin, expectedPreEpoch, expectedMaxMicro],
+                });
+
+                const updateRef = fs.collection.doc();
+                const updatedRaw = await callRawUnaryRpc<Record<string, unknown>, RawTimestampDoc>(fs.firestore, 'updateDocument', {
+                    document: {
+                        name: documentPath(fs.firestore, updateRef),
+                        fields: rawFieldsWithTtl({
+                            min: minRaw,
+                            maxMicro: maxMicroRaw,
+                            maxNano: maxNanoRaw,
+                            nested: { mapValue: { fields: { maxNano: maxNanoRaw } } },
+                            arr: { arrayValue: { values: [minRaw, maxNanoRaw] } },
+                        }),
                     },
-                    label,
-                );
-            }
+                });
+                const wireMaxNano = updatedRaw.fields?.maxNano?.timestampValue;
+                expect(Number(wireMaxNano?.seconds)).toBe(253_402_300_799);
+                expect(wireMaxNano?.nanos ?? 0).toBe(expectedMaxNanoNanos);
 
-            test.each([
-                { label: 'minimum boundary (0001-01-01T00:00:00Z)', seconds: -62_135_596_800, nanos: 0 },
-                { label: 'maximum microsecond boundary (9999-12-31T23:59:59.999999Z)', seconds: 253_402_300_799, nanos: 999_999_000 },
-            ])('accepts $label', async ({ label, seconds, nanos }) => {
-                await commitTimestamp(docRef, { seconds, nanos }, `ts-valid-${label}`);
-                expect(await getDoc(docRef)).toEqual({ ts: new Timestamp(seconds, nanos) });
-            });
-
-            test('accepts maximum nanosecond boundary (9999-12-31T23:59:59.999999999Z)', async () => {
-                await commitTimestamp(docRef, { seconds: 253_402_300_799, nanos: 999_999_999 }, 'ts-valid-maximum-nanosecond-boundary');
-                const snap = await docRef.get();
-                expect(snap.exists).toBeTrue();
-                const { ts } = readData<{ ts: Timestamp }>(snap.data());
-                expect(ts).toBeInstanceOf(Timestamp);
-                expect(ts.seconds).toBe(253_402_300_799);
-                expect(ts.nanoseconds).toBeGreaterThanOrEqual(999_999_000);
-                expect(ts.nanoseconds).toBeLessThanOrEqual(999_999_999);
+                const expectedMaxNano = new Timestamp(253_402_300_799, expectedMaxNanoNanos);
+                expect(await getDoc(updateRef)).toEqual({
+                    min: expectedMin,
+                    maxMicro: expectedMaxMicro,
+                    maxNano: expectedMaxNano,
+                    nested: { maxNano: expectedMaxNano },
+                    arr: [expectedMin, expectedMaxNano],
+                });
             });
 
             notImplementedInRust ||
                 test('truncates sub-microsecond nanoseconds to microsecond precision on write', async () => {
-                    await commitTimestamp(docRef, { seconds: 253_402_300_799, nanos: 999_999_999 }, 'ts-truncate-submicrosecond');
+                    await callRawUnaryRpc(fs.firestore, 'commit', {
+                        database: databasePath(fs.firestore),
+                        writes: [
+                            {
+                                update: {
+                                    name: documentPath(fs.firestore, docRef),
+                                    fields: rawFieldsWithTtl({ ts: { timestampValue: { seconds: '253402300799', nanos: 999_999_999 } } }),
+                                },
+                            },
+                        ],
+                    });
                     expect(await getDoc(docRef)).toEqual({ ts: new Timestamp(253_402_300_799, 999_999_000) });
                 });
 
-            const invalidTimestamps = [
-                { label: 'seconds below minimum (-62135596801)', seconds: -62_135_596_801, nanos: 0 },
-                { label: 'seconds above maximum (253402300800)', seconds: 253_402_300_800, nanos: 0 },
-                { label: 'negative nanos (-1)', seconds: 0, nanos: -1 },
-                { label: 'nanos equal to 1_000_000_000', seconds: 0, nanos: 1_000_000_000 },
-            ] as const;
+            test('rejects out-of-range TimestampValue seconds and nanos across Commit, UpdateDocument, CreateDocument, containers, masked-out fields, and transforms', async () => {
+                const badRef = fs.collection.doc();
+                const badPath = documentPath(fs.firestore, badRef);
+                const db = databasePath(fs.firestore);
+                const createParent = fs.collection.parent ? documentPath(fs.firestore, fs.collection.parent) : `${db}/documents`;
 
-            test.each(invalidTimestamps)('rejects $label with 3 INVALID_ARGUMENT', async ({ label, seconds, nanos }) => {
-                await expectRpcCode(() => commitTimestamp(docRef, { seconds, nanos }, `ts-invalid-${label}`), 3, label);
-            });
+                const invalidTimestamps = [
+                    ['min-seconds-underflow', { seconds: '-62135596801', nanos: 0 }],
+                    ['max-seconds-overflow', { seconds: '253402300800', nanos: 0 }],
+                    ['i64-min-seconds', { seconds: '-9223372036854775808', nanos: 0 }],
+                    ['i64-max-seconds', { seconds: '9223372036854775807', nanos: 0 }],
+                    ['neg-nanos', { seconds: '0', nanos: -1 }],
+                    ['overflow-nanos', { seconds: '0', nanos: 1_000_000_000 }],
+                    ['min-secs-neg-nanos', { seconds: '-62135596800', nanos: -1 }],
+                    ['max-secs-overflow-nanos', { seconds: '253402300799', nanos: 1_000_000_000 }],
+                    ['i32-min-nanos', { seconds: '1700000000', nanos: -2_147_483_648 }],
+                    ['i32-max-nanos', { seconds: '1700000000', nanos: 2_147_483_647 }],
+                ] as const;
 
-            describe.each([
-                {
-                    container: 'nested mapValue',
-                    buildWrite: (name: string, timestampValue: RawTimestampValue): RawCommitRequest['writes'][number] => ({
-                        update: {
-                            name,
-                            fields: {
-                                nested: { mapValue: { fields: { ts: { timestampValue } } } },
-                                ttl: rawTtlValue(),
-                            },
-                        },
+                const representativeInvalid = [
+                    ['bad-seconds-low', { seconds: '-62135596801', nanos: 0 }],
+                    ['bad-seconds-high', { seconds: '253402300800', nanos: 0 }],
+                    ['bad-nanos-neg', { seconds: '0', nanos: -1 }],
+                    ['bad-nanos-overflow', { seconds: '0', nanos: 1_000_000_000 }],
+                ] as const;
+
+                await Promise.all([
+                    ...invalidTimestamps.map(([label, ts]) =>
+                        expectRpcCode(
+                            () =>
+                                callRawUnaryRpc(fs.firestore, 'commit', {
+                                    database: db,
+                                    writes: [{ update: { name: badPath, fields: rawFieldsWithTtl({ ts: { timestampValue: ts } }) } }],
+                                }),
+                            3,
+                            `commit-top-${label}`,
+                        ),
+                    ),
+                    ...representativeInvalid.flatMap(([label, ts]) => {
+                        const badVal = { timestampValue: ts };
+                        return [
+                            expectRpcCode(
+                                () =>
+                                    callRawUnaryRpc(fs.firestore, 'updateDocument', {
+                                        document: { name: badPath, fields: rawFieldsWithTtl({ ts: badVal }) },
+                                    }),
+                                3,
+                                `updateDocument-top-${label}`,
+                            ),
+                            expectRpcCode(
+                                () =>
+                                    callRawUnaryRpc(fs.firestore, 'createDocument', {
+                                        parent: createParent,
+                                        collectionId: fs.collection.id,
+                                        documentId: badRef.id,
+                                        document: { fields: rawFieldsWithTtl({ ts: badVal }) },
+                                    }),
+                                3,
+                                `createDocument-top-${label}`,
+                            ),
+                            expectRpcCode(
+                                () =>
+                                    callRawUnaryRpc(fs.firestore, 'commit', {
+                                        database: db,
+                                        writes: [
+                                            {
+                                                update: {
+                                                    name: badPath,
+                                                    fields: rawFieldsWithTtl({ nested: { mapValue: { fields: { ts: badVal } } } }),
+                                                },
+                                            },
+                                        ],
+                                    }),
+                                3,
+                                `commit-map-${label}`,
+                            ),
+                            expectRpcCode(
+                                () =>
+                                    callRawUnaryRpc(fs.firestore, 'commit', {
+                                        database: db,
+                                        writes: [
+                                            {
+                                                update: {
+                                                    name: badPath,
+                                                    fields: rawFieldsWithTtl({ arr: { arrayValue: { values: [badVal] } } }),
+                                                },
+                                            },
+                                        ],
+                                    }),
+                                3,
+                                `commit-array-${label}`,
+                            ),
+                            expectRpcCode(
+                                () =>
+                                    callRawUnaryRpc(fs.firestore, 'commit', {
+                                        database: db,
+                                        writes: [
+                                            {
+                                                update: { name: badPath, fields: rawFieldsWithTtl({}) },
+                                                updateMask: { fieldPaths: ['ttl'] },
+                                                updateTransforms: [{ fieldPath: 'arr', appendMissingElements: { values: [badVal] } }],
+                                            },
+                                        ],
+                                    }),
+                                3,
+                                `commit-appendMissing-${label}`,
+                            ),
+                            expectRpcCode(
+                                () =>
+                                    callRawUnaryRpc(fs.firestore, 'commit', {
+                                        database: db,
+                                        writes: [
+                                            {
+                                                update: { name: badPath, fields: rawFieldsWithTtl({}) },
+                                                updateMask: { fieldPaths: ['ttl'] },
+                                                updateTransforms: [{ fieldPath: 'arr', removeAllFromArray: { values: [badVal] } }],
+                                            },
+                                        ],
+                                    }),
+                                3,
+                                `commit-removeAll-${label}`,
+                            ),
+                            expectRpcCode(
+                                () =>
+                                    callRawUnaryRpc(fs.firestore, 'commit', {
+                                        database: db,
+                                        writes: [
+                                            {
+                                                update: {
+                                                    name: badPath,
+                                                    fields: rawFieldsWithTtl({ ok: { integerValue: '1' }, bad: badVal }),
+                                                },
+                                                updateMask: { fieldPaths: ['ok', 'ttl'] },
+                                            },
+                                        ],
+                                    }),
+                                3,
+                                `commit-masked-out-${label}`,
+                            ),
+                        ];
                     }),
-                },
-                {
-                    container: 'arrayValue',
-                    buildWrite: (name: string, timestampValue: RawTimestampValue): RawCommitRequest['writes'][number] => ({
-                        update: {
-                            name,
-                            fields: {
-                                list: { arrayValue: { values: [{ timestampValue }] } },
-                                ttl: rawTtlValue(),
-                            },
-                        },
-                    }),
-                },
-                {
-                    container: 'appendMissingElements transform',
-                    buildWrite: (name: string, timestampValue: RawTimestampValue): RawCommitRequest['writes'][number] => ({
-                        update: {
-                            name,
-                            fields: { ttl: rawTtlValue() },
-                        },
-                        updateTransforms: [
-                            {
-                                fieldPath: 'arr',
-                                appendMissingElements: { values: [{ timestampValue }] },
-                            },
-                        ],
-                    }),
-                },
-            ])('inside $container', ({ container, buildWrite }) => {
-                test.each(invalidTimestamps)('rejects $label with 3 INVALID_ARGUMENT', async ({ label, seconds, nanos }) => {
-                    const database = (fs.firestore as unknown as { formattedName: string }).formattedName;
-                    const name = `${database}/documents/${docRef.path}`;
-                    await expectRpcCode(
-                        () => commitRawWrite(buildWrite(name, { seconds, nanos }), `ts-invalid-${container}-${label}`),
-                        3,
-                        `${container}: ${label}`,
-                    );
-                });
+                ]);
+
+                expect((await badRef.get()).exists).toBeFalse();
             });
         });
     });

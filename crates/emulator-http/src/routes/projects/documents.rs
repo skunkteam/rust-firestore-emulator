@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json,
@@ -12,11 +12,14 @@ use emulator_database::{
     read_consistency::ReadConsistency,
     reference::{CollectionRef, DocumentRef, Ref},
 };
-use googleapis::google::firestore::v1::{
-    AggregationResult, Document, ListCollectionIdsRequest, ListCollectionIdsResponse,
-    ListDocumentsResponse, RunAggregationQueryRequest, RunAggregationQueryResponse,
-    RunQueryRequest, RunQueryResponse, run_aggregation_query_request, run_query_request,
-    structured_aggregation_query,
+use googleapis::google::{
+    firestore::v1::{
+        AggregationResult, ListCollectionIdsRequest, ListCollectionIdsResponse,
+        ListDocumentsResponse, RunAggregationQueryRequest, RunAggregationQueryResponse,
+        RunQueryRequest, RunQueryResponse, Value, run_aggregation_query_request, run_query_request,
+        structured_aggregation_query,
+    },
+    protobuf::Timestamp,
 };
 use serde_json::json;
 use tracing::{Level, Span, instrument};
@@ -134,6 +137,34 @@ async fn handle_list_documents(
     .into_response())
 }
 
+/// Strict local ProtoJSON request body for `CreateDocument` and `UpdateDocument`.
+///
+/// Enforces `deny_unknown_fields` here rather than on `googleapis::google::firestore::v1::Document`
+/// (which remains lenient for response/internal decoding), matching Cloud Firestore's
+/// `400 INVALID_ARGUMENT` on unknown JSON fields while accepting and ignoring server-assigned
+/// `createTime` / `updateTime`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct DocumentWriteBody {
+    name: Option<String>,
+    fields: Option<HashMap<String, Value>>,
+    create_time: Option<Timestamp>,
+    update_time: Option<Timestamp>,
+}
+
+fn parse_document_write_body(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(String, HashMap<String, Value>)> {
+    let DocumentWriteBody {
+        name,
+        fields,
+        create_time: _,
+        update_time: _,
+    } = parse_json_body(headers, body)?;
+    Ok((name.unwrap_or_default(), fields.unwrap_or_default()))
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(collection = %col_ref), err(level = Level::DEBUG))]
 async fn handle_create_document(
     db: &Arc<FirestoreDatabase>,
@@ -142,8 +173,8 @@ async fn handle_create_document(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response> {
-    let doc: Document = parse_json_body(headers, body)?;
-    if !doc.name.is_empty() {
+    let (name, fields) = parse_document_write_body(headers, body)?;
+    if !name.is_empty() {
         return Err(RestError::bad_request(
             "document.name must not be set on CreateDocument",
         ));
@@ -153,7 +184,7 @@ async fn handle_create_document(
     if doc_id.contains('/') {
         return Err(RestError::bad_request("documentId cannot contain '/'"));
     }
-    let created = db.create_doc(&col_ref, doc_id, doc.fields, mask).await?;
+    let created = db.create_doc(&col_ref, doc_id, fields, mask).await?;
     Ok(Json(created).into_response())
 }
 
@@ -165,8 +196,8 @@ async fn handle_update_document(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response> {
-    let doc: Document = parse_json_body(headers, body)?;
-    if !doc.name.is_empty() && doc.name != doc_ref.to_string() {
+    let (name, fields) = parse_document_write_body(headers, body)?;
+    if !name.is_empty() && name != doc_ref.to_string() {
         return Err(RestError::bad_request(
             "document.name does not match target URL path",
         ));
@@ -175,7 +206,7 @@ async fn handle_update_document(
     let update_mask = params.update_mask();
     let mask = params.mask();
     let updated = db
-        .update_doc(&doc_ref, doc.fields, update_mask, current_document, mask)
+        .update_doc(&doc_ref, fields, update_mask, current_document, mask)
         .await?;
     Ok(Json(updated).into_response())
 }
@@ -414,4 +445,209 @@ fn parse_root_phase2_verb_path(raw_path: &str) -> Result<Option<(String, String,
     let project_id = percent_decode_path_segment(raw_proj)?;
     let database_id = percent_decode_path_segment(raw_db)?;
     Ok(Some((project_id, database_id, verb)))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::to_bytes,
+        http::{HeaderMap, HeaderValue, StatusCode, header},
+    };
+    use emulator_database::{FirestoreConfig, FirestoreProject, read_consistency::ReadConsistency};
+    use googleapis::google::firestore::v1::Document;
+    use googletest::prelude::*;
+
+    use super::*;
+
+    fn json_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn handle_create_document_assigns_auto_id_when_omitted_or_empty() {
+        let project: &'static FirestoreProject =
+            Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+        let root = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+        let top_col: CollectionRef = "projects/p/databases/(default)/documents/items"
+            .parse()
+            .unwrap();
+        let sub_col: CollectionRef = "projects/p/databases/(default)/documents/items/parent/\
+                                      children"
+            .parse()
+            .unwrap();
+
+        for query in [None, Some("documentId="), Some("document_id=")] {
+            let params = DocumentQueryParams::parse(query).unwrap();
+            let resp = handle_create_document(
+                &db,
+                top_col.clone(),
+                params,
+                &json_headers(),
+                br#"{"fields":{"a":{"integerValue":"7"},"b":{"stringValue":"x"}}}"#,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let created: Document = serde_json::from_slice(&bytes).unwrap();
+            let doc_ref: DocumentRef = created.name.parse().unwrap();
+            assert_eq!(doc_ref.collection_ref, top_col);
+            assert_eq!(doc_ref.document_id.len(), 20);
+            assert!(
+                doc_ref
+                    .document_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric())
+            );
+            assert_eq!(created.fields["a"].as_integer(), Some(7));
+            assert!(
+                db.get_doc(&doc_ref, ReadConsistency::Default)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        let sub_params = DocumentQueryParams::parse(Some("mask.fieldPaths=keep")).unwrap();
+        let sub_resp = handle_create_document(
+            &db,
+            sub_col.clone(),
+            sub_params,
+            &json_headers(),
+            br#"{"fields":{"keep":{"booleanValue":true},"hide":{"integerValue":"9"}}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::OK);
+        let sub_bytes = to_bytes(sub_resp.into_body(), usize::MAX).await.unwrap();
+        let sub_doc: Document = serde_json::from_slice(&sub_bytes).unwrap();
+        let sub_ref: DocumentRef = sub_doc.name.parse().unwrap();
+        assert_eq!(sub_ref.collection_ref, sub_col);
+        assert_eq!(sub_doc.fields.len(), 1);
+        assert_eq!(sub_doc.fields["keep"].as_boolean(), Some(true));
+
+        let empty_resp = handle_create_document(
+            &db,
+            top_col,
+            DocumentQueryParams::parse(None).unwrap(),
+            &json_headers(),
+            br#"{}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn handle_create_document_rejects_invalid_explicit_ids_and_non_empty_name() {
+        let project: &'static FirestoreProject =
+            Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+        let root = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+        let top_col: CollectionRef = "projects/p/databases/(default)/documents/items"
+            .parse()
+            .unwrap();
+
+        let too_long = "x".repeat(1501);
+        for bad_id in [".", "..", "__reserved__", "a/b", "a%2Fb", too_long.as_str()] {
+            let query = format!("documentId={bad_id}");
+            let params = DocumentQueryParams::parse(Some(&query)).unwrap();
+            let err = handle_create_document(
+                &db,
+                top_col.clone(),
+                params,
+                &json_headers(),
+                br#"{"fields":{}}"#,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+
+        let name_err = handle_create_document(
+            &db,
+            top_col.clone(),
+            DocumentQueryParams::parse(None).unwrap(),
+            &json_headers(),
+            br#"{"name":"projects/p/databases/(default)/documents/items/fixed","fields":{}}"#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(name_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+        let unknown_err = handle_create_document(
+            &db,
+            top_col,
+            DocumentQueryParams::parse(None).unwrap(),
+            &json_headers(),
+            br#"{"structuredQuery":{}}"#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unknown_err.into_response().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn handle_update_document_validates_document_name_and_unknown_fields() {
+        let project: &'static FirestoreProject =
+            Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+        let root = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+        let doc_ref: DocumentRef = "projects/p/databases/(default)/documents/items/doc1"
+            .parse()
+            .unwrap();
+
+        let matching_body =
+            format!(r#"{{"name":"{doc_ref}","fields":{{"a":{{"integerValue":"1"}}}}}}"#);
+        let ok_resp = handle_update_document(
+            &db,
+            doc_ref.clone(),
+            DocumentQueryParams::parse(None).unwrap(),
+            &json_headers(),
+            matching_body.as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let mismatched_err = handle_update_document(
+            &db,
+            doc_ref.clone(),
+            DocumentQueryParams::parse(None).unwrap(),
+            &json_headers(),
+            br#"{"name":"projects/p/databases/(default)/documents/items/other","fields":{}}"#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            mismatched_err.into_response().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let unknown_err = handle_update_document(
+            &db,
+            doc_ref,
+            DocumentQueryParams::parse(None).unwrap(),
+            &json_headers(),
+            br#"{"structuredQuery":{}}"#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unknown_err.into_response().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

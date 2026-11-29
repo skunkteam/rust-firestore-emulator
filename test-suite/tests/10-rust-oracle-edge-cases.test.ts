@@ -1,14 +1,9 @@
 import { DocumentReference, Firestore, Timestamp } from '@google-cloud/firestore';
 import { setTimeout as time } from 'timers/promises';
-import { callRawUnaryRpc, editions, readData, writeData } from './utils';
+import { callRawUnaryRpc, databasePath, documentPath, editions, rawFieldsWithTtl, type RawTimestamp, readData, writeData } from './utils';
 
 interface BeginTransactionResponse {
     transaction: Uint8Array;
-}
-
-interface RawTimestamp {
-    seconds?: string | number | { toString(): string };
-    nanos?: number;
 }
 
 interface RawCommitResponse {
@@ -24,22 +19,6 @@ function timestampToNs(ts: RawTimestamp | undefined): bigint {
     const secs = ts?.seconds ?? 0;
     const secsBig = typeof secs === 'string' || typeof secs === 'number' ? BigInt(secs) : BigInt(secs.toString());
     return secsBig * 1_000_000_000n + BigInt(ts?.nanos ?? 0);
-}
-
-function databasePath(firestore: Firestore): string {
-    return (firestore as unknown as { formattedName: string }).formattedName;
-}
-
-function documentPath(firestore: Firestore, ref: DocumentReference): string {
-    return `${databasePath(firestore)}/documents/${ref.path}`;
-}
-
-function rawFieldsWithTtl(fields: Record<string, unknown>): Record<string, unknown> {
-    const ttlSeconds = Math.floor(Date.now() / 1_000) + 3_600;
-    return {
-        ...fields,
-        ttl: { timestampValue: { seconds: ttlSeconds, nanos: 0 } },
-    };
 }
 
 async function expectGrpcCode(promise: Promise<unknown>, expectedCode: number): Promise<void> {
@@ -60,6 +39,143 @@ async function beginTxn(firestore: Firestore, options: Record<string, unknown>):
     });
     return res.transaction;
 }
+
+interface RawCreateDocumentResponse {
+    name?: string;
+    fields?: Record<string, Record<string, unknown>>;
+    createTime?: RawTimestamp;
+    updateTime?: RawTimestamp;
+}
+
+function collectionParentPath(firestore: Firestore, ref: { path: string }): string {
+    const idx = ref.path.lastIndexOf('/');
+    const prefix = idx === -1 ? '' : `/${ref.path.slice(0, idx)}`;
+    return `${databasePath(firestore)}/documents${prefix}`;
+}
+
+function assertAutoIdDoc(res: RawCreateDocumentResponse, expectedParent: string, collectionId: string): string {
+    expect(res.name).toBeDefined();
+    const prefix = `${expectedParent}/${collectionId}/`;
+    expect(res.name!.startsWith(prefix)).toBeTrue();
+    const id = res.name!.slice(prefix.length);
+    expect(id).toMatch(/^[A-Za-z0-9]{20}$/);
+    expect(res.createTime).toBeDefined();
+    expect(res.updateTime).toBeDefined();
+    expect(timestampToNs(res.createTime)).toBe(timestampToNs(res.updateTime));
+    return id;
+}
+
+describe.each(editions)('$description - CreateDocument server-assigned auto-ID', fs => {
+    const autoIdCollection = `autoIdItems_${fs.collection.parent?.id ?? 'top'}`;
+
+    test('assigns unique 20-char [A-Za-z0-9] IDs for omitted/empty documentId across top-level, subcollection, empty/omitted document, and mask', async () => {
+        const subParentRef = fs.collection.doc();
+        const topParent = `${databasePath(fs.firestore)}/documents`;
+        const subParent = documentPath(fs.firestore, subParentRef);
+        const createdRefs: DocumentReference[] = [];
+
+        try {
+            // 1. Top-level collection with omitted documentId + populated fields.
+            const topOmitted = await callRawUnaryRpc<Record<string, unknown>, RawCreateDocumentResponse>(fs.firestore, 'createDocument', {
+                parent: topParent,
+                collectionId: autoIdCollection,
+                document: { fields: rawFieldsWithTtl({ kind: { stringValue: 'top-omitted' } }) },
+            });
+            const topId1 = assertAutoIdDoc(topOmitted, topParent, autoIdCollection);
+            const topRef1 = fs.firestore.collection(autoIdCollection).doc(topId1);
+            createdRefs.push(topRef1);
+            expect(readData((await topRef1.get()).data())).toEqual({ kind: 'top-omitted' });
+
+            // 2. Top-level collection with explicit empty documentId: '' + empty fields {}.
+            const topEmptyFields = await callRawUnaryRpc<Record<string, unknown>, RawCreateDocumentResponse>(
+                fs.firestore,
+                'createDocument',
+                {
+                    parent: topParent,
+                    collectionId: autoIdCollection,
+                    documentId: '',
+                    document: { fields: {} },
+                },
+            );
+            const topId2 = assertAutoIdDoc(topEmptyFields, topParent, autoIdCollection);
+            expect(topId2).not.toBe(topId1);
+            expect(topEmptyFields.fields ?? {}).toEqual({});
+            const topRef2 = fs.firestore.collection(autoIdCollection).doc(topId2);
+            createdRefs.push(topRef2);
+            const snap2 = await topRef2.get();
+            expect(snap2.exists).toBeTrue();
+            expect(snap2.data()).toEqual({});
+
+            // 3. Top-level collection with omitted document (undefined) and omitted documentId.
+            const topOmittedDoc = await callRawUnaryRpc<Record<string, unknown>, RawCreateDocumentResponse>(
+                fs.firestore,
+                'createDocument',
+                {
+                    parent: topParent,
+                    collectionId: autoIdCollection,
+                },
+            );
+            const topId3 = assertAutoIdDoc(topOmittedDoc, topParent, autoIdCollection);
+            expect(topId3).not.toBe(topId1);
+            expect(topId3).not.toBe(topId2);
+            expect(topOmittedDoc.fields ?? {}).toEqual({});
+            const topRef3 = fs.firestore.collection(autoIdCollection).doc(topId3);
+            createdRefs.push(topRef3);
+            expect((await topRef3.get()).exists).toBeTrue();
+
+            // 4. Nested subcollection under a phantom parent with mask filtering returned fields only.
+            const subMasked = await callRawUnaryRpc<Record<string, unknown>, RawCreateDocumentResponse>(fs.firestore, 'createDocument', {
+                parent: subParent,
+                collectionId: 'sub',
+                documentId: '',
+                document: {
+                    fields: rawFieldsWithTtl({
+                        keep: { stringValue: 'visible' },
+                        secret: { integerValue: '42' },
+                    }),
+                },
+                mask: { fieldPaths: ['keep'] },
+            });
+            const subId = assertAutoIdDoc(subMasked, subParent, 'sub');
+            expect(Object.keys(subMasked.fields ?? {})).toEqual(['keep']);
+            expect(subMasked.fields?.keep).toMatchObject({ stringValue: 'visible' });
+            const subDocRef = subParentRef.collection('sub').doc(subId);
+            createdRefs.push(subDocRef);
+            expect(readData((await subDocRef.get()).data())).toEqual({ keep: 'visible', secret: 42 });
+        } finally {
+            await Promise.all(createdRefs.map(ref => ref.delete().catch(() => undefined)));
+        }
+    });
+
+    test('rejects invalid explicit documentId and non-empty document.name with 3 INVALID_ARGUMENT', async () => {
+        const parent = collectionParentPath(fs.firestore, fs.collection);
+        const collectionId = fs.collection.id;
+
+        for (const badId of ['.', '..', '__reserved__', 'a/b', 'x'.repeat(1501)]) {
+            await expectGrpcCode(
+                callRawUnaryRpc(fs.firestore, 'createDocument', {
+                    parent,
+                    collectionId,
+                    documentId: badId,
+                    document: { fields: rawFieldsWithTtl({ x: { integerValue: '1' } }) },
+                }),
+                3,
+            );
+        }
+
+        await expectGrpcCode(
+            callRawUnaryRpc(fs.firestore, 'createDocument', {
+                parent,
+                collectionId,
+                document: {
+                    name: `${parent}/${collectionId}/explicit`,
+                    fields: rawFieldsWithTtl({ x: { integerValue: '1' } }),
+                },
+            }),
+            3,
+        );
+    });
+});
 
 describe.each(editions)('$description - precondition edge cases', fs => {
     let docRef: DocumentReference;

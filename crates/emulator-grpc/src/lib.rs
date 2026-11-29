@@ -18,7 +18,7 @@ use emulator_database::{
     read_consistency::{ReadConsistency, StreamingConsistency},
     reference::{CollectionRef, DocumentRef, Ref, RootRef},
 };
-use futures_util::{TryStreamExt, future::join_all, stream::BoxStream};
+use futures_util::{TryStreamExt, stream::BoxStream};
 use googleapis::google::{
     firestore::v1::{
         firestore_server::{Firestore, FirestoreServer},
@@ -499,12 +499,10 @@ impl Firestore for FirestoreEmulator {
                 "collection_id must be a single non-empty segment",
             ));
         }
-        if document_id.is_empty() || document_id.contains('/') {
-            return Err(Status::invalid_argument(
-                "document_id must be a single non-empty segment",
-            ));
+        if document_id.contains('/') {
+            return Err(Status::invalid_argument("document_id cannot contain '/'"));
         }
-        let doc = mandatory!(document);
+        let doc = document.unwrap_or_default();
         if !doc.name.is_empty() {
             return Err(Status::invalid_argument(
                 "document.name must not be set on CreateDocument",
@@ -924,7 +922,9 @@ impl Firestore for FirestoreEmulator {
     ///
     /// If you require an atomically applied set of writes, use
     /// [Commit][google.firestore.v1.Firestore.Commit] instead.
-    #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]
+    #[instrument(level = Level::DEBUG, skip_all, fields(
+        count = request.get_ref().writes.len(),
+    ), err(level = Level::DEBUG))]
     async fn batch_write(
         &self,
         request: Request<BatchWriteRequest>,
@@ -938,32 +938,12 @@ impl Firestore for FirestoreEmulator {
         unimplemented_collection!(labels);
         unimplemented_option!(request_options);
 
-        let database = self.project.database(&database.parse()?).await;
-
-        let (status, write_results): (Vec<_>, Vec<_>) =
-            join_all(writes.into_iter().map(async |write| {
-                if let Err(err) = check_write_database(&write, &database.name) {
-                    return (
-                        googleapis::google::rpc::Status {
-                            code:    err.code() as _,
-                            message: err.message().to_string(),
-                            details: vec![],
-                        },
-                        Default::default(),
-                    );
-                }
-                let result = database
-                    .write(write)
-                    .await
-                    .map_err(googleapis::google::rpc::Status::from);
-                match result {
-                    Ok(write_result) => (Default::default(), write_result),
-                    Err(status) => (status, Default::default()),
-                }
-            }))
+        let (write_results, status) = self
+            .project
+            .database(&database.parse()?)
             .await
-            .into_iter()
-            .unzip();
+            .batch_write(writes)
+            .await?;
 
         Ok(Response::new(BatchWriteResponse {
             write_results,
@@ -1062,8 +1042,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(commit_err.code(), Code::InvalidArgument);
 
-        // 3. BatchWrite with one valid write and one targeting `other-db`
-        let bw_resp = emu
+        // 3. BatchWrite with one valid write and one targeting `other-db` fails at top level with
+        //    InvalidArgument and leaves `c/ok` unwritten.
+        let bw_err = emu
             .batch_write(Request::new(BatchWriteRequest {
                 database: DB_ROOT.to_string(),
                 writes: vec![
@@ -1074,11 +1055,166 @@ mod tests {
                 request_options: None,
             }))
             .await
+            .unwrap_err();
+        assert_eq!(bw_err.code(), Code::InvalidArgument);
+
+        let db = project.database(&DB_ROOT.parse().unwrap()).await;
+        assert!(
+            db.get_doc(
+                &format!("{DOCS_ROOT}/c/ok").parse().unwrap(),
+                emulator_database::read_consistency::ReadConsistency::Default,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "cross-database BatchWrite rejection must not mutate sibling c/ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_write_rejects_duplicate_documents_before_executing_any_write() {
+        use googleapis::google::firestore::v1::{
+            DocumentTransform,
+            document_transform::{
+                FieldTransform,
+                field_transform::{ServerValue, TransformType},
+            },
+        };
+
+        let project = leaked_project(false);
+        let db = project.database(&DB_ROOT.parse().unwrap()).await;
+        let emu = FirestoreEmulator { project };
+
+        let doc_a_name = format!("{DOCS_ROOT}/c/docA");
+        let doc_b_name = format!("{DOCS_ROOT}/c/docB");
+        let doc_a_ref = doc_a_name.parse().unwrap();
+        let doc_b_ref = doc_b_name.parse().unwrap();
+
+        let delete_write = |name: String| Write {
+            update_mask: None,
+            update_transforms: Vec::new(),
+            current_document: None,
+            operation: Some(write::Operation::Delete(name)),
+        };
+        let transform_write = |name: String| Write {
+            update_mask: None,
+            update_transforms: Vec::new(),
+            current_document: None,
+            operation: Some(write::Operation::Transform(DocumentTransform {
+                document: name,
+                field_transforms: vec![FieldTransform {
+                    field_path:     "ts".to_string(),
+                    transform_type: Some(TransformType::SetToServerValue(
+                        ServerValue::RequestTime as i32,
+                    )),
+                }],
+            })),
+        };
+
+        // Duplicate pairs across Update, Delete, and Transform must fail the entire RPC before
+        // executing any sibling write (`docB`).
+        let duplicate_batches = [
+            vec![
+                update_write(doc_b_name.clone(), 1),
+                update_write(doc_a_name.clone(), 10),
+                update_write(doc_a_name.clone(), 20),
+            ],
+            vec![
+                update_write(doc_b_name.clone(), 2),
+                update_write(doc_a_name.clone(), 10),
+                delete_write(doc_a_name.clone()),
+            ],
+            vec![
+                delete_write(doc_a_name.clone()),
+                delete_write(doc_a_name.clone()),
+                update_write(doc_b_name.clone(), 3),
+            ],
+            vec![
+                update_write(doc_b_name.clone(), 4),
+                update_write(doc_a_name.clone(), 10),
+                transform_write(doc_a_name.clone()),
+            ],
+            vec![
+                Write {
+                    update_mask: None,
+                    update_transforms: Vec::new(),
+                    current_document: None,
+                    operation: None,
+                },
+                update_write("not/a/valid/doc".to_string(), 1),
+                update_write(doc_a_name.clone(), 10),
+                update_write(doc_a_name.clone(), 20),
+            ],
+        ];
+
+        for writes in duplicate_batches {
+            let err = emu
+                .batch_write(Request::new(BatchWriteRequest {
+                    database: DB_ROOT.to_string(),
+                    writes,
+                    labels: HashMap::new(),
+                    request_options: None,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+        }
+
+        assert!(
+            db.get_doc(
+                &doc_b_ref,
+                emulator_database::read_consistency::ReadConsistency::Default,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "sibling docB must not be written when BatchWrite rejects duplicate documents"
+        );
+        assert!(
+            db.get_doc(
+                &doc_a_ref,
+                emulator_database::read_consistency::ReadConsistency::Default,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_write_allows_empty_writes_and_distinct_writes() {
+        let project = leaked_project(false);
+        let emu = FirestoreEmulator { project };
+
+        let empty_resp = emu
+            .batch_write(Request::new(BatchWriteRequest {
+                database: DB_ROOT.to_string(),
+                writes: Vec::new(),
+                labels: HashMap::new(),
+                request_options: None,
+            }))
+            .await
             .unwrap()
             .into_inner();
-        assert_eq!(bw_resp.status.len(), 2);
-        assert_eq!(bw_resp.status[0].code, Code::Ok as i32);
-        assert_eq!(bw_resp.status[1].code, Code::InvalidArgument as i32);
+        assert!(empty_resp.status.is_empty());
+        assert!(empty_resp.write_results.is_empty());
+
+        let distinct_resp = emu
+            .batch_write(Request::new(BatchWriteRequest {
+                database: DB_ROOT.to_string(),
+                writes: vec![
+                    update_write(format!("{DOCS_ROOT}/c/d1"), 1),
+                    update_write(format!("{DOCS_ROOT}/c/d2"), 2),
+                ],
+                labels: HashMap::new(),
+                request_options: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(distinct_resp.status.len(), 2);
+        assert_eq!(distinct_resp.status[0].code, Code::Ok as i32);
+        assert_eq!(distinct_resp.status[1].code, Code::Ok as i32);
     }
 
     #[tokio::test]
@@ -1149,12 +1285,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_document_rejects_slash_or_empty_document_id() {
+    async fn create_document_rejects_slash_document_id_and_assigns_auto_id_when_empty() {
+        use super::{DocumentMask, DocumentRef};
+
         let project = leaked_project(false);
         let emu = FirestoreEmulator { project };
         let db = project.database(&DB_ROOT.parse().unwrap()).await;
 
-        for bad_id in ["", "a/b", "a/b/c"] {
+        for bad_id in ["a/b", "a/b/c"] {
             let err = emu
                 .create_document(Request::new(CreateDocumentRequest {
                     parent: DOCS_ROOT.to_string(),
@@ -1184,6 +1322,84 @@ mod tests {
             .unwrap()
             .is_none()
         );
+
+        let created_top = emu
+            .create_document(Request::new(CreateDocumentRequest {
+                parent: DOCS_ROOT.to_string(),
+                collection_id: "users".to_string(),
+                document_id: String::new(),
+                document: Some(Document {
+                    name: String::new(),
+                    fields: fields!({ "x": 1i64, "y": "keep" }),
+                    create_time: None,
+                    update_time: None,
+                }),
+                mask: Some(DocumentMask {
+                    field_paths: vec!["x".to_string()],
+                }),
+                request_options: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let top_ref: DocumentRef = created_top.name.parse().unwrap();
+        assert_eq!(
+            top_ref.collection_ref.to_string(),
+            format!("{DOCS_ROOT}/users")
+        );
+        assert_eq!(top_ref.document_id.len(), 20);
+        assert!(
+            top_ref
+                .document_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric())
+        );
+        assert_eq!(created_top.fields.len(), 1);
+        assert_eq!(created_top.fields["x"].as_integer(), Some(1));
+        assert!(created_top.create_time.is_some());
+        assert!(created_top.update_time.is_some());
+
+        let created_sub = emu
+            .create_document(Request::new(CreateDocumentRequest {
+                parent: format!("{DOCS_ROOT}/users/alice"),
+                collection_id: "posts".to_string(),
+                document_id: String::new(),
+                document: Some(Document {
+                    name: String::new(),
+                    fields: HashMap::new(),
+                    create_time: None,
+                    update_time: None,
+                }),
+                mask: None,
+                request_options: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let sub_ref: DocumentRef = created_sub.name.parse().unwrap();
+        assert_eq!(
+            sub_ref.collection_ref.to_string(),
+            format!("{DOCS_ROOT}/users/alice/posts")
+        );
+        assert_eq!(sub_ref.document_id.len(), 20);
+        assert!(created_sub.fields.is_empty());
+
+        let created_none = emu
+            .create_document(Request::new(CreateDocumentRequest {
+                parent: DOCS_ROOT.to_string(),
+                collection_id: "users".to_string(),
+                document_id: String::new(),
+                document: None,
+                mask: None,
+                request_options: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let none_ref: DocumentRef = created_none.name.parse().unwrap();
+        assert_eq!(none_ref.document_id.len(), 20);
+        assert!(created_none.fields.is_empty());
+        assert!(created_none.create_time.is_some());
     }
 
     #[tokio::test]

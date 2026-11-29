@@ -909,6 +909,14 @@ impl Query {
         self.offset > 0 && self.includes_collection(collection)
     }
 
+    /// Returns `true` if this query specifies an outer `limit` or positive `offset`.
+    ///
+    /// Intentionally excludes `FindNearest.limit`, whose `QueryTarget::resume` behavior supports
+    /// incremental delta updates rather than forcing a full `RESET`.
+    pub(crate) fn has_limit_or_offset(&self) -> bool {
+        self.limit.is_some() || self.offset > 0
+    }
+
     pub fn reset_consistency_to_default(&mut self) {
         self.consistency = ReadConsistency::Default;
     }
@@ -916,19 +924,9 @@ impl Query {
     pub async fn once(&mut self, db: &FirestoreDatabase) -> Result<(Timestamp, Vec<QueryMatch>)> {
         let txn; // If we find a transaction, we borrow from it.
         let lock_strategy = match self.consistency {
-            ReadConsistency::Default => {
-                if db.is_cleared() {
-                    return Err(AbortReason::DatabaseCleared.into());
-                }
-                db.transactions.reap_if_due();
-                LockStrategy::ReadTime(Timestamp::now())
-            }
+            ReadConsistency::Default => return self.once_at(db, Timestamp::now()).await,
             ReadConsistency::ReadTime(timestamp) => {
-                if db.is_cleared() {
-                    return Err(AbortReason::DatabaseCleared.into());
-                }
-                db.transactions.reap_if_due();
-                LockStrategy::ReadTime(validate_read_time(timestamp)?)
+                return self.once_at(db, validate_read_time(timestamp)?).await;
             }
             ReadConsistency::Transaction(transaction_id) => {
                 txn = db.transactions.get_active(transaction_id)?;
@@ -936,6 +934,22 @@ impl Query {
             }
         };
         self.once_with_strategy(db, lock_strategy)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Evaluates this query as a queue-free MVCC snapshot at `read_time` without mutating
+    /// `self.consistency`.
+    pub(crate) async fn once_at(
+        &mut self,
+        db: &FirestoreDatabase,
+        read_time: Timestamp,
+    ) -> Result<(Timestamp, Vec<QueryMatch>)> {
+        if db.is_cleared() {
+            return Err(AbortReason::DatabaseCleared.into());
+        }
+        db.transactions.reap_if_due();
+        self.once_with_strategy(db, LockStrategy::ReadTime(read_time))
             .await
             .map_err(Into::into)
     }

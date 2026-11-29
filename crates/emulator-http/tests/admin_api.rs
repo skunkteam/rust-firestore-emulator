@@ -506,16 +506,67 @@ async fn test_rest_error_envelopes_and_404_isolation() -> Result<()> {
     let (_project, client, base_url) = spawn_server(false).await?;
     let docs_root = format!("{base_url}/v1/projects/p/databases/(default)/documents");
 
-    // 1. Missing documentId on CreateDocument -> 400 INVALID_ARGUMENT
-    let no_id = client
-        .post(format!("{docs_root}/users"))
+    // 1. Invalid documentId on CreateDocument -> 400 INVALID_ARGUMENT; omitted/empty documentId
+    //    assigns a unique 20-char [A-Za-z0-9] auto-ID.
+    let bad_id = client
+        .post(format!("{docs_root}/users?documentId=__reserved__"))
         .json(&json!({ "fields": {} }))
         .send()
         .await?;
-    expect_eq!(no_id.status(), StatusCode::BAD_REQUEST);
-    let err: serde_json::Value = no_id.json().await?;
+    expect_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = bad_id.json().await?;
     expect_eq!(err["error"]["code"], 400);
     expect_eq!(err["error"]["status"], "INVALID_ARGUMENT");
+
+    let auto_omitted = client
+        .post(format!("{docs_root}/users"))
+        .json(&json!({ "fields": { "src": { "stringValue": "omitted" } } }))
+        .send()
+        .await?;
+    expect_eq!(auto_omitted.status(), StatusCode::OK);
+    let auto_omitted_json: serde_json::Value = auto_omitted.json().await?;
+    let auto_omitted_name = auto_omitted_json["name"].as_str().unwrap();
+    let auto_omitted_id = auto_omitted_name
+        .strip_prefix("projects/p/databases/(default)/documents/users/")
+        .unwrap();
+    expect_eq!(auto_omitted_id.len(), 20);
+    expect_true!(auto_omitted_id.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+    let auto_empty = client
+        .post(format!("{docs_root}/users?documentId="))
+        .json(&json!({}))
+        .send()
+        .await?;
+    expect_eq!(auto_empty.status(), StatusCode::OK);
+    let auto_empty_json: serde_json::Value = auto_empty.json().await?;
+    let auto_empty_name = auto_empty_json["name"].as_str().unwrap();
+    let auto_empty_id = auto_empty_name
+        .strip_prefix("projects/p/databases/(default)/documents/users/")
+        .unwrap();
+    expect_eq!(auto_empty_id.len(), 20);
+    expect_true!(auto_empty_id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    expect_ne!(auto_empty_id, auto_omitted_id);
+
+    let fetched_omitted = client
+        .get(format!("{base_url}/v1/{auto_omitted_name}"))
+        .send()
+        .await?;
+    expect_eq!(fetched_omitted.status(), StatusCode::OK);
+    let fetched_omitted_json: serde_json::Value = fetched_omitted.json().await?;
+    expect_eq!(
+        fetched_omitted_json["fields"]["src"]["stringValue"],
+        "omitted"
+    );
+
+    let unknown_field = client
+        .post(format!("{docs_root}/users"))
+        .json(&json!({ "structuredQuery": {} }))
+        .send()
+        .await?;
+    expect_eq!(unknown_field.status(), StatusCode::BAD_REQUEST);
+    let unknown_err: serde_json::Value = unknown_field.json().await?;
+    expect_eq!(unknown_err["error"]["code"], 400);
+    expect_eq!(unknown_err["error"]["status"], "INVALID_ARGUMENT");
 
     // 2. Duplicate CreateDocument -> 409 ALREADY_EXISTS
     client
@@ -3024,7 +3075,7 @@ async fn test_uniform_json_error_envelopes_405_head_413_logging_and_rest_debug_l
     let (status, _) = send_oneshot(
         &router_with_logging,
         Method::POST,
-        "/v1/projects/p/databases/(default)/documents/missing_col",
+        "/v1/projects/p/databases/(default)/documents/missing_col?documentId=__reserved__",
         Some(json!({ "fields": {} })),
     )
     .await?;
@@ -3071,7 +3122,7 @@ async fn test_uniform_json_error_envelopes_405_head_413_logging_and_rest_debug_l
     let (status, _) = send_oneshot(
         &router_with_logging,
         Method::POST,
-        "/v1/projects/p/databases/(default)/documents/missing_col",
+        "/v1/projects/p/databases/(default)/documents/missing_col?documentId=__reserved__",
         Some(json!({ "fields": {} })),
     )
     .await?;

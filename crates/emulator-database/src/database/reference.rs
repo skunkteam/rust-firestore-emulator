@@ -1,4 +1,12 @@
-use std::{cmp, fmt::Display, iter, str::FromStr};
+use std::{
+    cmp,
+    collections::hash_map::RandomState,
+    fmt::Display,
+    hash::BuildHasher,
+    iter,
+    str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use string_cache::DefaultAtom;
 
@@ -96,6 +104,39 @@ fn validate_segment(seg: &str, allow_datastore_id: bool) -> Result<bool, Invalid
         return Err(InvalidSegmentReason::ReservedName);
     }
     Ok(false)
+}
+
+pub(crate) const AUTO_ID_LEN: usize = 20;
+const AUTO_ID_ALPHABET: &[u8; 62] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+fn push_auto_id_bytes(id: &mut String, bytes: [u8; 8]) {
+    for byte in bytes {
+        // Rejection-sample (< 248 = 62 * 4) so all 62 alphabet characters are uniform.
+        if byte < 248 {
+            id.push(AUTO_ID_ALPHABET[(byte % 62) as usize] as char);
+            if id.len() == AUTO_ID_LEN {
+                break;
+            }
+        }
+    }
+}
+
+/// Generates a 20-character `[A-Za-z0-9]` document ID matching Cloud Firestore server-assigned
+/// auto-IDs, mixing OS-seeded `RandomState` with a process-wide atomic counter to avoid same-seed
+/// collisions across concurrent calls.
+pub(crate) fn generate_auto_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let hasher = RandomState::new();
+    let mut id = String::with_capacity(AUTO_ID_LEN);
+    let mut block = 0u64;
+    while id.len() < AUTO_ID_LEN {
+        let bits = hasher.hash_one((seq, block));
+        block = block.wrapping_add(1);
+        push_auto_id_bytes(&mut id, bits.to_le_bytes());
+    }
+    id
 }
 
 pub(crate) fn validate_document_id_segment(document_id: &str) -> crate::error::Result<()> {
@@ -1242,6 +1283,54 @@ mod tests {
         for (idx, c) in ordered_cols.iter().enumerate() {
             assert_eq!(col_map.get(c), Some(&idx));
         }
+    }
+
+    #[gtest]
+    fn generate_auto_id_produces_valid_unique_20_char_alphanumeric_ids() {
+        let mut buf = String::new();
+        push_auto_id_bytes(&mut buf, [0, 62, 247, 248, 249, 255, 25, 26]);
+        assert_eq!(buf, "AA9Za");
+
+        let mut seen = std::collections::HashSet::with_capacity(1_000);
+        let (mut has_upper, mut has_lower, mut has_digit) = (false, false, false);
+        for _ in 0..1_000 {
+            let id = generate_auto_id();
+            assert_eq!(id.len(), AUTO_ID_LEN);
+            assert!(
+                id.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "expected [A-Za-z0-9] auto-ID, got {id:?}"
+            );
+            has_upper |= id.bytes().any(|b| b.is_ascii_uppercase());
+            has_lower |= id.bytes().any(|b| b.is_ascii_lowercase());
+            has_digit |= id.bytes().any(|b| b.is_ascii_digit());
+            assert_that!(validate_document_id_segment(&id), ok(()));
+            assert!(seen.insert(id), "duplicate auto-ID generated");
+        }
+        assert!(has_upper && has_lower && has_digit);
+
+        let per_thread = 1_000;
+        let threads = 8;
+        let batches: Vec<Vec<String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..per_thread)
+                            .map(|_| generate_auto_id())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut concurrent_seen = std::collections::HashSet::with_capacity(threads * per_thread);
+        for batch in batches {
+            for id in batch {
+                assert_eq!(id.len(), AUTO_ID_LEN);
+                assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
+                assert!(concurrent_seen.insert(id));
+            }
+        }
+        assert_eq!(concurrent_seen.len(), threads * per_thread);
     }
 
     mod proptests {

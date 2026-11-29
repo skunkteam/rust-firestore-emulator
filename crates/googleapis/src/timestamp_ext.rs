@@ -99,10 +99,15 @@ impl Timestamp {
         })
     }
 
+    /// Returns `true` if `self` is within Proto3 `Timestamp` bounds
+    /// (`0001-01-01T00:00:00.000000000Z..=9999-12-31T23:59:59.999999999Z`).
+    pub fn is_valid_proto3(self) -> bool {
+        (MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&self.seconds)
+            && (0..1_000_000_000).contains(&self.nanos)
+    }
+
     pub fn get_token(self) -> Result<Vec<u8>, TimestampOutOfRangeError> {
-        if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&self.seconds)
-            || !(0..1_000_000_000).contains(&self.nanos)
-        {
+        if !self.is_valid_proto3() {
             return Err(TimestampOutOfRangeError(None));
         }
         let nanos = i128::from(self.seconds) * NANOS_PER_SECOND + i128::from(self.nanos);
@@ -373,13 +378,15 @@ mod tests {
             nanos:   999_999_999,
         };
         for bound in [min_proto3, max_proto3] {
+            assert!(bound.is_valid_proto3());
             let dt = OffsetDateTime::try_from(bound).unwrap();
             let token = bound.get_token().unwrap();
             expect_eq!(token, dt.unix_timestamp_nanos().to_be_bytes().to_vec());
             expect_eq!(Timestamp::from_token(token).unwrap(), bound);
         }
 
-        // Pre-0001 and post-9999 timestamps are rejected by get_token and from_token.
+        // Pre-0001 and post-9999 timestamps are rejected by is_valid_proto3, get_token, and
+        // from_token.
         for oob_ts in [
             Timestamp {
                 seconds: MIN_TIMESTAMP_SECONDS - 1,
@@ -394,6 +401,7 @@ mod tests {
                 nanos:   0,
             },
         ] {
+            assert!(!oob_ts.is_valid_proto3());
             expect_that!(oob_ts.get_token(), err(pat!(TimestampOutOfRangeError(_))));
         }
 

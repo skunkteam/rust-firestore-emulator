@@ -1,9 +1,10 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
 
+use futures_util::future::join_all;
 use googleapis::google::{
     firestore::v1::{Value, Write, WriteResult},
     protobuf::Timestamp,
@@ -38,7 +39,92 @@ struct ValidatedCommitWrites {
     writes:      Vec<ValidatedWrite>,
 }
 
+fn extract_write_doc_ref(write: &Write) -> Option<DocumentRef> {
+    write
+        .operation
+        .as_ref()
+        .and_then(|op| validation::write_operation_doc_name(op).parse().ok())
+}
+
 impl FirestoreDatabase {
+    /// Executes a `BatchWrite` via a 4-pass pipeline (Passes 1–3 pre-validation/guards before
+    /// Pass 4 concurrent execution via `join_all`), returning per-write results and statuses.
+    #[instrument(level = Level::DEBUG, skip_all, fields(
+        count = writes.len(),
+    ), err(level = Level::DEBUG))]
+    pub async fn batch_write(
+        self: &Arc<Self>,
+        writes: Vec<Write>,
+    ) -> Result<(Vec<WriteResult>, Vec<googleapis::google::rpc::Status>)> {
+        // Pass 1: reject duplicate target documents before structural validation so duplicate
+        // writes win precedence even alongside malformed or cross-database writes.
+        let mut seen_docs = HashSet::with_capacity(writes.len());
+        for write in &writes {
+            if let Some(doc_ref) = extract_write_doc_ref(write)
+                && !seen_docs.insert(doc_ref)
+            {
+                return Err(GenericDatabaseError::invalid_argument(
+                    "the same document cannot be written more than once in a single request",
+                ));
+            }
+        }
+
+        // Pass 2: pre-lock structural validation across every write so malformed paths,
+        // cross-database targets, invalid fields/timestamps, and missing ops reject at the
+        // request level.
+        let mut validated_writes = Vec::with_capacity(writes.len());
+        for write in writes {
+            validated_writes.push(ValidatedWrite::parse(write, &self.name)?);
+        }
+
+        // Pass 3: cleared-database guard and empty-batch short-circuit.
+        if self.is_cleared() {
+            return Err(AbortReason::DatabaseCleared.into());
+        }
+        if validated_writes.is_empty() {
+            self.transactions.reap_if_due();
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        // Pass 4: execute distinct validated writes concurrently; only runtime failures
+        // (e.g., preconditions, contention, deferred transform checks, or concurrent clear)
+        // become per-write statuses.
+        let write_count = validated_writes.len();
+        let outcomes = join_all(
+            validated_writes
+                .into_iter()
+                .map(async |validated| -> Result<_> {
+                    let doc_ref = validated.doc_ref.clone();
+                    match self
+                        .apply_single_non_transactional(doc_ref, vec![validated])
+                        .await
+                    {
+                        Ok((_, mut results, _)) => {
+                            let result = results.pop().ok_or_else(|| {
+                                GenericDatabaseError::internal("missing single write result")
+                            })?;
+                            Ok((result, googleapis::google::rpc::Status::default()))
+                        }
+                        Err(err) => Ok((
+                            WriteResult::default(),
+                            googleapis::google::rpc::Status::from(err),
+                        )),
+                    }
+                }),
+        )
+        .await;
+
+        let mut write_results = Vec::with_capacity(write_count);
+        let mut status = Vec::with_capacity(write_count);
+        for outcome in outcomes {
+            let (wr, st) = outcome?;
+            write_results.push(wr);
+            status.push(st);
+        }
+
+        Ok((write_results, status))
+    }
+
     #[instrument(level = Level::DEBUG, skip_all, fields(
         count = writes.len(),
         txn_id,
@@ -2319,5 +2405,71 @@ mod tests {
         assert_eq!(doc1.fields.get("v"), Some(&Value::integer(2)));
         assert_eq!(doc2.fields.get("v"), Some(&Value::integer(1)));
         assert_eq!(db.locks.table_counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn batch_write_enforces_four_pass_precedence_and_cleared_guard() {
+        let (project, root, db) = test_db().await;
+        let doc_a: DocumentRef = "projects/p/databases/(default)/documents/bw/a"
+            .parse()
+            .unwrap();
+        let doc_b: DocumentRef = "projects/p/databases/(default)/documents/bw/b"
+            .parse()
+            .unwrap();
+        let foreign: DocumentRef = "projects/other/databases/(default)/documents/bw/x"
+            .parse()
+            .unwrap();
+
+        // Pass 1 wins precedence over Pass 2 malformed / cross-db / missing-op writes.
+        let dup_err = db
+            .batch_write(vec![
+                Write {
+                    update_mask: None,
+                    update_transforms: Vec::new(),
+                    current_document: None,
+                    operation: None,
+                },
+                update_write(&foreign, HashMap::new(), None),
+                update_write(&doc_a, HashMap::new(), None),
+                update_write(&doc_a, HashMap::new(), None),
+                update_write(&doc_b, HashMap::new(), None),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(dup_err, GenericDatabaseError::InvalidArgument(_)));
+        assert!(
+            db.get_doc(&doc_b, ReadConsistency::Default)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Pass 2 rejects cross-db / malformed / missing-op at the request level before Pass 4 runs.
+        let cross_err = db
+            .batch_write(vec![
+                update_write(&doc_b, HashMap::new(), None),
+                update_write(&foreign, HashMap::new(), None),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            cross_err,
+            GenericDatabaseError::InvalidArgument(_)
+        ));
+        assert!(
+            db.get_doc(&doc_b, ReadConsistency::Default)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Pass 3 short-circuits empty writes when active, and rejects after database clear.
+        let (empty_res, empty_status) = db.batch_write(Vec::new()).await.unwrap();
+        assert!(empty_res.is_empty());
+        assert!(empty_status.is_empty());
+
+        project.clear_database(&root).await;
+        let cleared_err = db.batch_write(Vec::new()).await.unwrap_err();
+        assert!(matches!(cleared_err, GenericDatabaseError::Aborted(_)));
     }
 }
