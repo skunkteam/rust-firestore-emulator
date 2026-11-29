@@ -1,0 +1,79 @@
+[package]
+name = "emulator-bench"
+version = { workspace = true }
+edition = "2024"
+rust-version = { workspace = true }
+publish = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["harness"]
+harness = [
+    "dep:bytes",
+    "dep:emulator-database",
+    "dep:emulator-grpc",
+    "dep:googleapis",
+    "dep:http",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:prost",
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:tonic",
+    "dep:tower",
+]
+
+[dependencies]
+clap = { workspace = true, features = ["derive", "env"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+time = { workspace = true, features = ["formatting"] }
+
+bytes = { workspace = true, optional = true }
+emulator-database = { workspace = true, optional = true }
+emulator-grpc = { workspace = true, optional = true }
+googleapis = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tower = { workspace = true, optional = true, features = ["util"] }
+
+[dev-dependencies]
+criterion = { workspace = true }
+dhat = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tikv-jemallocator = { workspace = true }
+
+[[bin]]
+name = "bench-report"
+path = "src/bin/bench_report.rs"
+test = false
+bench = false
+
+[[bench]]
+name = "latency"
+harness = false
+required-features = ["harness"]
+
+[[bench]]
+name = "memory"
+harness = false
+required-features = ["harness"]
+
+[[test]]
+name = "smoke"
+path = "tests/smoke.rs"
+required-features = ["harness"]
