@@ -1,8 +1,12 @@
+//! `--no-default-features` coordinator CLI (`bench-report`) for listing scenarios, saving
+//! provenance-tagged baselines, comparing baselines as Markdown, and running DHAT profiles.
+
 #![allow(unused_crate_dependencies)]
 
 use std::{
     collections::BTreeMap,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -10,13 +14,15 @@ use std::{
 use clap::Parser;
 use emulator_bench::{
     bench_tmp_dir,
-    catalog::{ScaleMode, SuiteFilter, all_scenarios, find_scenario, scenarios_for_suite},
+    catalog::{ScaleMode, SuiteFilter, all_scenarios, require_scenario, scenarios_for_suite},
     cli::{BenchReportCli, BenchReportCommand},
+    criterion_home,
     report::{
         BaselineSnapshot, SCHEMA_VERSION, ScenarioRecord, baseline_path, collect_provenance,
         default_latency_allocator, load_criterion_metrics, load_memory_metrics, read_snapshot,
         render_comparison_markdown, validate_baseline_name, write_snapshot_atomic,
     },
+    workspace_root,
 };
 
 fn main() -> ExitCode {
@@ -58,10 +64,59 @@ fn run_compare(
 ) -> Result<(), String> {
     let base_path = baseline_path(base_name)?;
     let head_path = baseline_path(head_name)?;
-    let base = read_snapshot(&base_path)?;
-    let head = read_snapshot(&head_path)?;
+    let base = read_snapshot_for_compare(&base_path)?;
+    let head = read_snapshot_for_compare(&head_path)?;
     print!("{}", render_comparison_markdown(&base, &head, suite_filter));
     Ok(())
+}
+
+fn read_snapshot_for_compare(path: &Path) -> Result<BaselineSnapshot, String> {
+    match read_snapshot(path) {
+        Ok(snap) => Ok(snap),
+        Err(err)
+            if fs::symlink_metadata(path)
+                .is_err_and(|meta_err| meta_err.kind() == ErrorKind::NotFound) =>
+        {
+            let available = list_available_baselines();
+            if available.is_empty() {
+                Err(format!("{err} (no saved baselines found)"))
+            } else {
+                Err(format!(
+                    "{err} (available baselines: {})",
+                    available.join(", ")
+                ))
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn list_available_baselines() -> Vec<String> {
+    let dir = bench_tmp_dir().join("baselines");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            names.push(stem.to_owned());
+        }
+    }
+    names.sort();
+    names
 }
 
 fn run_save(
@@ -73,15 +128,25 @@ fn run_save(
 ) -> Result<(), String> {
     validate_baseline_name(&name)?;
     let out_path = baseline_path(&name)?;
-    let mode = if quick {
-        ScaleMode::Quick
-    } else {
-        ScaleMode::Balanced
-    };
+    if out_path.is_dir() {
+        return Err(format!(
+            "cannot save baseline '{name}': {} is a directory",
+            out_path.display()
+        ));
+    }
+
+    let mode = ScaleMode::from_quick(quick);
     let tmp_dir = absolutize(bench_tmp_dir())?;
-    let criterion_home = absolutize(resolve_criterion_home(&tmp_dir))?;
+    let crit_home = absolutize(criterion_home())?;
     let memory_run_path = tmp_dir.join("memory-run.json");
-    let root = workspace_root();
+    let root = absolutize(workspace_root())?;
+
+    if !latency_only && memory_run_path.is_dir() {
+        return Err(format!(
+            "cannot write ephemeral DHAT summary: {} is a directory",
+            memory_run_path.display()
+        ));
+    }
 
     fs::create_dir_all(&tmp_dir).map_err(|err| {
         format!(
@@ -91,22 +156,9 @@ fn run_save(
     })?;
 
     if !memory_only {
-        if criterion_home.exists() {
-            fs::remove_dir_all(&criterion_home).map_err(|err| {
-                format!(
-                    "failed to clear Criterion directory {}: {err}",
-                    criterion_home.display()
-                )
-            })?;
-        }
-        fs::create_dir_all(&criterion_home).map_err(|err| {
-            format!(
-                "failed to create Criterion directory {}: {err}",
-                criterion_home.display()
-            )
-        })?;
+        prepare_criterion_home(&crit_home, &tmp_dir, &root, suite_filter)?;
 
-        let mut cmd = cargo_bench_command(&root, "latency", &tmp_dir, &criterion_home, quick);
+        let mut cmd = cargo_bench_command(&root, "latency", &tmp_dir, &crit_home, quick);
         if let Some(suite) = suite_filter {
             cmd.arg("--").arg(format!("^{}/", suite.as_str()));
         }
@@ -126,7 +178,7 @@ fn run_save(
             })?;
         }
 
-        let mut cmd = cargo_bench_command(&root, "memory", &tmp_dir, &criterion_home, quick);
+        let mut cmd = cargo_bench_command(&root, "memory", &tmp_dir, &crit_home, quick);
         cmd.arg("--").arg("run").arg("--out").arg(&memory_run_path);
         if let Some(suite) = suite_filter {
             cmd.arg("--suite").arg(suite.as_str());
@@ -144,7 +196,7 @@ fn run_save(
     let latency_map = if memory_only {
         BTreeMap::new()
     } else {
-        load_criterion_metrics(&criterion_home, &scenarios)?
+        load_criterion_metrics(&crit_home, &scenarios)?
     };
     let memory_map = if latency_only {
         BTreeMap::new()
@@ -221,18 +273,136 @@ fn run_save(
     Ok(())
 }
 
-fn run_profile(scenario_id: &str, leak: bool) -> Result<(), String> {
-    if find_scenario(scenario_id).is_none() {
+fn prepare_criterion_home(
+    crit_home: &Path,
+    tmp_dir: &Path,
+    root: &Path,
+    suite_filter: Option<SuiteFilter>,
+) -> Result<(), String> {
+    if crit_home == tmp_dir
+        || crit_home == root
+        || crit_home == tmp_dir.join("baselines")
+        || crit_home == tmp_dir.join("dhat")
+        || crit_home.parent().is_none()
+    {
         return Err(format!(
-            "unknown scenario ID '{scenario_id}'; run `just bench-list` to list all 21 canonical \
-             IDs"
+            "refusing to use unsafe CRITERION_HOME directory {}",
+            crit_home.display()
         ));
     }
-    let tmp_dir = absolutize(bench_tmp_dir())?;
-    let criterion_home = absolutize(resolve_criterion_home(&tmp_dir))?;
-    let root = workspace_root();
 
-    let mut cmd = cargo_bench_command(&root, "memory", &tmp_dir, &criterion_home, false);
+    match fs::symlink_metadata(crit_home) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked CRITERION_HOME at {}",
+                    crit_home.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "CRITERION_HOME at {} exists and is not a directory",
+                    crit_home.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(crit_home).map_err(|create_err| {
+                format!(
+                    "failed to create Criterion directory {}: {create_err}",
+                    crit_home.display()
+                )
+            })?;
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect Criterion directory {}: {err}",
+                crit_home.display()
+            ));
+        }
+    }
+
+    let retries_path = crit_home.join("suite5-retries.json");
+    match fs::symlink_metadata(&retries_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to remove symlink at {}",
+                    retries_path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "expected file at {}, found directory",
+                    retries_path.display()
+                ));
+            }
+            fs::remove_file(&retries_path).map_err(|err| {
+                format!(
+                    "failed to remove stale Suite 5 retries file {}: {err}",
+                    retries_path.display()
+                )
+            })?;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect Suite 5 retries file {}: {err}",
+                retries_path.display()
+            ));
+        }
+    }
+
+    let suites_to_clean = match suite_filter {
+        Some(suite) => vec![suite],
+        None => SuiteFilter::ALL.to_vec(),
+    };
+    for suite in suites_to_clean {
+        let suite_dir = crit_home.join(suite.as_str());
+        match fs::symlink_metadata(&suite_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to remove symlinked Criterion suite directory {}",
+                        suite_dir.display()
+                    ));
+                }
+                if meta.is_dir() {
+                    fs::remove_dir_all(&suite_dir).map_err(|err| {
+                        format!(
+                            "failed to clear Criterion suite directory {}: {err}",
+                            suite_dir.display()
+                        )
+                    })?;
+                } else {
+                    fs::remove_file(&suite_dir).map_err(|err| {
+                        format!(
+                            "failed to remove non-directory Criterion suite path {}: {err}",
+                            suite_dir.display()
+                        )
+                    })?;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect Criterion suite directory {}: {err}",
+                    suite_dir.display()
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run_profile(scenario_id: &str, leak: bool) -> Result<(), String> {
+    let _desc = require_scenario(scenario_id)?;
+    let tmp_dir = absolutize(bench_tmp_dir())?;
+    let crit_home = absolutize(criterion_home())?;
+    let root = absolutize(workspace_root())?;
+
+    let mut cmd = cargo_bench_command(&root, "memory", &tmp_dir, &crit_home, false);
     cmd.arg("--").arg("profile").arg(scenario_id);
     if leak {
         cmd.arg("--leak");
@@ -247,7 +417,7 @@ fn cargo_bench_command(
     repo_root: &Path,
     bench_target: &str,
     tmp_dir: &Path,
-    criterion_home: &Path,
+    crit_home: &Path,
     quick: bool,
 ) -> Command {
     let mut cmd = Command::new("cargo");
@@ -261,7 +431,7 @@ fn cargo_bench_command(
         ])
         .env_remove("RUST_LOG")
         .env("BENCH_TMP_DIR", tmp_dir)
-        .env("CRITERION_HOME", criterion_home);
+        .env("CRITERION_HOME", crit_home);
     if quick {
         cmd.env("BENCH_QUICK", "1");
     } else {
@@ -283,21 +453,7 @@ fn run_child_command(cmd: &mut Command, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_criterion_home(tmp_dir: &Path) -> PathBuf {
-    std::env::var_os("CRITERION_HOME")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| tmp_dir.join("criterion"), PathBuf::from)
-}
-
 fn absolutize(path: PathBuf) -> Result<PathBuf, String> {
     std::path::absolute(&path)
         .map_err(|err| format!("failed to resolve absolute path {}: {err}", path.display()))
-}
-
-fn workspace_root() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .map_or_else(|| manifest_dir.join("../.."), Path::to_path_buf)
 }

@@ -1,3 +1,10 @@
+//! Uncompressed in-process gRPC wire client, frame parsers, and `Listen` stream handle.
+//!
+//! Workloads drive [`emulator_grpc::service`] directly over a `tower::Service` boundary with
+//! zero-allocation response draining ([`invoke_raw`]), streaming protobuf decoding
+//! ([`invoke_raw_decode_stream`]), and low-overhead control-frame tracking
+//! ([`RawListenHandle`]).
+
 use std::{convert::Infallible, fmt, hint::black_box, time::Duration};
 
 use bytes::Bytes;
@@ -23,7 +30,9 @@ pub type GrpcService = BoxCloneSyncService<Request<Body>, Response<Body>, Infall
 /// Pre-encoded gRPC unary or server-streaming request targeting a specific RPC path.
 #[derive(Clone, Debug)]
 pub struct RawRequest {
+    /// Full gRPC method path (e.g. `"/google.firestore.v1.Firestore/Commit"`).
     pub path:  &'static str,
+    /// Length-prefixed 5-byte gRPC frame (`[0x00, u32_be_len, ...protobuf]`).
     pub frame: Bytes,
 }
 
@@ -84,17 +93,31 @@ impl BenchClient {
     }
 
     /// Issues an uncompressed gRPC request and drains frames into `std::hint::black_box`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`tonic::Status`] on dispatch failure, invalid framing, missing `grpc-status`,
+    /// or non-`OK` gRPC status.
     pub async fn invoke_raw(&self, req: &RawRequest) -> Result<RawResponseSummary, Status> {
         invoke_raw(self.service.clone(), req).await
     }
 
     /// Issues an uncompressed gRPC request and maps non-OK statuses into a descriptive error
     /// string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a formatted error string if [`invoke_raw`] returns a non-`OK` [`tonic::Status`].
     pub async fn invoke_raw_ok(&self, req: &RawRequest) -> Result<RawResponseSummary, String> {
         invoke_raw_ok(self.service.clone(), req).await
     }
 
     /// Issues an uncompressed gRPC request and decodes its single response message.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`tonic::Status`] if the RPC fails, emits `!= 1` frame, or protobuf decoding
+    /// fails.
     pub async fn invoke_raw_decode<R: Message + Default>(
         &self,
         req: &RawRequest,
@@ -103,6 +126,11 @@ impl BenchClient {
     }
 
     /// Issues an uncompressed gRPC server-streaming request and decodes all response messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`tonic::Status`] if the RPC fails, frame headers are invalid/truncated, or
+    /// protobuf decoding fails.
     pub async fn invoke_raw_decode_stream<R: Message + Default>(
         &self,
         req: &RawRequest,
@@ -111,12 +139,21 @@ impl BenchClient {
     }
 
     /// Opens an uncompressed bidirectional `Listen` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`tonic::Status`] if the `Listen` HTTP request fails or initial headers report an
+    /// error status.
     pub async fn open_listen(&self) -> Result<RawListenHandle, Status> {
         open_raw_listen(self.service.clone()).await
     }
 
     /// Opens a `Listen` stream and immediately sends `initial_frame` (e.g. pre-encoded
     /// `AddTarget`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if opening the stream or sending `initial_frame` fails.
     pub async fn open_listen_with_frame(
         &self,
         initial_frame: Bytes,
@@ -137,6 +174,10 @@ pub fn grpc_service(project: &'static FirestoreProject) -> GrpcService {
 }
 
 /// Encodes `msg` into a 5-byte uncompressed gRPC frame (`[0x00, u32_be_len, ...protobuf]`).
+///
+/// # Panics
+///
+/// Panics if `msg.encoded_len()` exceeds `u32::MAX` bytes.
 #[must_use]
 pub fn encode_grpc_frame<M: Message>(msg: &M) -> Bytes {
     let payload_len = msg.encoded_len();
@@ -151,43 +192,26 @@ pub fn encode_grpc_frame<M: Message>(msg: &M) -> Bytes {
 
 /// Sends an uncompressed gRPC request over `service`, drains response frames into `black_box`
 /// without buffering payloads, and maps `grpc-status` headers/trailers to [`tonic::Status`].
+///
+/// # Errors
+///
+/// Returns a [`tonic::Status`] on HTTP/tower dispatch errors, compressed or truncated frames,
+/// missing `grpc-status`, or non-`OK` status codes.
 pub async fn invoke_raw<S>(service: S, req: &RawRequest) -> Result<RawResponseSummary, Status>
 where
     S: Service<Request<Body>, Response = Response<Body>>,
     S::Error: fmt::Display,
 {
-    let resp = dispatch_unary_request(service, req).await?;
-    let mut saw_status = check_initial_response(&resp)?;
-
-    let mut body = resp.into_body();
     let mut parser = RawFrameParser::default();
-
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res
-            .map_err(|err| Status::internal(format!("gRPC response body error: {err}")))?;
-        match frame.into_data() {
-            Ok(chunk) => parser.push_chunk(&chunk)?,
-            Err(frame) => {
-                if let Ok(trailers) = frame.into_trailers()
-                    && let Some(status_res) = extract_grpc_status(&trailers)?
-                {
-                    saw_status = true;
-                    status_res?;
-                }
-            }
-        }
-    }
-
-    if !saw_status {
-        return Err(Status::internal(format!(
-            "gRPC response for {} ended without grpc-status",
-            req.path
-        )));
-    }
+    drive_unary_response_stream(service, req, |chunk| parser.push_chunk(chunk)).await?;
     parser.finish()
 }
 
 /// Convenience wrapper around [`invoke_raw`] converting [`tonic::Status`] into `String`.
+///
+/// # Errors
+///
+/// Returns a formatted error string containing `req.path` and the underlying [`tonic::Status`].
 pub async fn invoke_raw_ok<S>(service: S, req: &RawRequest) -> Result<RawResponseSummary, String>
 where
     S: Service<Request<Body>, Response = Response<Body>>,
@@ -199,6 +223,11 @@ where
 }
 
 /// Sends an uncompressed unary gRPC request and decodes the single response message `R`.
+///
+/// # Errors
+///
+/// Returns a [`tonic::Status`] if streaming fails, the response frame count is not `1`, or `R`
+/// fails protobuf decoding.
 pub async fn invoke_raw_decode<S, R>(service: S, req: &RawRequest) -> Result<R, Status>
 where
     S: Service<Request<Body>, Response = Response<Body>>,
@@ -213,34 +242,57 @@ where
             items.len()
         )));
     }
-    Ok(items.pop().expect("len checked == 1"))
+    items
+        .pop()
+        .ok_or_else(|| Status::internal(format!("missing decoded frame for {}", req.path)))
 }
 
 /// Sends an uncompressed gRPC request and decodes all streamed response messages into `Vec<R>`.
+///
+/// # Errors
+///
+/// Returns a [`tonic::Status`] on dispatch failure, invalid/truncated gRPC frames, missing or
+/// non-`OK` `grpc-status`, or protobuf decoding failure.
 pub async fn invoke_raw_decode_stream<S, R>(service: S, req: &RawRequest) -> Result<Vec<R>, Status>
 where
     S: Service<Request<Body>, Response = Response<Body>>,
     S::Error: fmt::Display,
     R: Message + Default,
 {
+    let mut decoder = GrpcFrameDecoder::default();
+    let mut messages = Vec::new();
+    drive_unary_response_stream(service, req, |chunk| {
+        decoder.push_chunk(chunk, |payload| {
+            let decoded = R::decode(payload)
+                .map_err(|err| Status::internal(format!("failed to decode {}: {err}", req.path)))?;
+            messages.push(decoded);
+            Ok(())
+        })
+    })
+    .await?;
+    decoder.finish()?;
+    Ok(messages)
+}
+
+async fn drive_unary_response_stream<S, F>(
+    service: S,
+    req: &RawRequest,
+    mut on_chunk: F,
+) -> Result<(), Status>
+where
+    S: Service<Request<Body>, Response = Response<Body>>,
+    S::Error: fmt::Display,
+    F: FnMut(&[u8]) -> Result<(), Status>,
+{
     let resp = dispatch_unary_request(service, req).await?;
     let mut saw_status = check_initial_response(&resp)?;
 
     let mut body = resp.into_body();
-    let mut decoder = GrpcFrameDecoder::default();
-    let mut messages = Vec::new();
-
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res
             .map_err(|err| Status::internal(format!("gRPC response body error: {err}")))?;
         match frame.into_data() {
-            Ok(chunk) => decoder.push_chunk(&chunk, |payload| {
-                let decoded = R::decode(payload).map_err(|err| {
-                    Status::internal(format!("failed to decode {}: {err}", req.path))
-                })?;
-                messages.push(decoded);
-                Ok(())
-            })?,
+            Ok(chunk) => on_chunk(&chunk)?,
             Err(frame) => {
                 if let Ok(trailers) = frame.into_trailers()
                     && let Some(status_res) = extract_grpc_status(&trailers)?
@@ -258,8 +310,7 @@ where
             req.path
         )));
     }
-    decoder.finish()?;
-    Ok(messages)
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -287,6 +338,10 @@ pub struct RawListenHandle {
 
 impl RawListenHandle {
     /// Sends an already-encoded gRPC [`ListenRequest`] frame on the outbound request stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the outbound request channel is closed or already taken.
     pub async fn send_frame(&self, frame: Bytes) -> Result<(), String> {
         let tx = self
             .req_tx
@@ -298,70 +353,100 @@ impl RawListenHandle {
     }
 
     /// Encodes and sends a [`ListenRequest`] on the outbound request stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if sending the encoded frame fails.
     pub async fn send_request(&self, req: &ListenRequest) -> Result<(), String> {
         self.send_frame(encode_grpc_frame(req)).await
     }
 
-    /// Waits until the initial `TargetChange(NoChange)` `read_time` arrives.
-    pub async fn wait_for_initial(&self, timeout: Duration) -> Result<Timestamp, String> {
-        let state = self
-            .wait_until(timeout, |s| s.latest_read_time.is_some())
-            .await?;
-        Ok(state
-            .latest_read_time
-            .expect("predicate guarantees latest_read_time is Some"))
+    /// Waits without an internal timer until the initial `TargetChange(NoChange)` `read_time`
+    /// arrives.
+    ///
+    /// Callers waiting across many handles should wrap a batch of these futures in one outer
+    /// `tokio::time::timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error immediately on stream errors, premature clean EOF, or collector task
+    /// shutdown.
+    pub async fn wait_until_initial(&self) -> Result<Timestamp, String> {
+        self.wait_until(|s| s.latest_read_time).await
     }
 
-    /// Waits until a `TargetChange(NoChange)` reports `read_time >= min_ts`, failing immediately on
-    /// stream error or EOF.
+    /// Waits without an internal timer until a `TargetChange(NoChange)` reports
+    /// `read_time >= min_ts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error immediately on stream errors, premature clean EOF, or collector task
+    /// shutdown.
+    pub async fn wait_until_read_time(&self, min_ts: &Timestamp) -> Result<(), String> {
+        self.wait_until(|s| s.latest_read_time.filter(|rt| rt >= min_ts).map(|_| ()))
+            .await
+    }
+
+    /// Waits up to `timeout` until the initial `TargetChange(NoChange)` `read_time` arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on timeout, stream errors, premature clean EOF, or collector task shutdown.
+    pub async fn wait_for_initial(&self, timeout: Duration) -> Result<Timestamp, String> {
+        tokio::time::timeout(timeout, self.wait_until_initial())
+            .await
+            .map_err(|_| self.format_timeout_error(timeout))?
+    }
+
+    /// Waits up to `timeout` until a `TargetChange(NoChange)` reports `read_time >= min_ts`,
+    /// failing immediately on stream error or EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on timeout, stream errors, premature clean EOF, or collector task shutdown.
     pub async fn wait_for_read_time(
         &self,
         min_ts: &Timestamp,
         timeout: Duration,
     ) -> Result<(), String> {
-        self.wait_until(timeout, |s| {
-            s.latest_read_time.as_ref().is_some_and(|rt| rt >= min_ts)
-        })
-        .await
-        .map(|_| ())
+        tokio::time::timeout(timeout, self.wait_until_read_time(min_ts))
+            .await
+            .map_err(|_| self.format_timeout_error(timeout))?
     }
 
-    async fn wait_until(
+    /// Formats a diagnostic timeout error string capturing the latest stream state.
+    #[must_use]
+    pub fn format_timeout_error(&self, timeout: Duration) -> String {
+        let state = self.state_rx.borrow();
+        format!(
+            "timed out after {timeout:?} waiting on listen stream (latest_read_time={:?}, eof={}, \
+             err={:?})",
+            state.latest_read_time, state.eof, state.stream_error
+        )
+    }
+
+    async fn wait_until<T>(
         &self,
-        timeout: Duration,
-        pred: impl Fn(&ListenState) -> bool,
-    ) -> Result<ListenState, String> {
+        mut pred: impl FnMut(&ListenState) -> Option<T>,
+    ) -> Result<T, String> {
         let mut rx = self.state_rx.clone();
-        tokio::time::timeout(timeout, async move {
-            loop {
-                {
-                    let state = rx.borrow_and_update();
-                    if let Some(status) = &state.stream_error {
-                        return Err(format!("listen stream error: {status}"));
-                    }
-                    if pred(&state) {
-                        return Ok(state.clone());
-                    }
-                    if state.eof {
-                        return Err(
-                            "listen stream closed cleanly before expected read_time".to_owned()
-                        );
-                    }
+        loop {
+            {
+                let state = rx.borrow_and_update();
+                if let Some(status) = &state.stream_error {
+                    return Err(format!("listen stream error: {status}"));
                 }
-                if rx.changed().await.is_err() {
-                    return Err("listen collector stopped before expected read_time".to_owned());
+                if let Some(value) = pred(&state) {
+                    return Ok(value);
+                }
+                if state.eof {
+                    return Err("listen stream closed cleanly before expected read_time".to_owned());
                 }
             }
-        })
-        .await
-        .map_err(|_| {
-            let state = self.state_rx.borrow();
-            format!(
-                "timed out after {timeout:?} waiting on listen stream (latest_read_time={:?}, \
-                 eof={}, err={:?})",
-                state.latest_read_time, state.eof, state.stream_error
-            )
-        })?
+            if rx.changed().await.is_err() {
+                return Err("listen collector stopped before expected read_time".to_owned());
+            }
+        }
     }
 
     /// Returns the latest observed reset counts.
@@ -377,6 +462,10 @@ impl RawListenHandle {
     }
 
     /// Closes the outbound request stream and awaits collector EOF before database teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the collector task panicked or observed a fatal stream error.
     pub async fn close(mut self) -> Result<ListenCounts, String> {
         self.req_tx.take();
         if let Some(task) = self.collector_task.take() {
@@ -402,6 +491,11 @@ impl Drop for RawListenHandle {
 
 /// Opens an uncompressed bidirectional `/google.firestore.v1.Firestore/Listen` stream over
 /// `service` and spawns its background frame-collector task.
+///
+/// # Errors
+///
+/// Returns a [`tonic::Status`] if HTTP request construction fails, tower dispatch fails, or
+/// initial response headers indicate an error.
 pub async fn open_raw_listen<S>(service: S) -> Result<RawListenHandle, Status>
 where
     S: Service<Request<Body>, Response = Response<Body>>,
@@ -622,6 +716,18 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn parse_grpc_header(buf: &[u8; 5]) -> Result<usize, Status> {
+    let flag = buf[0];
+    if flag != 0x00 {
+        return Err(Status::internal(format!(
+            "unexpected compressed or invalid gRPC frame flag: 0x{flag:02x}"
+        )));
+    }
+    let len_u32 = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    usize::try_from(len_u32)
+        .map_err(|_| Status::internal("gRPC frame length exceeds platform usize"))
+}
+
 /// Zero-buffering streaming gRPC frame parser used by [`invoke_raw`].
 enum FrameState {
     Header { buf: [u8; 5], filled: usize },
@@ -654,13 +760,7 @@ impl RawFrameParser {
                     *filled += take;
                     chunk = &chunk[take..];
                     if *filled == 5 {
-                        let flag = buf[0];
-                        if flag != 0x00 {
-                            return Err(Status::internal(format!(
-                                "unexpected compressed or invalid gRPC frame flag: 0x{flag:02x}"
-                            )));
-                        }
-                        let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                        let len = parse_grpc_header(buf)?;
                         self.frame_count += 1;
                         self.body_bytes += len;
                         if len == 0 {
@@ -742,19 +842,7 @@ impl GrpcFrameDecoder {
                 chunk = &chunk[take..];
                 if self.header_filled == 5 {
                     self.header_filled = 0;
-                    if self.header[0] != 0x00 {
-                        return Err(Status::internal(format!(
-                            "unexpected compressed or invalid gRPC frame flag: 0x{:02x}",
-                            self.header[0]
-                        )));
-                    }
-                    let len = u32::from_be_bytes([
-                        self.header[1],
-                        self.header[2],
-                        self.header[3],
-                        self.header[4],
-                    ]) as usize;
-                    self.payload_len = Some(len);
+                    self.payload_len = Some(parse_grpc_header(&self.header)?);
                 }
             }
         }

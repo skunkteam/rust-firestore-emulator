@@ -1,3 +1,5 @@
+//! Shared `clap` CLI definitions for `bench-report` and the `memory` DHAT benchmark binary.
+
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -15,6 +17,7 @@ use crate::catalog::SuiteFilter;
     about = "Coordinate emulator benchmarks, baseline snapshots, and PR comparison reports"
 )]
 pub struct BenchReportCli {
+    /// Selected coordinator subcommand.
     #[command(subcommand)]
     pub command: BenchReportCommand,
 }
@@ -22,27 +25,40 @@ pub struct BenchReportCli {
 /// Subcommands supported by `bench-report`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum BenchReportCommand {
-    /// List all 21 canonical benchmark scenario IDs.
+    /// List all canonical benchmark scenario IDs.
     List,
     /// Compare two saved baselines and render a GitHub-Flavored Markdown report.
     Compare {
         /// Saved baseline name for the "before" snapshot.
-        base:  String,
+        base: String,
         /// Saved baseline name for the "after" snapshot.
-        head:  String,
+        head: String,
+        /// Optional positional suite filter.
+        #[arg(value_enum, value_name = "SUITE")]
+        suite_pos: Option<SuiteFilter>,
         /// Restrict the comparison output to a single suite.
-        #[arg(long, value_enum)]
-        suite: Option<SuiteFilter>,
+        #[arg(
+            long = "suite",
+            value_enum,
+            value_name = "SUITE",
+            conflicts_with = "suite_pos"
+        )]
+        suite_flag: Option<SuiteFilter>,
     },
     /// Run benchmarks and atomically persist a provenance-tagged baseline snapshot.
     Save {
         /// Baseline snapshot name (letters, digits, '.', '_', '-' only).
         name: String,
         /// Optional positional suite filter.
-        #[arg(value_enum)]
+        #[arg(value_enum, value_name = "SUITE")]
         suite_pos: Option<SuiteFilter>,
         /// Optional `--suite` flag filter.
-        #[arg(long = "suite", value_enum, conflicts_with = "suite_pos")]
+        #[arg(
+            long = "suite",
+            value_enum,
+            value_name = "SUITE",
+            conflicts_with = "suite_pos"
+        )]
         suite_flag: Option<SuiteFilter>,
         /// Run reduced Quick workload scales.
         #[arg(long, env = "BENCH_QUICK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
@@ -66,10 +82,15 @@ pub enum BenchReportCommand {
 
 impl BenchReportCommand {
     /// Returns the selected suite filter for `Compare` or `Save`, if any.
+    #[must_use]
     pub const fn suite(&self) -> Option<SuiteFilter> {
         match self {
-            Self::Compare { suite, .. } => *suite,
-            Self::Save {
+            Self::Compare {
+                suite_pos,
+                suite_flag,
+                ..
+            }
+            | Self::Save {
                 suite_pos,
                 suite_flag,
                 ..
@@ -89,6 +110,7 @@ impl BenchReportCommand {
     about = "DHAT heap benchmark runner and isolated scenario worker"
 )]
 pub struct MemoryCli {
+    /// Selected subcommand (prints usage and exits `0` when omitted).
     #[command(subcommand)]
     pub command: Option<MemoryCommand>,
 }
@@ -109,6 +131,7 @@ pub enum MemoryCommand {
         quick: bool,
     },
     /// Execute one isolated scenario under `dhat::Alloc`.
+    #[command(hide = true)]
     Worker {
         /// Canonical scenario ID (`<suite>/<scenario>/<edition>`).
         scenario_id: String,
@@ -133,23 +156,58 @@ pub enum MemoryCommand {
 }
 
 /// Parses `MemoryCli` from `std::env::args_os()`, stripping Cargo's injected `--bench` flag.
+///
+/// # Errors
+///
+/// Returns a [`clap::Error`] if argument parsing fails or help/version output is requested.
 pub fn parse_memory_cli() -> Result<MemoryCli, clap::Error> {
     parse_memory_cli_from(env::args_os())
 }
 
 /// Parses `MemoryCli` from an argument iterator, stripping Cargo's injected `--bench` flag.
+///
+/// `"--bench"` is stripped only when `idx > 0`, before `"--"`, and not immediately following a
+/// value-taking option (`--out`, `--dhat-json`, `--suite`).
+///
+/// # Errors
+///
+/// Returns a [`clap::Error`] if argument parsing fails or help/version output is requested.
 pub fn parse_memory_cli_from<I, T>(args: I) -> Result<MemoryCli, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let filtered = args.into_iter().enumerate().filter_map(|(idx, arg)| {
+    let mut filtered = Vec::new();
+    let mut after_double_dash = false;
+    let mut expecting_value = false;
+
+    for (idx, arg) in args.into_iter().enumerate() {
         let os: OsString = arg.into();
-        if idx > 0 && os == OsStr::new("--bench") {
-            None
-        } else {
-            Some(os)
+        if idx == 0 || after_double_dash {
+            filtered.push(os);
+            continue;
         }
-    });
+        if expecting_value {
+            expecting_value = false;
+            filtered.push(os);
+            continue;
+        }
+        if os == OsStr::new("--") {
+            after_double_dash = true;
+            filtered.push(os);
+            continue;
+        }
+        if os == OsStr::new("--bench") {
+            continue;
+        }
+        if os == OsStr::new("--out")
+            || os == OsStr::new("--dhat-json")
+            || os == OsStr::new("--suite")
+        {
+            expecting_value = true;
+        }
+        filtered.push(os);
+    }
+
     MemoryCli::try_parse_from(filtered)
 }

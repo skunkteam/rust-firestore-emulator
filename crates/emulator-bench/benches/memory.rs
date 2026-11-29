@@ -1,3 +1,5 @@
+//! DHAT heap benchmark runner and isolated per-scenario worker (`harness = false`).
+
 #![allow(unused_crate_dependencies)]
 
 #[global_allocator]
@@ -5,9 +7,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 
 use std::{
     collections::BTreeMap,
-    env,
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    env, fs,
     path::Path,
     process::{Command, ExitCode, Stdio},
     time::Duration,
@@ -16,15 +16,19 @@ use std::{
 use clap::CommandFactory;
 use emulator_bench::{
     bench_tmp_dir,
-    catalog::{DhatScope, ScaleMode, SuiteFilter, find_scenario, scenarios_for_suite},
+    catalog::{
+        DhatScope, ScaleMode, ScenarioDescriptor, SuiteFilter, require_scenario,
+        scenarios_for_suite,
+    },
     cli::{MemoryCli, MemoryCommand, parse_memory_cli},
     fixtures::{bench_root_ref, pre_intern_ids},
-    report::MemoryMetrics,
-    suites,
+    report::{MemoryMetrics, write_json_atomic},
+    suites::{self, SuiteRunStats},
 };
-use emulator_database::{FirestoreConfig, FirestoreProject};
+use emulator_database::{FirestoreConfig, FirestoreProject, reference::RootRef};
 
 const DEFAULT_WORKER_TIMEOUT_SECS: u64 = 180;
+const MAX_WORKER_TIMEOUT_SECS: u64 = 86_400;
 
 fn main() -> ExitCode {
     let cli = match parse_memory_cli() {
@@ -41,10 +45,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    assert!(
-        !cfg!(debug_assertions),
-        "benches/memory must run without debug assertions (use `cargo bench`)"
-    );
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "error: benches/memory must run without debug assertions (use `just bench-save`, \
+             `just bench-profile`, or `cargo bench --package emulator-bench --bench memory`)"
+        );
+        return ExitCode::FAILURE;
+    }
 
     let result = match command {
         MemoryCommand::Run { out, suite, quick } => run_suite(&out, suite, quick),
@@ -66,23 +73,36 @@ fn main() -> ExitCode {
     }
 }
 
+fn validate_output_file_path(path: &Path, flag: &str) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("invalid {flag} path '': path must not be empty"));
+    }
+    if path.file_name().is_none() {
+        return Err(format!(
+            "invalid {flag} path {}: missing file name",
+            path.display()
+        ));
+    }
+    if path.is_dir() {
+        return Err(format!(
+            "invalid {flag} path {}: target is a directory",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn run_worker(
     scenario_id: &str,
     quick: bool,
     dhat_json: Option<&Path>,
     leak: bool,
 ) -> Result<(), String> {
-    let desc = find_scenario(scenario_id).ok_or_else(|| {
-        format!(
-            "unknown scenario ID '{scenario_id}'; run `just bench-list` to list all 21 canonical \
-             IDs"
-        )
-    })?;
-    let mode = if quick {
-        ScaleMode::Quick
-    } else {
-        ScaleMode::Balanced
-    };
+    let desc = require_scenario(scenario_id)?;
+    if let Some(json_path) = dhat_json {
+        validate_output_file_path(json_path, "--dhat-json")?;
+    }
+    let mode = ScaleMode::from_quick(quick);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -103,111 +123,146 @@ fn run_worker(
             .await
             .map_err(|err| format!("Tokio warmup task failed: {err}"))?;
 
-        if let Some(json_path) = dhat_json {
-            if let Some(parent) = json_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|err| {
-                    format!(
-                        "failed to create DHAT output directory {}: {err}",
-                        parent.display()
-                    )
-                })?;
-            }
-
-            match desc.dhat_scope {
-                DhatScope::Retention => {
-                    let profiler = dhat::Profiler::builder().file_name(json_path).build();
-                    let mut state = suites::seed(desc.key, project, mode).await?;
-                    let _stats = suites::run_measured(desc.key, project, mode, &mut state).await?;
-                    if leak {
-                        suites::teardown(desc.key, project, state).await?;
-                        drop(profiler);
-                    } else {
-                        drop(state);
-                        drop(profiler);
-                        project.clear_database(&root).await;
-                    }
-                }
-                DhatScope::Peak => {
-                    let mut state = suites::seed(desc.key, project, mode).await?;
-                    let profiler = dhat::Profiler::builder().file_name(json_path).build();
-                    let _stats = suites::run_measured(desc.key, project, mode, &mut state).await?;
-                    if leak {
-                        suites::teardown(desc.key, project, state).await?;
-                        drop(profiler);
-                    } else {
-                        drop(profiler);
-                        suites::teardown(desc.key, project, state).await?;
-                    }
-                }
-            }
-
-            drop(interned);
-            return Ok(());
+        if let Some(json_path) = dhat_json
+            && let Some(parent) = json_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create DHAT output directory {}: {err}",
+                    parent.display()
+                )
+            })?;
         }
 
-        let metrics = match desc.dhat_scope {
-            DhatScope::Retention => {
-                let profiler = dhat::Profiler::builder().testing().build();
-                let mut state = suites::seed(desc.key, project, mode).await?;
-                let stats = suites::run_measured(desc.key, project, mode, &mut state).await?;
-                drop(state);
-                let live = dhat::HeapStats::get();
-                project.clear_database(&root).await;
-                let post_clear = dhat::HeapStats::get();
-                drop(profiler);
-
-                let retained =
-                    (live.curr_bytes as u64).saturating_sub(post_clear.curr_bytes as u64);
-                if let Some(min_expected) = suites::expected_min_retained_blob_bytes(desc.key, mode)
-                    && retained < min_expected
-                {
-                    return Err(format!(
-                        "{}: retained_bytes ({retained}) fell below expected blob floor \
-                         ({min_expected})",
-                        desc.canonical_id
-                    ));
-                }
-
-                MemoryMetrics {
-                    retained_bytes:  Some(retained),
-                    residual_bytes:  post_clear.curr_bytes as u64,
-                    peak_bytes:      live.max_bytes as u64,
-                    alloc_bytes:     live.total_bytes,
-                    alloc_blocks:    live.total_blocks,
-                    aborted_retries: stats.aborted_retries,
-                }
-            }
-            DhatScope::Peak => {
-                let mut state = suites::seed(desc.key, project, mode).await?;
-                let profiler = dhat::Profiler::builder().testing().build();
-                let stats = suites::run_measured(desc.key, project, mode, &mut state).await?;
-                let live = dhat::HeapStats::get();
-                suites::teardown(desc.key, project, state).await?;
-                let post_clear = dhat::HeapStats::get();
-                drop(profiler);
-
-                MemoryMetrics {
-                    retained_bytes:  None,
-                    residual_bytes:  post_clear.curr_bytes as u64,
-                    peak_bytes:      live.max_bytes as u64,
-                    alloc_bytes:     live.total_bytes,
-                    alloc_blocks:    live.total_blocks,
-                    aborted_retries: stats.aborted_retries,
-                }
-            }
-        };
-
+        let metrics_opt = execute_dhat_scope(desc, project, &root, mode, dhat_json, leak).await?;
         drop(interned);
-        let line = serde_json::to_string(&metrics)
-            .map_err(|err| format!("failed to serialize MemoryMetrics: {err}"))?;
-        println!("{line}");
+
+        if let Some(metrics) = metrics_opt {
+            let line = serde_json::to_string(&metrics)
+                .map_err(|err| format!("failed to serialize MemoryMetrics: {err}"))?;
+            println!("{line}");
+        }
         Ok(())
     })
 }
 
+fn build_profiler(dhat_json: Option<&Path>) -> dhat::Profiler {
+    match dhat_json {
+        Some(json_path) => dhat::Profiler::builder().file_name(json_path).build(),
+        None => dhat::Profiler::builder().testing().build(),
+    }
+}
+
+async fn execute_dhat_scope(
+    desc: &ScenarioDescriptor,
+    project: &'static FirestoreProject,
+    root: &RootRef,
+    mode: ScaleMode,
+    dhat_json: Option<&Path>,
+    leak: bool,
+) -> Result<Option<MemoryMetrics>, String> {
+    let (stats, live, post_clear) = match desc.dhat_scope {
+        DhatScope::Retention => {
+            let profiler = build_profiler(dhat_json);
+            let mut state = suites::seed(desc.key, project, mode).await?;
+            let stats = suites::run_measured(desc.key, mode, &mut state).await?;
+            if dhat_json.is_some() {
+                if leak {
+                    suites::teardown(project, state).await?;
+                    drop(profiler);
+                } else {
+                    drop(state);
+                    drop(profiler);
+                    project.clear_database(root).await;
+                }
+                return Ok(None);
+            }
+            drop(state);
+            let live = dhat::HeapStats::get();
+            project.clear_database(root).await;
+            let post_clear = dhat::HeapStats::get();
+            drop(profiler);
+            (stats, live, post_clear)
+        }
+        DhatScope::Peak => {
+            let mut state = suites::seed(desc.key, project, mode).await?;
+            let profiler = build_profiler(dhat_json);
+            let stats = suites::run_measured(desc.key, mode, &mut state).await?;
+            if dhat_json.is_some() {
+                if leak {
+                    suites::teardown(project, state).await?;
+                    drop(profiler);
+                } else {
+                    drop(profiler);
+                    suites::teardown(project, state).await?;
+                }
+                return Ok(None);
+            }
+            let live = dhat::HeapStats::get();
+            suites::teardown(project, state).await?;
+            let post_clear = dhat::HeapStats::get();
+            drop(profiler);
+            (stats, live, post_clear)
+        }
+    };
+
+    build_memory_metrics(desc, mode, stats, &live, &post_clear).map(Some)
+}
+
+fn build_memory_metrics(
+    desc: &ScenarioDescriptor,
+    mode: ScaleMode,
+    stats: SuiteRunStats,
+    live: &dhat::HeapStats,
+    post_clear: &dhat::HeapStats,
+) -> Result<MemoryMetrics, String> {
+    let live_curr = u64::try_from(live.curr_bytes)
+        .map_err(|err| format!("{}: invalid live.curr_bytes: {err}", desc.canonical_id))?;
+    let post_clear_curr = u64::try_from(post_clear.curr_bytes).map_err(|err| {
+        format!(
+            "{}: invalid post_clear.curr_bytes: {err}",
+            desc.canonical_id
+        )
+    })?;
+    let peak_bytes = u64::try_from(live.max_bytes)
+        .map_err(|err| format!("{}: invalid live.max_bytes: {err}", desc.canonical_id))?;
+
+    let retained_bytes = match desc.dhat_scope {
+        DhatScope::Retention => {
+            let retained = live_curr.checked_sub(post_clear_curr).ok_or_else(|| {
+                format!(
+                    "{}: post_clear.curr_bytes ({post_clear_curr}) exceeded live.curr_bytes \
+                     ({live_curr})",
+                    desc.canonical_id
+                )
+            })?;
+            if let Some(min_expected) = suites::expected_min_retained_blob_bytes(desc.key, mode)
+                && retained < min_expected
+            {
+                return Err(format!(
+                    "{}: retained_bytes ({retained}) fell below expected blob floor \
+                     ({min_expected})",
+                    desc.canonical_id
+                ));
+            }
+            Some(retained)
+        }
+        DhatScope::Peak => None,
+    };
+
+    Ok(MemoryMetrics {
+        retained_bytes,
+        residual_bytes: post_clear_curr,
+        peak_bytes,
+        alloc_bytes: live.total_bytes,
+        alloc_blocks: live.total_blocks,
+        aborted_retries: stats.aborted_retries,
+    })
+}
+
 fn run_suite(out: &Path, suite: Option<SuiteFilter>, quick: bool) -> Result<(), String> {
+    validate_output_file_path(out, "--out")?;
     let scenarios = scenarios_for_suite(suite);
     let exe = env::current_exe()
         .map_err(|err| format!("failed to resolve current memory executable: {err}"))?;
@@ -241,7 +296,8 @@ fn run_suite(out: &Path, suite: Option<SuiteFilter>, quick: bool) -> Result<(), 
                 .await
                 .map_err(|_| {
                     format!(
-                        "DHAT worker for '{}' timed out after {}s",
+                        "DHAT worker for '{}' timed out after {}s (override via \
+                         BENCH_WORKER_TIMEOUT_SECS)",
                         desc.canonical_id,
                         timeout.as_secs()
                     )
@@ -304,12 +360,7 @@ fn run_suite(out: &Path, suite: Option<SuiteFilter>, quick: bool) -> Result<(), 
 }
 
 fn run_profile(scenario_id: &str, leak: bool) -> Result<(), String> {
-    let desc = find_scenario(scenario_id).ok_or_else(|| {
-        format!(
-            "unknown scenario ID '{scenario_id}'; run `just bench-list` to list all 21 canonical \
-             IDs"
-        )
-    })?;
+    let desc = require_scenario(scenario_id)?;
     let dhat_dir = bench_tmp_dir().join("dhat");
     fs::create_dir_all(&dhat_dir).map_err(|err| {
         format!(
@@ -350,83 +401,23 @@ fn run_profile(scenario_id: &str, leak: bool) -> Result<(), String> {
 
 fn resolve_worker_timeout() -> Result<Duration, String> {
     match env::var("BENCH_WORKER_TIMEOUT_SECS") {
-        Ok(raw) if !raw.trim().is_empty() => {
+        Err(env::VarError::NotPresent) => Ok(Duration::from_secs(DEFAULT_WORKER_TIMEOUT_SECS)),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("BENCH_WORKER_TIMEOUT_SECS contains non-UTF-8 data".to_owned())
+        }
+        Ok(raw) if raw.trim().is_empty() => Ok(Duration::from_secs(DEFAULT_WORKER_TIMEOUT_SECS)),
+        Ok(raw) => {
             let secs: u64 = raw
                 .trim()
                 .parse()
                 .map_err(|err| format!("invalid BENCH_WORKER_TIMEOUT_SECS={raw:?}: {err}"))?;
-            if secs == 0 {
-                return Err("BENCH_WORKER_TIMEOUT_SECS must be > 0".to_owned());
+            if secs == 0 || secs > MAX_WORKER_TIMEOUT_SECS {
+                return Err(format!(
+                    "BENCH_WORKER_TIMEOUT_SECS must be in 1..={MAX_WORKER_TIMEOUT_SECS} (got \
+                     {secs})"
+                ));
             }
             Ok(Duration::from_secs(secs))
         }
-        _ => Ok(Duration::from_secs(DEFAULT_WORKER_TIMEOUT_SECS)),
     }
-}
-
-fn write_json_atomic(path: &Path, value: &BTreeMap<String, MemoryMetrics>) -> Result<(), String> {
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(parent).map_err(|err| {
-        format!(
-            "failed to create output directory {}: {err}",
-            parent.display()
-        )
-    })?;
-
-    let file_stem = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("memory-run.json");
-    let mut opened = None;
-    for seq in 0..64 {
-        let candidate = parent.join(format!(".{file_stem}.{}.{seq}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                opened = Some((candidate, file));
-                break;
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(format!(
-                    "failed to create temp memory JSON {}: {err}",
-                    candidate.display()
-                ));
-            }
-        }
-    }
-    let (tmp_path, mut file) = opened.ok_or_else(|| {
-        format!(
-            "failed to allocate temp memory JSON in {}",
-            parent.display()
-        )
-    })?;
-
-    let encoded = serde_json::to_vec_pretty(value)
-        .map_err(|err| format!("failed to serialize MemoryMetrics map: {err}"))?;
-    let write_res = (|| -> Result<(), std::io::Error> {
-        file.write_all(&encoded)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        if tmp_path.exists() {
-            drop(fs::remove_file(&tmp_path));
-        }
-        return Err(format!(
-            "failed to write memory summary to {}: {err}",
-            path.display()
-        ));
-    }
-    Ok(())
 }

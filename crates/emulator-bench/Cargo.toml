@@ -1,8 +1,12 @@
 [package]
 name = "emulator-bench"
+description = "Local Criterion latency and DHAT heap benchmarking suite for the Firestore emulator"
 version = { workspace = true }
 edition = "2024"
 rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+readme = "README.md"
 publish = false
 autobenches = false
 

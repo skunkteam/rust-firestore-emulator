@@ -1,3 +1,5 @@
+//! Criterion wall-clock latency benchmark harness (`harness = false`).
+
 #![allow(unused_crate_dependencies)]
 
 #[cfg(target_os = "linux")]
@@ -8,25 +10,24 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     env, fs,
-    path::{Path, PathBuf},
+    path::Path,
+    process::ExitCode,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use criterion::{Criterion, SamplingMode};
 use emulator_bench::{
-    bench_tmp_dir,
+    bench_quick_from_env,
     catalog::{SamplingStrategy, ScaleMode, SuiteFilter, scenarios_for_suite},
+    criterion_home,
     fixtures::bench_root_ref,
+    report::write_json_atomic,
     suites,
 };
 use emulator_database::{FirestoreConfig, FirestoreProject};
 
-fn resolve_criterion_home() -> PathBuf {
-    env::var_os("CRITERION_HOME")
-        .filter(|val| !val.is_empty())
-        .map_or_else(|| bench_tmp_dir().join("criterion"), PathBuf::from)
-}
+type Suite5CallLog = Rc<RefCell<BTreeMap<String, Vec<(u64, u64)>>>>;
 
 fn leak_project(enterprise: bool) -> &'static FirestoreProject {
     Box::leak(Box::new(FirestoreProject::new(FirestoreConfig {
@@ -37,32 +38,58 @@ fn leak_project(enterprise: bool) -> &'static FirestoreProject {
 }
 
 fn persist_suite5_retries(
-    criterion_home: &Path,
-    retries: &BTreeMap<String, u64>,
+    crit_home: &Path,
+    calls: &BTreeMap<String, Vec<(u64, u64)>>,
+    sample_size: usize,
 ) -> Result<(), String> {
-    if retries.is_empty() {
+    if calls.is_empty() || env::args_os().any(|arg| arg == "--test") {
         return Ok(());
     }
-    fs::create_dir_all(criterion_home).map_err(|err| {
-        format!(
-            "failed to create criterion home {}: {err}",
-            criterion_home.display()
-        )
-    })?;
-    let path = criterion_home.join("suite5-retries.json");
-    let json = serde_json::to_vec_pretty(retries)
-        .map_err(|err| format!("failed to serialize suite5-retries.json: {err}"))?;
-    fs::write(&path, json).map_err(|err| format!("failed to write {}: {err}", path.display()))
+
+    let expected_iters = u64::try_from(sample_size)
+        .map_err(|_| format!("sample_size ({sample_size}) exceeds u64::MAX"))?;
+    let path = crit_home.join("suite5-retries.json");
+    let mut merged: BTreeMap<String, u64> = if path.exists() {
+        let bytes =
+            fs::read(&path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|err| format!("failed to parse {}: {err}", path.display()))?
+    } else {
+        BTreeMap::new()
+    };
+
+    for (canonical_id, entries) in calls {
+        if entries.len() < sample_size {
+            return Err(format!(
+                "{canonical_id}: expected at least {sample_size} iter_custom calls, got {}",
+                entries.len()
+            ));
+        }
+        let window = &entries[entries.len() - sample_size..];
+        let total_iters: u64 = window.iter().map(|&(_, iters)| iters).sum();
+        if total_iters != expected_iters {
+            return Err(format!(
+                "{canonical_id}: expected iters_per_sample == 1 ({sample_size} iterations across \
+                 {sample_size} samples), got {total_iters}"
+            ));
+        }
+        let measured_retries: u64 = window.iter().map(|&(retries, _)| retries).sum();
+        merged.insert(canonical_id.clone(), measured_retries);
+    }
+
+    write_json_atomic(&path, &merged)
 }
 
-fn main() {
-    let criterion_home = resolve_criterion_home();
-    let quick = env::var_os("BENCH_QUICK").is_some_and(|val| val == "1");
-    let mode = if quick {
-        ScaleMode::Quick
-    } else {
-        ScaleMode::Balanced
+fn main() -> ExitCode {
+    let crit_home = criterion_home();
+    let quick = match bench_quick_from_env() {
+        Ok(quick) => quick,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
     };
+    let mode = ScaleMode::from_quick(quick);
 
     let standard_project = leak_project(false);
     let enterprise_project = leak_project(true);
@@ -78,10 +105,11 @@ fn main() {
         .build()
         .expect("failed to build multi_thread Tokio runtime");
 
-    let suite5_retries: Rc<RefCell<BTreeMap<String, u64>>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let suite5_calls: Suite5CallLog = Rc::new(RefCell::new(BTreeMap::new()));
+    let iter_custom_sample_size = if quick { 10 } else { 20 };
 
     let mut criterion = Criterion::default()
-        .output_directory(&criterion_home)
+        .output_directory(&crit_home)
         .configure_from_args();
 
     for suite in SuiteFilter::ALL {
@@ -127,56 +155,54 @@ fn main() {
                             .block_on(suites::seed(desc.key, project, mode))
                             .expect("seed failed");
                         b.iter(|| {
-                            rt.block_on(suites::run_measured(desc.key, project, mode, &mut state))
+                            rt.block_on(suites::run_measured(desc.key, mode, &mut state))
                                 .expect("run_measured failed")
                         });
-                        rt.block_on(suites::teardown(desc.key, project, state))
+                        rt.block_on(suites::teardown(project, state))
                             .expect("teardown failed");
-                        rt.block_on(project.clear_database(&root));
                     });
                 }
                 SamplingStrategy::IterCustomFlat => {
                     group.sampling_mode(SamplingMode::Flat);
-                    group.sample_size(if quick { 10 } else { 20 });
-                    group.warm_up_time(if quick {
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_millis(500)
-                    });
-                    group.measurement_time(if quick {
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_millis(200)
-                    });
+                    group.sample_size(iter_custom_sample_size);
+                    group.warm_up_time(Duration::from_millis(1));
+                    group.measurement_time(Duration::from_millis(1));
 
                     let root = root.clone();
-                    let retries_map = Rc::clone(&suite5_retries);
+                    let calls_map = Rc::clone(&suite5_calls);
                     group.bench_function(bench_id, |b| {
                         b.iter_custom(|iters| {
                             rt.block_on(async {
                                 let mut elapsed = Duration::ZERO;
+                                let mut call_retries = 0u64;
+                                let mut saw_retries = false;
+
                                 for _ in 0..iters {
                                     project.clear_database(&root).await;
                                     let mut state = suites::seed(desc.key, project, mode)
                                         .await
                                         .expect("seed failed");
                                     let start = Instant::now();
-                                    let stats =
-                                        suites::run_measured(desc.key, project, mode, &mut state)
-                                            .await
-                                            .expect("run_measured failed");
+                                    let stats = suites::run_measured(desc.key, mode, &mut state)
+                                        .await
+                                        .expect("run_measured failed");
                                     elapsed += start.elapsed();
                                     if let Some(retries) = stats.aborted_retries {
-                                        let mut map = retries_map.borrow_mut();
-                                        let entry =
-                                            map.entry(desc.canonical_id.to_owned()).or_insert(0);
-                                        *entry += retries;
+                                        saw_retries = true;
+                                        call_retries += retries;
                                     }
-                                    suites::teardown(desc.key, project, state)
+                                    suites::teardown(project, state)
                                         .await
                                         .expect("teardown failed");
                                 }
-                                project.clear_database(&root).await;
+
+                                if saw_retries {
+                                    calls_map
+                                        .borrow_mut()
+                                        .entry(desc.canonical_id.to_owned())
+                                        .or_default()
+                                        .push((call_retries, iters));
+                                }
                                 elapsed
                             })
                         });
@@ -190,8 +216,12 @@ fn main() {
 
     criterion.final_summary();
 
-    if let Err(err) = persist_suite5_retries(&criterion_home, &suite5_retries.borrow()) {
+    if let Err(err) =
+        persist_suite5_retries(&crit_home, &suite5_calls.borrow(), iter_custom_sample_size)
+    {
         eprintln!("error: {err}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
+
+    ExitCode::SUCCESS
 }

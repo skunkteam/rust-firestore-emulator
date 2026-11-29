@@ -20,8 +20,8 @@
 # just [watch] run [args..]     - Run the application, passing the provided args to `cargo run`
 # just [watch] build [args..]   - Build the application, passing the provided args to `cargo build`
 # just [watch] sdk-test         - Build `--no-default-features` and run the JS SDK conformance suite
-# just bench-list               - List all canonical benchmark scenario IDs
-# just bench-save <name> [flags]- Run benchmarks and save baseline JSON under ./tmp/bench/baselines/
+# just bench-list                          - List all canonical benchmark scenario IDs
+# just bench-save <name> [flags]           - Run benchmarks and save baseline JSON under ./tmp/bench/baselines/
 # just bench-compare <base> <head> [flags] - Compare two saved baselines and render Markdown
 # just bench-profile <scenario> [--leak]   - Capture a symbolized DHAT heap profile for one scenario
 #
@@ -164,34 +164,29 @@ sdk-test: (build "--no-default-features") sdk-deps
 watch *cmd:
     cargo watch --ignore test-suite --ignore tmp --ignore lcov.info --clear --shell 'just {{ cmd }}'
 
-# List all canonical benchmark scenario IDs
-bench-list:
+[private]
+[positional-arguments]
+_bench-report *args:
     #!/usr/bin/env bash
     set -euo pipefail
     export BENCH_TMP_DIR="${BENCH_TMP_DIR:-{{ justfile_directory() }}/tmp/bench}"
-    export CRITERION_HOME="${BENCH_TMP_DIR}/criterion"
-    exec env -u RUST_LOG cargo run --quiet --no-default-features --package emulator-bench --bin bench-report -- list
+    export CRITERION_HOME="${CRITERION_HOME:-${BENCH_TMP_DIR}/criterion}"
+    exec env -u RUST_LOG cargo run --quiet --no-default-features --package emulator-bench --bin bench-report -- ${@+"$@"}
+
+# List all canonical benchmark scenario IDs
+bench-list: (_bench-report "list")
 
 # Run benchmarks and save baseline JSON under ./tmp/bench/baselines/
+[positional-arguments]
 bench-save *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export BENCH_TMP_DIR="${BENCH_TMP_DIR:-{{ justfile_directory() }}/tmp/bench}"
-    export CRITERION_HOME="${BENCH_TMP_DIR}/criterion"
-    exec env -u RUST_LOG cargo run --quiet --no-default-features --package emulator-bench --bin bench-report -- save {{ args }}
+    "{{ just_executable() }}" --justfile "{{ justfile() }}" _bench-report save "$@"
 
 # Compare two saved baselines and render Markdown
+[positional-arguments]
 bench-compare *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export BENCH_TMP_DIR="${BENCH_TMP_DIR:-{{ justfile_directory() }}/tmp/bench}"
-    export CRITERION_HOME="${BENCH_TMP_DIR}/criterion"
-    exec env -u RUST_LOG cargo run --quiet --no-default-features --package emulator-bench --bin bench-report -- compare {{ args }}
+    "{{ just_executable() }}" --justfile "{{ justfile() }}" _bench-report compare "$@"
 
 # Capture a symbolized DHAT heap profile for one scenario
+[positional-arguments]
 bench-profile *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export BENCH_TMP_DIR="${BENCH_TMP_DIR:-{{ justfile_directory() }}/tmp/bench}"
-    export CRITERION_HOME="${BENCH_TMP_DIR}/criterion"
-    exec env -u RUST_LOG cargo run --quiet --no-default-features --package emulator-bench --bin bench-report -- profile {{ args }}
+    "{{ just_executable() }}" --justfile "{{ justfile() }}" _bench-report profile "$@"

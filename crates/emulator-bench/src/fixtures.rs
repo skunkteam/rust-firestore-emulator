@@ -1,3 +1,9 @@
+//! Deterministic workload generators, pre-interned IDs, and pre-encoded gRPC fixtures.
+//!
+//! All collection names, document IDs, `SplitMix64` payloads, and protobuf RPC builders used by
+//! Suites 1–5 live here so `pre_intern_ids` and suite workloads stay synchronized against
+//! [`crate::catalog::ScenarioScale`].
+
 use std::collections::HashMap;
 
 use bytes::Bytes;
@@ -29,43 +35,58 @@ use googleapis::{
 };
 
 use crate::{
-    catalog::ScaleMode,
+    catalog::{SUITE5_COUNTER_COUNT, SUITE5_MIN_TASK_DOCS, ScaleMode, ScenarioKey, ScenarioScale},
     wire::{RawRequest, encode_grpc_frame},
 };
 
 /// Fixed deterministic PRNG seed shared across all benchmark datasets.
-pub const BENCH_SEED: u64 = 0x5EED_F12E_5702_E001;
+pub(crate) const BENCH_SEED: u64 = 0x5EED_F12E_5702_E001;
 
 /// Canonical database root string (`projects/bench/databases/(default)`) used across Suites 1–5.
-pub const BENCH_ROOT: &str = "projects/bench/databases/(default)";
+const BENCH_ROOT: &str = "projects/bench/databases/(default)";
 
-/// Canonical documents parent root string (`projects/bench/databases/(default)/documents`).
-pub const BENCH_DOCS_ROOT: &str = "projects/bench/databases/(default)/documents";
+pub(crate) const RPC_GET_DOCUMENT: &str = "/google.firestore.v1.Firestore/GetDocument";
+pub(crate) const RPC_COMMIT: &str = "/google.firestore.v1.Firestore/Commit";
+pub(crate) const RPC_RUN_QUERY: &str = "/google.firestore.v1.Firestore/RunQuery";
+pub(crate) const RPC_RUN_AGGREGATION_QUERY: &str =
+    "/google.firestore.v1.Firestore/RunAggregationQuery";
+pub(crate) const RPC_EXECUTE_PIPELINE: &str = "/google.firestore.v1.Firestore/ExecutePipeline";
+pub(crate) const RPC_BEGIN_TRANSACTION: &str = "/google.firestore.v1.Firestore/BeginTransaction";
 
-pub const RPC_GET_DOCUMENT: &str = "/google.firestore.v1.Firestore/GetDocument";
-pub const RPC_COMMIT: &str = "/google.firestore.v1.Firestore/Commit";
-pub const RPC_RUN_QUERY: &str = "/google.firestore.v1.Firestore/RunQuery";
-pub const RPC_RUN_AGGREGATION_QUERY: &str = "/google.firestore.v1.Firestore/RunAggregationQuery";
-pub const RPC_EXECUTE_PIPELINE: &str = "/google.firestore.v1.Firestore/ExecutePipeline";
-pub const RPC_BEGIN_TRANSACTION: &str = "/google.firestore.v1.Firestore/BeginTransaction";
-pub const RPC_ROLLBACK: &str = "/google.firestore.v1.Firestore/Rollback";
-pub const RPC_LISTEN: &str = "/google.firestore.v1.Firestore/Listen";
+pub(crate) const COL_MVCC_UNTOUCHED: &str = "col_mvcc_untouched";
+pub(crate) const COL_MVCC_BLOBS: &str = "col_mvcc_blobs";
+pub(crate) const COL_MVCC_VERSIONS: &str = "col_mvcc_versions";
+pub(crate) const COL_VEC_UPDATE: &str = "col_vec_update";
+pub(crate) const COL_VEC_1536: &str = "col_vec_1536";
+pub(crate) const COL_VEC_768: &str = "col_vec_768";
+pub(crate) const COL_QUERIES_FLAT: &str = "col_queries_flat";
+pub(crate) const COL_QUERIES_PARENTS: &str = "parents";
+pub(crate) const COL_QUERIES_ITEMS: &str = "items";
+pub(crate) const COL_LISTEN_FEW: &str = "col_listen_few";
+pub(crate) const COL_LISTEN_MANY: &str = "col_listen_many";
+pub(crate) const COL_COUNTERS: &str = "col_counters";
+
+/// Deterministic fill byte used across Suite 1 blob payloads (`mvcc/mutated_bytes_950k`).
+pub(crate) const BLOB_FILL_BYTE: u8 = 0xA5;
+
+/// Base score assigned to Suite 3 documents in `Smoke` mode.
+pub(crate) const SMOKE_QUERY_BASE_SCORE: i64 = 950;
 
 /// Deterministic SplitMix64 PRNG for repeatable benchmark data generation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct SplitMix64 {
+pub(crate) struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
     /// Initializes a generator from `seed`.
     #[must_use]
-    pub const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
     /// Advances the generator and returns the next 64-bit output.
-    pub fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -74,13 +95,17 @@ impl SplitMix64 {
     }
 
     /// Returns a uniform `f64` in `[-1.0, 1.0)`.
-    pub fn next_f64_signed(&mut self) -> f64 {
+    pub(crate) fn next_f64_signed(&mut self) -> f64 {
         let unit = ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
         unit * 2.0 - 1.0
     }
 
-    /// Generates an L2-normalized `f64` unit vector of length `dims` (panics if `dims == 0`).
-    pub fn unit_vector(&mut self, dims: usize) -> Vec<f64> {
+    /// Generates an L2-normalized `f64` unit vector of length `dims`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dims == 0`.
+    pub(crate) fn unit_vector(&mut self, dims: usize) -> Vec<f64> {
         assert!(dims > 0, "unit_vector requires dims > 0");
         let mut coords = Vec::with_capacity(dims);
         let mut norm_sq = 0.0_f64;
@@ -102,29 +127,18 @@ impl SplitMix64 {
     }
 
     /// Generates deterministic printable lowercase ASCII text of exact byte length `len`.
-    pub fn ascii_string(&mut self, len: usize) -> String {
+    pub(crate) fn ascii_string(&mut self, len: usize) -> String {
         let mut out = String::with_capacity(len);
         let mut remaining = len;
         while remaining > 0 {
             let mut word = self.next_u64();
             let chunk = remaining.min(8);
             for _ in 0..chunk {
-                let ch = b'a' + ((word & 0xff) as u8 % 26);
-                out.push(ch as char);
+                let offset = u8::try_from((word & 0xff) % 26).unwrap_or(0);
+                out.push((b'a' + offset) as char);
                 word >>= 8;
             }
             remaining -= chunk;
-        }
-        out
-    }
-
-    /// Generates deterministic raw bytes of exact length `len`.
-    pub fn random_bytes(&mut self, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let word = self.next_u64().to_le_bytes();
-            let take = (len - out.len()).min(8);
-            out.extend_from_slice(&word[..take]);
         }
         out
     }
@@ -134,29 +148,190 @@ impl SplitMix64 {
 /// `residual_bytes` reflects real leaks rather than global atom table churn.
 #[derive(Debug)]
 pub struct InternedIds {
-    pub root: RootRef,
-    pub collections: Vec<CollectionRef>,
-    pub documents: Vec<DocumentRef>,
+    root: RootRef,
+    collections: Vec<CollectionRef>,
+    documents: Vec<DocumentRef>,
+}
+
+impl InternedIds {
+    /// Returns the pre-interned database [`RootRef`].
+    #[must_use]
+    pub fn root(&self) -> &RootRef {
+        &self.root
+    }
+
+    /// Returns all pre-interned [`CollectionRef`] handles.
+    #[must_use]
+    pub fn collections(&self) -> &[CollectionRef] {
+        &self.collections
+    }
+
+    /// Returns all pre-interned [`DocumentRef`] handles.
+    #[must_use]
+    pub fn documents(&self) -> &[DocumentRef] {
+        &self.documents
+    }
 }
 
 /// Parses and retains [`RootRef`], [`CollectionRef`], and [`DocumentRef`] values for the entire
 /// bounded ID vocabulary across Suites 1–5 without touching `project.database(root)`.
+///
+/// Counts are derived directly from `Balanced`-mode [`ScenarioScale`] definitions in
+/// [`crate::catalog`].
+///
+/// # Panics
+///
+/// Panics if `root` combined with the fixed static collection/document paths fails reference
+/// parsing (impossible for valid `RootRef` values).
 #[must_use]
 pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
-    let mut collections = Vec::with_capacity(39);
-    let mut documents = Vec::with_capacity(8_566);
+    let mvcc_untouched_docs = match ScenarioKey::MvccPartialUpdateUntouched
+        .descriptor()
+        .scale(ScaleMode::Balanced)
+    {
+        ScenarioScale::MvccWrite { docs, .. } => docs,
+        _ => unreachable!(),
+    };
+    let mvcc_blobs_docs = match ScenarioKey::MvccMutatedBytes950k
+        .descriptor()
+        .scale(ScaleMode::Balanced)
+    {
+        ScenarioScale::MvccWrite { docs, .. } => docs,
+        _ => unreachable!(),
+    };
+    let mvcc_versions_docs = [
+        ScenarioKey::MvccPointGetLatest,
+        ScenarioKey::MvccPointGetReadTime,
+    ]
+    .into_iter()
+    .map(|key| match key.descriptor().scale(ScaleMode::Balanced) {
+        ScenarioScale::MvccPointGet { docs, .. } => docs,
+        _ => unreachable!(),
+    })
+    .max()
+    .unwrap_or(0);
 
-    let mut intern_range = |col_path: String, count: usize, prefix: &str| {
+    let vec_update_docs = match ScenarioKey::VectorsStoragePartialUpdate
+        .descriptor()
+        .scale(ScaleMode::Balanced)
+    {
+        ScenarioScale::VectorWrite { docs, .. } => docs,
+        _ => unreachable!(),
+    };
+    let vec_1536_docs = [
+        ScenarioKey::VectorsFindNearestCosineStandard,
+        ScenarioKey::VectorsFindNearestCosineEnterprise,
+        ScenarioKey::VectorsFindNearestDotProduct,
+        ScenarioKey::VectorsFindNearestPipeline,
+    ]
+    .into_iter()
+    .map(|key| match key.descriptor().scale(ScaleMode::Balanced) {
+        ScenarioScale::VectorSearch { docs, .. } => docs,
+        _ => unreachable!(),
+    })
+    .max()
+    .unwrap_or(0);
+    let vec_768_docs = match ScenarioKey::VectorsFindNearestEuclideanPrefilter
+        .descriptor()
+        .scale(ScaleMode::Balanced)
+    {
+        ScenarioScale::VectorSearch { docs, .. } => docs,
+        _ => unreachable!(),
+    };
+
+    let queries_flat_docs = [
+        ScenarioKey::QueriesStructuredFull,
+        ScenarioKey::QueriesStructuredProjected,
+        ScenarioKey::QueriesPipelineFilterSortLimit,
+        ScenarioKey::QueriesAggregationStandard,
+        ScenarioKey::QueriesAggregationEnterprise,
+    ]
+    .into_iter()
+    .map(|key| match key.descriptor().scale(ScaleMode::Balanced) {
+        ScenarioScale::FlatQuery { docs, .. } | ScenarioScale::Aggregation { docs, .. } => docs,
+        _ => unreachable!(),
+    })
+    .max()
+    .unwrap_or(0);
+    let (query_parents, query_items_per_parent) = match ScenarioKey::QueriesAllDescendants
+        .descriptor()
+        .scale(ScaleMode::Balanced)
+    {
+        ScenarioScale::AllDescendantsQuery {
+            parents,
+            items_per_parent,
+            ..
+        } => (parents, items_per_parent),
+        _ => unreachable!(),
+    };
+
+    let listen_few_docs = match ScenarioKey::ListenersManyListenersFewDocs
+        .descriptor()
+        .scale(ScaleMode::Balanced)
+    {
+        ScenarioScale::ListenerFanOut { docs, .. } => docs,
+        _ => unreachable!(),
+    };
+    let listen_many_docs = [
+        ScenarioKey::ListenersFewListenersManyDocsEnterLeave,
+        ScenarioKey::ListenersFewListenersManyDocsOrderedReset,
+    ]
+    .into_iter()
+    .map(|key| match key.descriptor().scale(ScaleMode::Balanced) {
+        ScenarioScale::ListenerEnterLeave { docs, .. }
+        | ScenarioScale::ListenerOrderedReset { docs, .. } => docs,
+        _ => unreachable!(),
+    })
+    .max()
+    .unwrap_or(0);
+
+    let (suite5_services, suite5_docs_per_service, suite5_counters) = [
+        ScenarioKey::MultiServiceSimulatedStackStandard,
+        ScenarioKey::MultiServiceSimulatedStackEnterprise,
+    ]
+    .into_iter()
+    .fold(
+        (0usize, 0usize, 0usize),
+        |(svcs, docs, cnts), key| match key.descriptor().scale(ScaleMode::Balanced) {
+            ScenarioScale::MultiService {
+                services,
+                docs_per_service,
+                counters,
+                ..
+            } => (
+                svcs.max(services),
+                docs.max(docs_per_service.max(SUITE5_MIN_TASK_DOCS)),
+                cnts.max(counters).max(SUITE5_COUNTER_COUNT),
+            ),
+            _ => unreachable!(),
+        },
+    );
+
+    let total_collections = 10 + query_parents + suite5_services + 1;
+    let total_documents = mvcc_untouched_docs
+        + mvcc_blobs_docs
+        + mvcc_versions_docs
+        + vec_update_docs
+        + vec_1536_docs
+        + vec_768_docs
+        + queries_flat_docs
+        + query_parents
+        + (query_parents * query_items_per_parent)
+        + listen_few_docs
+        + listen_many_docs
+        + (suite5_services * suite5_docs_per_service)
+        + suite5_counters;
+
+    let mut collections = Vec::with_capacity(total_collections);
+    let mut documents = Vec::with_capacity(total_documents);
+
+    let mut intern_range = |col_path: &str, count: usize, format_id: fn(usize) -> String| {
         let col_ref: CollectionRef = format!("{root}/{col_path}")
             .parse()
             .expect("valid pre-intern collection path");
         for idx in 0..count {
-            let doc_id = if prefix == "counter_" {
-                format!("{prefix}{idx:02}")
-            } else {
-                format!("{prefix}{idx:04}")
-            };
-            let doc_ref: DocumentRef = format!("{col_ref}/{doc_id}")
+            let id = format_id(idx);
+            let doc_ref: DocumentRef = format!("{col_ref}/{id}")
                 .parse()
                 .expect("valid pre-intern document path");
             documents.push(doc_ref);
@@ -165,31 +340,36 @@ pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
     };
 
     // Suite 1 (`mvcc`)
-    intern_range("col_mvcc_untouched".to_owned(), 100, "doc_");
-    intern_range("col_mvcc_blobs".to_owned(), 10, "doc_");
-    intern_range("col_mvcc_versions".to_owned(), 100, "doc_");
+    intern_range(COL_MVCC_UNTOUCHED, mvcc_untouched_docs, doc_id);
+    intern_range(COL_MVCC_BLOBS, mvcc_blobs_docs, doc_id);
+    intern_range(COL_MVCC_VERSIONS, mvcc_versions_docs, doc_id);
 
     // Suite 2 (`vectors`)
-    intern_range("col_vec_update".to_owned(), 100, "doc_");
-    intern_range("col_vec_1536".to_owned(), 1000, "doc_");
-    intern_range("col_vec_768".to_owned(), 1000, "doc_");
+    intern_range(COL_VEC_UPDATE, vec_update_docs, doc_id);
+    intern_range(COL_VEC_1536, vec_1536_docs, doc_id);
+    intern_range(COL_VEC_768, vec_768_docs, doc_id);
 
     // Suite 3 (`queries`)
-    intern_range("col_queries_flat".to_owned(), 2000, "doc_");
-    intern_range("parents".to_owned(), 20, "doc_");
-    for parent_idx in 0..20 {
-        intern_range(format!("parents/doc_{parent_idx:04}/items"), 100, "doc_");
+    intern_range(COL_QUERIES_FLAT, queries_flat_docs, doc_id);
+    intern_range(COL_QUERIES_PARENTS, query_parents, doc_id);
+    for parent_idx in 0..query_parents {
+        let subcol = format!(
+            "{COL_QUERIES_PARENTS}/{}/{COL_QUERIES_ITEMS}",
+            doc_id(parent_idx)
+        );
+        intern_range(&subcol, query_items_per_parent, doc_id);
     }
 
     // Suite 4 (`listeners`)
-    intern_range("col_listen_few".to_owned(), 20, "doc_");
-    intern_range("col_listen_many".to_owned(), 2000, "doc_");
+    intern_range(COL_LISTEN_FEW, listen_few_docs, doc_id);
+    intern_range(COL_LISTEN_MANY, listen_many_docs, doc_id);
 
     // Suite 5 (`multi_service`)
-    for svc_idx in 0..8 {
-        intern_range(format!("tasks_svc_{svc_idx}"), 25, "doc_");
+    for svc_idx in 0..suite5_services {
+        let col = task_collection(svc_idx);
+        intern_range(&col, suite5_docs_per_service, doc_id);
     }
-    intern_range("col_counters".to_owned(), 16, "counter_");
+    intern_range(COL_COUNTERS, suite5_counters, counter_id);
 
     InternedIds {
         root: root.clone(),
@@ -198,7 +378,11 @@ pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
     }
 }
 
-/// Parses [`BENCH_ROOT`] into a [`RootRef`].
+/// Parses the canonical benchmark root (`projects/bench/databases/(default)`) into a [`RootRef`].
+///
+/// # Panics
+///
+/// Panics if the static `BENCH_ROOT` constant fails parsing (unreachable for valid constants).
 #[must_use]
 pub fn bench_root_ref() -> RootRef {
     BENCH_ROOT.parse().expect("BENCH_ROOT is a valid RootRef")
@@ -207,7 +391,7 @@ pub fn bench_root_ref() -> RootRef {
 /// Formats `"projects/<project_id>/databases/<database_id>"` (without `/documents`) for RPC
 /// `.database` fields.
 #[must_use]
-pub fn database_name(root: &RootRef) -> String {
+pub(crate) fn database_name(root: &RootRef) -> String {
     format!(
         "projects/{}/databases/{}",
         root.project_id, root.database_id
@@ -216,25 +400,35 @@ pub fn database_name(root: &RootRef) -> String {
 
 /// Formats `"projects/<project_id>/databases/<database_id>/documents/<collection>/<doc_id>"`.
 #[must_use]
-pub fn doc_path(root: &RootRef, collection: &str, doc_id_str: &str) -> String {
+pub(crate) fn doc_path(root: &RootRef, collection: &str, doc_id_str: &str) -> String {
     format!("{root}/{collection}/{doc_id_str}")
 }
 
 /// Formats canonical benchmark document IDs (`doc_0000`, ...).
 #[must_use]
-pub fn doc_id(idx: usize) -> String {
+pub(crate) fn doc_id(idx: usize) -> String {
     format!("doc_{idx:04}")
 }
 
 /// Formats canonical Suite 5 counter document IDs (`counter_00`, ...).
 #[must_use]
-pub fn counter_id(idx: usize) -> String {
+pub(crate) fn counter_id(idx: usize) -> String {
     format!("counter_{idx:02}")
+}
+
+/// Formats canonical Suite 5 service task collection names (`tasks_svc_0`, ...).
+#[must_use]
+pub(crate) fn task_collection(svc_idx: usize) -> String {
+    format!("tasks_svc_{svc_idx}")
+}
+
+fn to_i64(value: usize) -> i64 {
+    i64::try_from(value).expect("benchmark count fits in i64")
 }
 
 /// Constructs a Firestore pipeline `FieldReferenceValue` expression.
 #[must_use]
-pub fn field_ref_value(field_path: &str) -> Value {
+pub(crate) fn field_ref_value(field_path: &str) -> Value {
     Value {
         value_type: Some(ValueType::FieldReferenceValue(field_path.to_owned())),
     }
@@ -242,7 +436,7 @@ pub fn field_ref_value(field_path: &str) -> Value {
 
 /// Constructs a Firestore pipeline `FunctionValue` expression.
 #[must_use]
-pub fn fn_value(name: &str, args: Vec<Value>) -> Value {
+pub(crate) fn fn_value(name: &str, args: Vec<Value>) -> Value {
     Value {
         value_type: Some(ValueType::FunctionValue(
             googleapis::google::firestore::v1::Function {
@@ -256,7 +450,7 @@ pub fn fn_value(name: &str, args: Vec<Value>) -> Value {
 
 /// Constructs a `StructuredQuery` field filter.
 #[must_use]
-pub fn field_filter(field_path: &str, op: field_filter::Operator, value: Value) -> Filter {
+pub(crate) fn field_filter(field_path: &str, op: field_filter::Operator, value: Value) -> Filter {
     Filter {
         filter_type: Some(FilterType::FieldFilter(FieldFilter {
             field: Some(FieldReference {
@@ -270,7 +464,7 @@ pub fn field_filter(field_path: &str, op: field_filter::Operator, value: Value) 
 
 /// Constructs a `StructuredQuery` `AND` composite filter.
 #[must_use]
-pub fn and_filter(filters: Vec<Filter>) -> Filter {
+pub(crate) fn and_filter(filters: Vec<Filter>) -> Filter {
     Filter {
         filter_type: Some(FilterType::CompositeFilter(CompositeFilter {
             op: composite_filter::Operator::And as i32,
@@ -281,7 +475,7 @@ pub fn and_filter(filters: Vec<Filter>) -> Filter {
 
 /// Constructs an `Update` write for `CommitRequest`, optionally scoped by `update_mask`.
 #[must_use]
-pub fn update_write(
+pub(crate) fn update_write(
     doc_name: String,
     fields: HashMap<String, Value>,
     mask: Option<Vec<&str>>,
@@ -301,9 +495,72 @@ pub fn update_write(
     }
 }
 
-/// Splits `writes` into batched `Commit` requests of at most `batch_size` writes each.
 #[must_use]
-pub fn batch_commit_requests(
+pub(crate) fn commit_request(
+    database: String,
+    writes: Vec<Write>,
+    transaction: Vec<u8>,
+) -> RawRequest {
+    let req = CommitRequest {
+        database,
+        writes,
+        transaction,
+        request_options: None,
+    };
+    RawRequest::new(RPC_COMMIT, &req)
+}
+
+#[must_use]
+fn structured_query(
+    collection_id: &str,
+    all_descendants: bool,
+    select: Option<Projection>,
+    r#where: Option<Filter>,
+    order_by: Vec<Order>,
+    limit: Option<i32>,
+    find_nearest: Option<FindNearest>,
+) -> StructuredQuery {
+    StructuredQuery {
+        select,
+        from: vec![CollectionSelector {
+            collection_id: collection_id.to_owned(),
+            all_descendants,
+        }],
+        r#where,
+        order_by,
+        start_at: None,
+        end_at: None,
+        offset: 0,
+        limit: limit.map(|value| Int32Value { value }),
+        find_nearest,
+    }
+}
+
+#[must_use]
+fn execute_pipeline_request(root: &RootRef, stages: Vec<Stage>) -> RawRequest {
+    let pipeline = StructuredPipeline {
+        pipeline: Some(Pipeline { stages }),
+        options:  HashMap::new(),
+    };
+    let req = ExecutePipelineRequest {
+        database: database_name(root),
+        pipeline_type: Some(execute_pipeline_request::PipelineType::StructuredPipeline(
+            pipeline,
+        )),
+        consistency_selector: None,
+        auto_commit_transaction: false,
+        request_options: None,
+    };
+    RawRequest::new(RPC_EXECUTE_PIPELINE, &req)
+}
+
+/// Splits `writes` into batched `Commit` requests of at most `batch_size` writes each.
+///
+/// # Panics
+///
+/// Panics if `batch_size == 0`.
+#[must_use]
+pub(crate) fn batch_commit_requests(
     database: &str,
     writes: Vec<Write>,
     batch_size: usize,
@@ -313,13 +570,7 @@ pub fn batch_commit_requests(
     let mut iter = writes.into_iter().peekable();
     while iter.peek().is_some() {
         let chunk: Vec<Write> = iter.by_ref().take(batch_size).collect();
-        let req = CommitRequest {
-            database: database.to_owned(),
-            writes: chunk,
-            transaction: Vec::new(),
-            request_options: None,
-        };
-        requests.push(RawRequest::new(RPC_COMMIT, &req));
+        requests.push(commit_request(database.to_owned(), chunk, Vec::new()));
     }
     requests
 }
@@ -327,11 +578,10 @@ pub fn batch_commit_requests(
 /// Allocates a fresh unshared `blob_len` `Bytes` buffer inside the call (`buf[rev % blob_len] ^=
 /// 1`) and returns an encoded 5-byte gRPC `CommitRequest` frame for `mvcc/mutated_bytes_950k`.
 #[must_use]
-pub fn build_blob_commit_frame(doc_path: &str, rev: i64, blob_len: usize) -> Bytes {
-    let mut buf = vec![0xA5u8; blob_len];
+pub(crate) fn build_blob_commit_frame(doc_path: &str, rev: usize, blob_len: usize) -> Bytes {
+    let mut buf = vec![BLOB_FILL_BYTE; blob_len];
     if blob_len > 0 {
-        let idx = usize::try_from(rev.rem_euclid(blob_len as i64)).unwrap_or(0);
-        buf[idx] ^= 1;
+        buf[rev % blob_len] ^= 1;
     }
     let blob = Bytes::from(buf);
     let database = doc_path
@@ -339,7 +589,7 @@ pub fn build_blob_commit_frame(doc_path: &str, rev: i64, blob_len: usize) -> Byt
         .map_or(BENCH_ROOT, |(db_root, _)| db_root)
         .to_owned();
     let doc = doc!(doc_path, {
-        "rev": rev,
+        "rev": to_i64(rev),
         "blob": blob,
     });
     let req = CommitRequest {
@@ -359,7 +609,7 @@ pub fn build_blob_commit_frame(doc_path: &str, rev: i64, blob_len: usize) -> Byt
 /// Builds seed `Write` operations for Suite 1 `mvcc/partial_update_untouched`
 /// (`col_mvcc_untouched`).
 #[must_use]
-pub fn build_mvcc_untouched_seed_writes(
+pub(crate) fn build_mvcc_untouched_seed_writes(
     root: &RootRef,
     docs: usize,
     payload_bytes: usize,
@@ -367,7 +617,7 @@ pub fn build_mvcc_untouched_seed_writes(
 ) -> Vec<Write> {
     (0..docs)
         .map(|idx| {
-            let name = doc_path(root, "col_mvcc_untouched", &doc_id(idx));
+            let name = doc_path(root, COL_MVCC_UNTOUCHED, &doc_id(idx));
             let body = rng.ascii_string(payload_bytes);
             let fields = fields!({
                 "rev": 0i64,
@@ -375,7 +625,7 @@ pub fn build_mvcc_untouched_seed_writes(
                 "meta": {
                     "service": format!("svc_{}", idx % 8),
                     "region": "europe-west4",
-                    "flags": { "encrypted": true, "compressed": true, "slot": idx as i64 },
+                    "flags": { "encrypted": true, "compressed": true, "slot": to_i64(idx) },
                 },
                 "tags": ["mvcc", "untouched", format!("slot_{}", idx % 10)],
             });
@@ -384,11 +634,12 @@ pub fn build_mvcc_untouched_seed_writes(
         .collect()
 }
 
-/// Builds pre-encoded partial-update `CommitRequest` frames (`update_mask: ["rev"]`) for Suite 1
-/// #1.
+/// Builds pre-encoded partial-update `CommitRequest` frames (`update_mask: ["rev"]`) across
+/// `collection`.
 #[must_use]
-pub fn build_mvcc_untouched_update_requests(
+pub(crate) fn build_rev_partial_update_requests(
     root: &RootRef,
+    collection: &str,
     docs: usize,
     updates: usize,
 ) -> Vec<RawRequest> {
@@ -396,15 +647,9 @@ pub fn build_mvcc_untouched_update_requests(
     let mut requests = Vec::with_capacity(docs * updates);
     for rev in 1..=updates {
         for idx in 0..docs {
-            let name = doc_path(root, "col_mvcc_untouched", &doc_id(idx));
-            let write = update_write(name, fields!({ "rev": rev as i64 }), Some(vec!["rev"]));
-            let req = CommitRequest {
-                database: db.clone(),
-                writes: vec![write],
-                transaction: Vec::new(),
-                request_options: None,
-            };
-            requests.push(RawRequest::new(RPC_COMMIT, &req));
+            let name = doc_path(root, collection, &doc_id(idx));
+            let write = update_write(name, fields!({ "rev": to_i64(rev) }), Some(vec!["rev"]));
+            requests.push(commit_request(db.clone(), vec![write], Vec::new()));
         }
     }
     requests
@@ -412,11 +657,15 @@ pub fn build_mvcc_untouched_update_requests(
 
 /// Builds initial `rev = 0` seed `Write` operations for Suite 1 #2 (`col_mvcc_blobs`).
 #[must_use]
-pub fn build_mvcc_blob_seed_writes(root: &RootRef, docs: usize, blob_len: usize) -> Vec<Write> {
+pub(crate) fn build_mvcc_blob_seed_writes(
+    root: &RootRef,
+    docs: usize,
+    blob_len: usize,
+) -> Vec<Write> {
     (0..docs)
         .map(|idx| {
-            let name = doc_path(root, "col_mvcc_blobs", &doc_id(idx));
-            let blob = Bytes::from(vec![0xA5u8; blob_len]);
+            let name = doc_path(root, COL_MVCC_BLOBS, &doc_id(idx));
+            let blob = Bytes::from(vec![BLOB_FILL_BYTE; blob_len]);
             update_write(
                 name,
                 fields!({
@@ -432,43 +681,41 @@ pub fn build_mvcc_blob_seed_writes(root: &RootRef, docs: usize, blob_len: usize)
 /// Builds sequential `CommitRequest` batches seeding `revisions` (`1..=revisions`) across `docs`
 /// documents in `col_mvcc_versions` for Suite 1 #3/#4.
 #[must_use]
-pub fn build_mvcc_versions_seed_batches(
+pub(crate) fn build_mvcc_versions_seed_batches(
     root: &RootRef,
     docs: usize,
     revisions: usize,
+    pad_bytes: usize,
 ) -> Vec<RawRequest> {
     let db = database_name(root);
     let mut rng = SplitMix64::new(BENCH_SEED ^ 0x0103);
-    let pad = rng.ascii_string(256);
+    let pad = rng.ascii_string(pad_bytes);
     let mut requests = Vec::with_capacity(revisions);
     for rev in 1..=revisions {
         let writes: Vec<Write> = (0..docs)
             .map(|idx| {
-                let name = doc_path(root, "col_mvcc_versions", &doc_id(idx));
+                let name = doc_path(root, COL_MVCC_VERSIONS, &doc_id(idx));
                 update_write(
                     name,
                     fields!({
-                        "rev": rev as i64,
+                        "rev": to_i64(rev),
                         "pad": pad.clone(),
                     }),
                     None,
                 )
             })
             .collect();
-        let req = CommitRequest {
-            database: db.clone(),
-            writes,
-            transaction: Vec::new(),
-            request_options: None,
-        };
-        requests.push(RawRequest::new(RPC_COMMIT, &req));
+        requests.push(commit_request(db.clone(), writes, Vec::new()));
     }
     requests
 }
 
 /// Builds a pre-encoded `GetDocumentRequest` (latest when `read_time` is `None`).
 #[must_use]
-pub fn build_get_document_request(doc_name: String, read_time: Option<Timestamp>) -> RawRequest {
+pub(crate) fn build_get_document_request(
+    doc_name: String,
+    read_time: Option<Timestamp>,
+) -> RawRequest {
     let req = GetDocumentRequest {
         name: doc_name,
         mask: None,
@@ -480,25 +727,21 @@ pub fn build_get_document_request(doc_name: String, read_time: Option<Timestamp>
 
 /// Builds Suite 2 document seed writes (`embedding`, `category`, `rev`, optional `pad`).
 #[must_use]
-pub fn build_vector_seed_writes(
+pub(crate) fn build_vector_seed_writes(
     root: &RootRef,
     collection: &str,
     docs: usize,
     dims: usize,
-    mode: ScaleMode,
+    category_mod: usize,
     payload_bytes: usize,
     rng: &mut SplitMix64,
 ) -> Vec<Write> {
-    let category_mod = if matches!(mode, ScaleMode::Smoke) {
-        2
-    } else {
-        10
-    };
+    let effective_mod = category_mod.max(1);
     (0..docs)
         .map(|idx| {
             let name = doc_path(root, collection, &doc_id(idx));
             let embedding = Value::vector(rng.unit_vector(dims));
-            let category = format!("c{}", idx % category_mod);
+            let category = format!("c{}", idx % effective_mod);
             let mut fields = fields!({
                 "embedding": embedding,
                 "category": category,
@@ -515,35 +758,9 @@ pub fn build_vector_seed_writes(
         .collect()
 }
 
-/// Builds pre-encoded partial-update `CommitRequest`s (`update_mask: ["rev"]`) for
-/// `col_vec_update`.
-#[must_use]
-pub fn build_vector_partial_update_requests(
-    root: &RootRef,
-    docs: usize,
-    updates: usize,
-) -> Vec<RawRequest> {
-    let db = database_name(root);
-    let mut requests = Vec::with_capacity(docs * updates);
-    for rev in 1..=updates {
-        for idx in 0..docs {
-            let name = doc_path(root, "col_vec_update", &doc_id(idx));
-            let write = update_write(name, fields!({ "rev": rev as i64 }), Some(vec!["rev"]));
-            let req = CommitRequest {
-                database: db.clone(),
-                writes: vec![write],
-                transaction: Vec::new(),
-                request_options: None,
-            };
-            requests.push(RawRequest::new(RPC_COMMIT, &req));
-        }
-    }
-    requests
-}
-
 /// Builds a pre-encoded `RunQueryRequest` for Suite 2 `findNearest` scenarios (#6–#9).
 #[must_use]
-pub fn build_find_nearest_query_request(
+pub(crate) fn build_find_nearest_query_request(
     root: &RootRef,
     collection: &str,
     query_vec: Vec<f64>,
@@ -558,33 +775,29 @@ pub fn build_find_nearest_query_request(
             Value::string(cat),
         )
     });
+    let find_nearest = FindNearest {
+        vector_field: Some(FieldReference {
+            field_path: "embedding".to_owned(),
+        }),
+        query_vector: Some(Value::vector(query_vec)),
+        distance_measure: measure as i32,
+        limit: Some(Int32Value { value: limit }),
+        distance_result_field: "dist".to_owned(),
+        distance_threshold: None,
+    };
     let req = RunQueryRequest {
         parent: root.to_string(),
         explain_options: None,
         query_type: Some(run_query_request::QueryType::StructuredQuery(
-            StructuredQuery {
-                select: None,
-                from: vec![CollectionSelector {
-                    collection_id:   collection.to_owned(),
-                    all_descendants: false,
-                }],
+            structured_query(
+                collection,
+                false,
+                None,
                 r#where,
-                order_by: Vec::new(),
-                start_at: None,
-                end_at: None,
-                offset: 0,
-                limit: None,
-                find_nearest: Some(FindNearest {
-                    vector_field: Some(FieldReference {
-                        field_path: "embedding".to_owned(),
-                    }),
-                    query_vector: Some(Value::vector(query_vec)),
-                    distance_measure: measure as i32,
-                    limit: Some(Int32Value { value: limit }),
-                    distance_result_field: "dist".to_owned(),
-                    distance_threshold: None,
-                }),
-            },
+                Vec::new(),
+                None,
+                Some(find_nearest),
+            ),
         )),
         consistency_selector: None,
         request_options: None,
@@ -594,52 +807,40 @@ pub fn build_find_nearest_query_request(
 
 /// Builds a pre-encoded `ExecutePipelineRequest` for Suite 2 #10 (`collection` -> `find_nearest`).
 #[must_use]
-pub fn build_find_nearest_pipeline_request(
+pub(crate) fn build_find_nearest_pipeline_request(
     root: &RootRef,
     collection: &str,
     query_vec: Vec<f64>,
     limit: i64,
 ) -> RawRequest {
     let normalized_col = format!("/{}", collection.trim_start_matches('/'));
-    let pipeline = StructuredPipeline {
-        pipeline: Some(Pipeline {
-            stages: vec![
-                Stage {
-                    name:    "collection".to_owned(),
-                    args:    vec![Value::reference(normalized_col)],
-                    options: HashMap::new(),
-                },
-                Stage {
-                    name:    "find_nearest".to_owned(),
-                    args:    vec![
-                        field_ref_value("embedding"),
-                        Value::vector(query_vec),
-                        Value::string("cosine"),
-                    ],
-                    options: HashMap::from([
-                        ("limit".to_owned(), Value::integer(limit)),
-                        ("distance_field".to_owned(), field_ref_value("dist")),
-                    ]),
-                },
-            ],
-        }),
-        options:  HashMap::new(),
-    };
-    let req = ExecutePipelineRequest {
-        database: database_name(root),
-        pipeline_type: Some(execute_pipeline_request::PipelineType::StructuredPipeline(
-            pipeline,
-        )),
-        consistency_selector: None,
-        auto_commit_transaction: false,
-        request_options: None,
-    };
-    RawRequest::new(RPC_EXECUTE_PIPELINE, &req)
+    execute_pipeline_request(
+        root,
+        vec![
+            Stage {
+                name:    "collection".to_owned(),
+                args:    vec![Value::reference(normalized_col)],
+                options: HashMap::new(),
+            },
+            Stage {
+                name:    "find_nearest".to_owned(),
+                args:    vec![
+                    field_ref_value("embedding"),
+                    Value::vector(query_vec),
+                    Value::string("cosine"),
+                ],
+                options: HashMap::from([
+                    ("limit".to_owned(), Value::integer(limit)),
+                    ("distance_field".to_owned(), field_ref_value("dist")),
+                ]),
+            },
+        ],
+    )
 }
 
 /// Builds Suite 3 flat document seed writes (`col_queries_flat`) for #11, #12, #14, #15, #16.
 #[must_use]
-pub fn build_queries_flat_seed_writes(
+pub(crate) fn build_queries_flat_seed_writes(
     root: &RootRef,
     docs: usize,
     payload_bytes: usize,
@@ -648,11 +849,11 @@ pub fn build_queries_flat_seed_writes(
 ) -> Vec<Write> {
     (0..docs)
         .map(|idx| {
-            let name = doc_path(root, "col_queries_flat", &doc_id(idx));
+            let name = doc_path(root, COL_QUERIES_FLAT, &doc_id(idx));
             let (bucket, score) = if matches!(mode, ScaleMode::Smoke) {
-                (3i64, 950i64 + idx as i64)
+                (3i64, SMOKE_QUERY_BASE_SCORE + to_i64(idx))
             } else {
-                ((idx % 10) as i64, ((idx * 73) % 1000 + 1) as i64)
+                (to_i64(idx % 10), to_i64((idx * 73) % 1000 + 1))
             };
             let fields = fields!({
                 "bucket": bucket,
@@ -667,7 +868,7 @@ pub fn build_queries_flat_seed_writes(
 
 /// Builds Suite 3 subcollection seed writes (`parents/doc_XXXX/items/doc_YYYY`) for #13.
 #[must_use]
-pub fn build_queries_subcollection_seed_writes(
+pub(crate) fn build_queries_subcollection_seed_writes(
     root: &RootRef,
     parents: usize,
     docs_per_parent: usize,
@@ -675,13 +876,16 @@ pub fn build_queries_subcollection_seed_writes(
 ) -> Vec<Write> {
     let mut writes = Vec::with_capacity(parents * docs_per_parent);
     for parent_idx in 0..parents {
-        let subcol = format!("parents/{}/items", doc_id(parent_idx));
+        let subcol = format!(
+            "{COL_QUERIES_PARENTS}/{}/{COL_QUERIES_ITEMS}",
+            doc_id(parent_idx)
+        );
         for doc_idx in 0..docs_per_parent {
             let name = doc_path(root, &subcol, &doc_id(doc_idx));
             let score = if matches!(mode, ScaleMode::Smoke) {
-                950i64 + (parent_idx * docs_per_parent + doc_idx) as i64
+                SMOKE_QUERY_BASE_SCORE + to_i64(parent_idx * docs_per_parent + doc_idx)
             } else {
-                (((parent_idx * 131 + doc_idx * 73) % 1000) + 1) as i64
+                to_i64(((parent_idx * 131 + doc_idx * 73) % 1000) + 1)
             };
             let fields = fields!({
                 "score": score,
@@ -696,7 +900,7 @@ pub fn build_queries_subcollection_seed_writes(
 /// Builds a pre-encoded `RunQueryRequest` for Suite 3 #11 (full) and #12 (`bucket`, `score`
 /// projection).
 #[must_use]
-pub fn build_structured_flat_query_request(
+pub(crate) fn build_structured_flat_query_request(
     root: &RootRef,
     limit: i32,
     projected: bool,
@@ -719,29 +923,25 @@ pub fn build_structured_flat_query_request(
             Value::integer(200),
         ),
     ]);
+    let order_by = vec![Order {
+        field:     Some(FieldReference {
+            field_path: "score".to_owned(),
+        }),
+        direction: Direction::Descending as i32,
+    }];
     let req = RunQueryRequest {
         parent: root.to_string(),
         explain_options: None,
         query_type: Some(run_query_request::QueryType::StructuredQuery(
-            StructuredQuery {
+            structured_query(
+                COL_QUERIES_FLAT,
+                false,
                 select,
-                from: vec![CollectionSelector {
-                    collection_id:   "col_queries_flat".to_owned(),
-                    all_descendants: false,
-                }],
-                r#where: Some(filter),
-                order_by: vec![Order {
-                    field:     Some(FieldReference {
-                        field_path: "score".to_owned(),
-                    }),
-                    direction: Direction::Descending as i32,
-                }],
-                start_at: None,
-                end_at: None,
-                offset: 0,
-                limit: Some(Int32Value { value: limit }),
-                find_nearest: None,
-            },
+                Some(filter),
+                order_by,
+                Some(limit),
+                None,
+            ),
         )),
         consistency_selector: None,
         request_options: None,
@@ -751,34 +951,31 @@ pub fn build_structured_flat_query_request(
 
 /// Builds a pre-encoded `RunQueryRequest` for Suite 3 #13 (`all_descendants: true` on `items`).
 #[must_use]
-pub fn build_all_descendants_query_request(root: &RootRef, limit: i32) -> RawRequest {
+pub(crate) fn build_all_descendants_query_request(root: &RootRef, limit: i32) -> RawRequest {
+    let filter = field_filter(
+        "score",
+        field_filter::Operator::GreaterThanOrEqual,
+        Value::integer(SMOKE_QUERY_BASE_SCORE),
+    );
+    let order_by = vec![Order {
+        field:     Some(FieldReference {
+            field_path: "score".to_owned(),
+        }),
+        direction: Direction::Descending as i32,
+    }];
     let req = RunQueryRequest {
         parent: root.to_string(),
         explain_options: None,
         query_type: Some(run_query_request::QueryType::StructuredQuery(
-            StructuredQuery {
-                select: None,
-                from: vec![CollectionSelector {
-                    collection_id:   "items".to_owned(),
-                    all_descendants: true,
-                }],
-                r#where: Some(field_filter(
-                    "score",
-                    field_filter::Operator::GreaterThanOrEqual,
-                    Value::integer(950),
-                )),
-                order_by: vec![Order {
-                    field:     Some(FieldReference {
-                        field_path: "score".to_owned(),
-                    }),
-                    direction: Direction::Descending as i32,
-                }],
-                start_at: None,
-                end_at: None,
-                offset: 0,
-                limit: Some(Int32Value { value: limit }),
-                find_nearest: None,
-            },
+            structured_query(
+                COL_QUERIES_ITEMS,
+                true,
+                None,
+                Some(filter),
+                order_by,
+                Some(limit),
+                None,
+            ),
         )),
         consistency_selector: None,
         request_options: None,
@@ -788,7 +985,20 @@ pub fn build_all_descendants_query_request(root: &RootRef, limit: i32) -> RawReq
 
 /// Builds a pre-encoded unordered `RunAggregationQueryRequest` (`COUNT`, `SUM`, `AVG`) for #14/#15.
 #[must_use]
-pub fn build_aggregation_query_request(root: &RootRef) -> RawRequest {
+pub(crate) fn build_aggregation_query_request(root: &RootRef) -> RawRequest {
+    let inner = structured_query(
+        COL_QUERIES_FLAT,
+        false,
+        None,
+        Some(field_filter(
+            "bucket",
+            field_filter::Operator::Equal,
+            Value::integer(3),
+        )),
+        Vec::new(),
+        None,
+        None,
+    );
     let req = RunAggregationQueryRequest {
         parent: root.to_string(),
         explain_options: None,
@@ -820,24 +1030,7 @@ pub fn build_aggregation_query_request(root: &RootRef) -> RawRequest {
                         },
                     ],
                     query_type:   Some(structured_aggregation_query::QueryType::StructuredQuery(
-                        StructuredQuery {
-                            select: None,
-                            from: vec![CollectionSelector {
-                                collection_id:   "col_queries_flat".to_owned(),
-                                all_descendants: false,
-                            }],
-                            r#where: Some(field_filter(
-                                "bucket",
-                                field_filter::Operator::Equal,
-                                Value::integer(3),
-                            )),
-                            order_by: Vec::new(),
-                            start_at: None,
-                            end_at: None,
-                            offset: 0,
-                            limit: None,
-                            find_nearest: None,
-                        },
+                        inner,
                     )),
                 },
             ),
@@ -851,7 +1044,7 @@ pub fn build_aggregation_query_request(root: &RootRef) -> RawRequest {
 /// Builds a pre-encoded `ExecutePipelineRequest` for Suite 3 #16 (`collection` -> `where` -> `sort`
 /// -> `limit`).
 #[must_use]
-pub fn build_queries_pipeline_request(root: &RootRef, limit: i64) -> RawRequest {
+pub(crate) fn build_queries_pipeline_request(root: &RootRef, limit: i64) -> RawRequest {
     let where_expr = fn_value(
         "and",
         vec![
@@ -866,48 +1059,36 @@ pub fn build_queries_pipeline_request(root: &RootRef, limit: i64) -> RawRequest 
         ("expression".to_owned(), field_ref_value("score")),
         ("direction".to_owned(), Value::string("descending")),
     ]));
-    let pipeline = StructuredPipeline {
-        pipeline: Some(Pipeline {
-            stages: vec![
-                Stage {
-                    name:    "collection".to_owned(),
-                    args:    vec![Value::reference("/col_queries_flat".to_owned())],
-                    options: HashMap::new(),
-                },
-                Stage {
-                    name:    "where".to_owned(),
-                    args:    vec![where_expr],
-                    options: HashMap::new(),
-                },
-                Stage {
-                    name:    "sort".to_owned(),
-                    args:    vec![sort_expr],
-                    options: HashMap::new(),
-                },
-                Stage {
-                    name:    "limit".to_owned(),
-                    args:    vec![Value::integer(limit)],
-                    options: HashMap::new(),
-                },
-            ],
-        }),
-        options:  HashMap::new(),
-    };
-    let req = ExecutePipelineRequest {
-        database: database_name(root),
-        pipeline_type: Some(execute_pipeline_request::PipelineType::StructuredPipeline(
-            pipeline,
-        )),
-        consistency_selector: None,
-        auto_commit_transaction: false,
-        request_options: None,
-    };
-    RawRequest::new(RPC_EXECUTE_PIPELINE, &req)
+    execute_pipeline_request(
+        root,
+        vec![
+            Stage {
+                name:    "collection".to_owned(),
+                args:    vec![Value::reference(format!("/{COL_QUERIES_FLAT}"))],
+                options: HashMap::new(),
+            },
+            Stage {
+                name:    "where".to_owned(),
+                args:    vec![where_expr],
+                options: HashMap::new(),
+            },
+            Stage {
+                name:    "sort".to_owned(),
+                args:    vec![sort_expr],
+                options: HashMap::new(),
+            },
+            Stage {
+                name:    "limit".to_owned(),
+                args:    vec![Value::integer(limit)],
+                options: HashMap::new(),
+            },
+        ],
+    )
 }
 
 /// Builds Suite 4 seed writes (`epoch`, `active`, `rank`, `pad`).
 #[must_use]
-pub fn build_listeners_seed_writes(
+pub(crate) fn build_listeners_seed_writes(
     root: &RootRef,
     collection: &str,
     docs: usize,
@@ -922,7 +1103,7 @@ pub fn build_listeners_seed_writes(
             let fields = fields!({
                 "epoch": 0i64,
                 "active": active,
-                "rank": idx as i64,
+                "rank": to_i64(idx),
                 "pad": rng.ascii_string(payload_bytes),
             });
             update_write(name, fields, None)
@@ -932,7 +1113,7 @@ pub fn build_listeners_seed_writes(
 
 /// Builds an encoded `ListenRequest` frame subscribing to a single document (`target_id = 1`).
 #[must_use]
-pub fn build_listen_doc_frame(root: &RootRef, doc_name: String) -> Bytes {
+pub(crate) fn build_listen_doc_frame(root: &RootRef, doc_name: String) -> Bytes {
     let req = ListenRequest {
         database: database_name(root),
         labels: HashMap::new(),
@@ -954,7 +1135,7 @@ pub fn build_listen_doc_frame(root: &RootRef, doc_name: String) -> Bytes {
 
 /// Builds an encoded `ListenRequest` frame subscribing to a `QueryTarget` (`target_id = 1`).
 #[must_use]
-pub fn build_listen_query_frame(
+pub(crate) fn build_listen_query_frame(
     root: &RootRef,
     collection: &str,
     filter: Option<Filter>,
@@ -981,20 +1162,9 @@ pub fn build_listen_query_frame(
                 expected_count: None,
                 target_type: Some(target::TargetType::Query(QueryTarget {
                     parent:     root.to_string(),
-                    query_type: Some(query_target::QueryType::StructuredQuery(StructuredQuery {
-                        select: None,
-                        from: vec![CollectionSelector {
-                            collection_id:   collection.to_owned(),
-                            all_descendants: false,
-                        }],
-                        r#where: filter,
-                        order_by: orders,
-                        start_at: None,
-                        end_at: None,
-                        offset: 0,
-                        limit: limit.map(|value| Int32Value { value }),
-                        find_nearest: None,
-                    })),
+                    query_type: Some(query_target::QueryType::StructuredQuery(structured_query(
+                        collection, false, None, filter, orders, limit, None,
+                    ))),
                 })),
                 resume_type: None,
             },
@@ -1006,7 +1176,7 @@ pub fn build_listen_query_frame(
 
 /// Builds atomic `docs`-doc `CommitRequest` rounds updating `epoch` in `col_listen_few` for #17.
 #[must_use]
-pub fn build_listeners_few_round_commits(
+pub(crate) fn build_listeners_few_round_commits(
     root: &RootRef,
     docs: usize,
     rounds: usize,
@@ -1014,31 +1184,26 @@ pub fn build_listeners_few_round_commits(
     let db = database_name(root);
     (0..rounds)
         .map(|round| {
-            let epoch = (round + 1) as i64;
+            let epoch = to_i64(round + 1);
             let writes = (0..docs)
                 .map(|idx| {
-                    let name = doc_path(root, "col_listen_few", &doc_id(idx));
+                    let name = doc_path(root, COL_LISTEN_FEW, &doc_id(idx));
                     update_write(name, fields!({ "epoch": epoch }), Some(vec!["epoch"]))
                 })
                 .collect();
-            RawRequest::new(
-                RPC_COMMIT,
-                &CommitRequest {
-                    database: db.clone(),
-                    writes,
-                    transaction: Vec::new(),
-                    request_options: None,
-                },
-            )
+            commit_request(db.clone(), writes, Vec::new())
         })
         .collect()
 }
 
 /// Builds `CommitRequest` rounds toggling `col_listen_many/doc_0001` `active` in/out for #18.
 #[must_use]
-pub fn build_listeners_enter_leave_round_commits(root: &RootRef, rounds: usize) -> Vec<RawRequest> {
+pub(crate) fn build_listeners_enter_leave_round_commits(
+    root: &RootRef,
+    rounds: usize,
+) -> Vec<RawRequest> {
     let db = database_name(root);
-    let doc_name = doc_path(root, "col_listen_many", &doc_id(1));
+    let doc_name = doc_path(root, COL_LISTEN_MANY, &doc_id(1));
     (0..rounds)
         .map(|round| {
             let active = round % 2 == 0;
@@ -1046,34 +1211,26 @@ pub fn build_listeners_enter_leave_round_commits(root: &RootRef, rounds: usize) 
                 doc_name.clone(),
                 fields!({
                     "active": active,
-                    "epoch": (round + 1) as i64,
+                    "epoch": to_i64(round + 1),
                 }),
                 Some(vec!["active", "epoch"]),
             );
-            RawRequest::new(
-                RPC_COMMIT,
-                &CommitRequest {
-                    database: db.clone(),
-                    writes: vec![write],
-                    transaction: Vec::new(),
-                    request_options: None,
-                },
-            )
+            commit_request(db.clone(), vec![write], Vec::new())
         })
         .collect()
 }
 
 /// Builds `CommitRequest` rounds updating matched `col_listen_many/doc_0000` `rank` for #19.
 #[must_use]
-pub fn build_listeners_ordered_reset_round_commits(
+pub(crate) fn build_listeners_ordered_reset_round_commits(
     root: &RootRef,
     rounds: usize,
 ) -> Vec<RawRequest> {
     let db = database_name(root);
-    let doc_name = doc_path(root, "col_listen_many", &doc_id(0));
+    let doc_name = doc_path(root, COL_LISTEN_MANY, &doc_id(0));
     (0..rounds)
         .map(|round| {
-            let step = (round + 1) as i64;
+            let step = to_i64(round + 1);
             let write = update_write(
                 doc_name.clone(),
                 fields!({
@@ -1082,41 +1239,34 @@ pub fn build_listeners_ordered_reset_round_commits(
                 }),
                 Some(vec!["rank", "epoch"]),
             );
-            RawRequest::new(
-                RPC_COMMIT,
-                &CommitRequest {
-                    database: db.clone(),
-                    writes: vec![write],
-                    transaction: Vec::new(),
-                    request_options: None,
-                },
-            )
+            commit_request(db.clone(), vec![write], Vec::new())
         })
         .collect()
 }
 
-/// Builds Suite 5 seed `CommitRequest` batches (`tasks_svc_0..services`, guaranteeing `>= 5` docs
-/// per service collection, plus `col_counters/counter_00..counter_15`).
+/// Builds Suite 5 seed `CommitRequest` batches (`tasks_svc_0..services`, guaranteeing
+/// `>= SUITE5_MIN_TASK_DOCS` docs per service collection, plus `col_counters/counter_00..`).
 #[must_use]
-pub fn build_suite5_seed_batches(
+pub(crate) fn build_suite5_seed_batches(
     root: &RootRef,
     services: usize,
     docs_per_service: usize,
     payload_bytes: usize,
+    counters: usize,
     rng: &mut SplitMix64,
 ) -> Vec<RawRequest> {
     let db = database_name(root);
-    let effective_docs = docs_per_service.max(5);
-    let mut writes = Vec::with_capacity(services * effective_docs + 16);
+    let effective_docs = docs_per_service.max(SUITE5_MIN_TASK_DOCS);
+    let mut writes = Vec::with_capacity(services * effective_docs + counters);
 
     for svc_idx in 0..services {
-        let col = format!("tasks_svc_{svc_idx}");
+        let col = task_collection(svc_idx);
         for doc_idx in 0..effective_docs {
             let name = doc_path(root, &col, &doc_id(doc_idx));
             let status = if doc_idx % 2 == 0 { "created" } else { "done" };
             let fields = fields!({
                 "status": status,
-                "svc": svc_idx as i64,
+                "svc": to_i64(svc_idx),
                 "seq": 0i64,
                 "payload": rng.ascii_string(payload_bytes),
             });
@@ -1124,8 +1274,8 @@ pub fn build_suite5_seed_batches(
         }
     }
 
-    for counter_idx in 0..16 {
-        let name = doc_path(root, "col_counters", &counter_id(counter_idx));
+    for counter_idx in 0..counters {
+        let name = doc_path(root, COL_COUNTERS, &counter_id(counter_idx));
         let fields = fields!({
             "count": 0i64,
             "updated_by": -1i64,
@@ -1138,10 +1288,10 @@ pub fn build_suite5_seed_batches(
 
 /// Builds a `ListenRequest` frame for Suite 5 service `svc_idx` (`where status == "created"`).
 #[must_use]
-pub fn build_suite5_listen_frame(root: &RootRef, svc_idx: usize) -> Bytes {
+pub(crate) fn build_suite5_listen_frame(root: &RootRef, svc_idx: usize) -> Bytes {
     build_listen_query_frame(
         root,
-        &format!("tasks_svc_{svc_idx}"),
+        &task_collection(svc_idx),
         Some(field_filter(
             "status",
             field_filter::Operator::Equal,
@@ -1155,14 +1305,14 @@ pub fn build_suite5_listen_frame(root: &RootRef, svc_idx: usize) -> Bytes {
 /// Builds an atomic 5-doc non-transactional `CommitRequest` on
 /// `tasks_svc_{svc_idx}/doc_0000..doc_0004`.
 #[must_use]
-pub fn build_suite5_task_batch_commit(
+pub(crate) fn build_suite5_task_batch_commit(
     root: &RootRef,
     svc_idx: usize,
     doc0_status: &str,
     seq: i64,
 ) -> RawRequest {
-    let col = format!("tasks_svc_{svc_idx}");
-    let writes = (0..5)
+    let col = task_collection(svc_idx);
+    let writes = (0..SUITE5_MIN_TASK_DOCS)
         .map(|doc_idx| {
             let name = doc_path(root, &col, &doc_id(doc_idx));
             if doc_idx == 0 {
@@ -1179,47 +1329,35 @@ pub fn build_suite5_task_batch_commit(
             }
         })
         .collect();
-    RawRequest::new(
-        RPC_COMMIT,
-        &CommitRequest {
-            database: database_name(root),
-            writes,
-            transaction: Vec::new(),
-            request_options: None,
-        },
-    )
+    commit_request(database_name(root), writes, Vec::new())
 }
 
 /// Builds a Suite 5 `read_time` `RunQueryRequest` on `tasks_svc_{svc_idx}` (`where status ==
 /// "created"`).
 #[must_use]
-pub fn build_suite5_read_time_query(
+pub(crate) fn build_suite5_read_time_query(
     root: &RootRef,
     svc_idx: usize,
     read_time: Timestamp,
 ) -> RawRequest {
+    let col = task_collection(svc_idx);
     let req = RunQueryRequest {
         parent: root.to_string(),
         explain_options: None,
         query_type: Some(run_query_request::QueryType::StructuredQuery(
-            StructuredQuery {
-                select: None,
-                from: vec![CollectionSelector {
-                    collection_id:   format!("tasks_svc_{svc_idx}"),
-                    all_descendants: false,
-                }],
-                r#where: Some(field_filter(
+            structured_query(
+                &col,
+                false,
+                None,
+                Some(field_filter(
                     "status",
                     field_filter::Operator::Equal,
                     Value::string("created"),
                 )),
-                order_by: Vec::new(),
-                start_at: None,
-                end_at: None,
-                offset: 0,
-                limit: None,
-                find_nearest: None,
-            },
+                Vec::new(),
+                None,
+                None,
+            ),
         )),
         consistency_selector: Some(run_query_request::ConsistencySelector::ReadTime(read_time)),
         request_options: None,
@@ -1229,17 +1367,14 @@ pub fn build_suite5_read_time_query(
 
 /// Builds a non-transactional `GetDocumentRequest` on `col_counters/counter_{counter_idx:02}`.
 #[must_use]
-pub fn build_suite5_point_get_counter(root: &RootRef, counter_idx: usize) -> RawRequest {
-    build_get_document_request(
-        doc_path(root, "col_counters", &counter_id(counter_idx)),
-        None,
-    )
+pub(crate) fn build_suite5_point_get_counter(root: &RootRef, counter_idx: usize) -> RawRequest {
+    build_get_document_request(doc_path(root, COL_COUNTERS, &counter_id(counter_idx)), None)
 }
 
 /// Builds a `BeginTransactionRequest` for a ReadWrite transaction (optionally retrying
 /// `retry_transaction`).
 #[must_use]
-pub fn build_begin_rw_txn_request(root: &RootRef, retry_transaction: Vec<u8>) -> RawRequest {
+pub(crate) fn build_begin_rw_txn_request(root: &RootRef, retry_transaction: Vec<u8>) -> RawRequest {
     let req = BeginTransactionRequest {
         database: database_name(root),
         options: Some(TransactionOptions {
@@ -1255,13 +1390,13 @@ pub fn build_begin_rw_txn_request(root: &RootRef, retry_transaction: Vec<u8>) ->
 
 /// Builds a transactional `GetDocumentRequest` on `col_counters/counter_{counter_idx:02}`.
 #[must_use]
-pub fn build_get_counter_in_txn_request(
+pub(crate) fn build_get_counter_in_txn_request(
     root: &RootRef,
     counter_idx: usize,
     txn_id: Vec<u8>,
 ) -> RawRequest {
     let req = GetDocumentRequest {
-        name: doc_path(root, "col_counters", &counter_id(counter_idx)),
+        name: doc_path(root, COL_COUNTERS, &counter_id(counter_idx)),
         mask: None,
         consistency_selector: Some(get_document_request::ConsistencySelector::Transaction(
             txn_id,
@@ -1273,27 +1408,21 @@ pub fn build_get_counter_in_txn_request(
 
 /// Builds a transactional `CommitRequest` updating `col_counters/counter_{counter_idx:02}`.
 #[must_use]
-pub fn build_commit_counter_in_txn_request(
+pub(crate) fn build_commit_counter_in_txn_request(
     root: &RootRef,
     counter_idx: usize,
     count: i64,
     worker_idx: usize,
     txn_id: Vec<u8>,
 ) -> RawRequest {
-    let name = doc_path(root, "col_counters", &counter_id(counter_idx));
+    let name = doc_path(root, COL_COUNTERS, &counter_id(counter_idx));
     let write = update_write(
         name,
         fields!({
             "count": count,
-            "updated_by": worker_idx as i64,
+            "updated_by": to_i64(worker_idx),
         }),
         None,
     );
-    let req = CommitRequest {
-        database: database_name(root),
-        writes: vec![write],
-        transaction: txn_id,
-        request_options: None,
-    };
-    RawRequest::new(RPC_COMMIT, &req)
+    commit_request(database_name(root), vec![write], txn_id)
 }
