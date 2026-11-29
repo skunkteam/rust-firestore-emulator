@@ -9,16 +9,20 @@ use bytes::Bytes;
 use emulator_database::FirestoreProject;
 use emulator_tracing::DefaultTracing;
 use googleapis::{
-    fields,
-    google::firestore::v1::{
-        BeginTransactionRequest, Document, GetDocumentRequest, ListenRequest, ListenResponse,
-        Target, TransactionOptions, UpdateDocumentRequest,
-        firestore_client::FirestoreClient,
-        get_document_request, listen_request,
-        listen_response::ResponseType,
-        target::{self, DocumentsTarget},
-        target_change::TargetChangeType,
+    MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS, fields,
+    google::{
+        firestore::v1::{
+            BeginTransactionRequest, Document, GetDocumentRequest, ListenRequest, ListenResponse,
+            Target, TransactionOptions, UpdateDocumentRequest, Value,
+            firestore_client::FirestoreClient,
+            get_document_request, listen_request,
+            listen_response::ResponseType,
+            target::{self, DocumentsTarget},
+            target_change::TargetChangeType,
+        },
+        protobuf::Timestamp,
     },
+    val,
 };
 use googletest::prelude::*;
 use http::{
@@ -38,9 +42,9 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tower::Service;
 
 use crate::harness::{
-    builders::{QuerySpec, doc_path},
+    builders::{QuerySpec, WriteBatchSpec, doc_path, tf_append_missing, tf_remove_all},
     env::{DATABASE_ROOT, DOCUMENTS_ROOT, TestEnv},
-    matchers::{assert_doc_wire_eq, short_ids},
+    matchers::{assert_doc_wire_eq, assert_status_code, short_ids},
 };
 
 #[gtest]
@@ -1803,6 +1807,198 @@ async fn http_rest_run_aggregation_query_cross_protocol_and_editions() {
                 "a": { "doubleValue": expected_wire }
             }),
             "collection={collection}"
+        );
+    }
+}
+
+#[gtest]
+#[tokio::test]
+async fn grpc_timestamp_write_validation_prevents_rest_get_500_and_roundtrips_proto3_bounds() {
+    use tonic::Code;
+
+    for mut db in [TestEnv::new().build_db(), TestEnv::enterprise().build_db()] {
+        // 1. Out-of-range `TimestampValue` writes via gRPC (`UpdateDocument` and `Commit` including
+        //    masked-out fields, nested maps, arrays, and array transforms) must fail with
+        //    `InvalidArgument` at write time instead of persisting corrupt timestamps that later
+        //    cause HTTP 500 on REST `GET`.
+        for bad_ts in [
+            Timestamp {
+                seconds: MIN_TIMESTAMP_SECONDS - 1,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: MAX_TIMESTAMP_SECONDS + 1,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: i64::MIN,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: i64::MAX,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: 0,
+                nanos:   -1,
+            },
+            Timestamp {
+                seconds: 0,
+                nanos:   1_000_000_000,
+            },
+            Timestamp {
+                seconds: 1_700_000_000,
+                nanos:   i32::MIN,
+            },
+            Timestamp {
+                seconds: 1_700_000_000,
+                nanos:   i32::MAX,
+            },
+        ] {
+            let bad_val = Value::timestamp(bad_ts);
+            assert_status_code(
+                db.put("ts/bad", fields!({ "ts": bad_val.clone() })).await,
+                Code::InvalidArgument,
+            );
+            assert_status_code(
+                db.put(
+                    "ts/bad",
+                    fields!({ "nested": { "ts": bad_val.clone() }, "arr": [bad_val.clone()] }),
+                )
+                .await,
+                Code::InvalidArgument,
+            );
+            assert_status_code(
+                db.commit_writes(WriteBatchSpec::new().update_with(
+                    "ts/bad",
+                    fields!({ "masked_out": bad_val.clone() }),
+                    Some(vec![]),
+                    vec![],
+                    None,
+                ))
+                .await,
+                Code::InvalidArgument,
+            );
+            assert_status_code(
+                db.commit_writes(WriteBatchSpec::new().update_with(
+                    "ts/bad",
+                    fields!({}),
+                    Some(vec![]),
+                    vec![tf_append_missing("arr", vec![bad_val.clone()])],
+                    None,
+                ))
+                .await,
+                Code::InvalidArgument,
+            );
+            assert_status_code(
+                db.commit_writes(WriteBatchSpec::new().update_with(
+                    "ts/bad",
+                    fields!({}),
+                    Some(vec![]),
+                    vec![tf_remove_all("arr", vec![bad_val])],
+                    None,
+                ))
+                .await,
+                Code::InvalidArgument,
+            );
+
+            let (bad_get_status, _) = db
+                .http_oneshot(Method::GET, &format!("/v1/{DOCUMENTS_ROOT}/ts/bad"), None)
+                .await;
+            expect_eq!(bad_get_status, StatusCode::NOT_FOUND);
+        }
+
+        // 2. Valid Proto3 boundary timestamps (`0001-01-01T00:00:00Z`, pre-epoch
+        //    `1969-12-31T23:59:59.500Z`, and `9999-12-31T23:59:59.999999999Z`) succeed on gRPC
+        //    write (`UpdateDocument` + `Commit` transforms) and serialize cleanly via HTTP REST
+        //    `GET`.
+        let min_ts = Timestamp {
+            seconds: MIN_TIMESTAMP_SECONDS,
+            nanos:   0,
+        };
+        let pre_epoch_ts = Timestamp {
+            seconds: -1,
+            nanos:   500_000_000,
+        };
+        let max_ts = Timestamp {
+            seconds: MAX_TIMESTAMP_SECONDS,
+            nanos:   999_999_999,
+        };
+
+        db.put(
+            "ts/bounds",
+            fields!({
+                "min": min_ts,
+                "max": max_ts,
+                "nested": {
+                    "min": min_ts,
+                    "pre_epoch": pre_epoch_ts,
+                    "max": max_ts,
+                },
+                "arr": [pre_epoch_ts],
+            }),
+        )
+        .await
+        .unwrap();
+
+        db.commit_writes(WriteBatchSpec::new().update_with(
+            "ts/bounds",
+            fields!({}),
+            Some(vec![]),
+            vec![
+                tf_append_missing("arr", vec![val!(min_ts), val!(max_ts)]),
+                tf_remove_all("arr", vec![val!(pre_epoch_ts)]),
+            ],
+            None,
+        ))
+        .await
+        .unwrap();
+
+        let expected_fields = fields!({
+            "min": min_ts,
+            "max": max_ts,
+            "nested": {
+                "min": min_ts,
+                "pre_epoch": pre_epoch_ts,
+                "max": max_ts,
+            },
+            "arr": [min_ts, max_ts],
+        });
+        let got_grpc = db.get("ts/bounds").await.unwrap();
+        assert_doc_wire_eq(&got_grpc, "ts/bounds", &expected_fields);
+
+        let (rest_status, rest_bytes) = db
+            .http_oneshot(
+                Method::GET,
+                &format!("/v1/{DOCUMENTS_ROOT}/ts/bounds"),
+                None,
+            )
+            .await;
+        expect_eq!(rest_status, StatusCode::OK);
+        let rest_json: serde_json::Value = serde_json::from_slice(&rest_bytes).unwrap();
+        expect_eq!(
+            rest_json["fields"],
+            json!({
+                "arr": {
+                    "arrayValue": {
+                        "values": [
+                            { "timestampValue": "0001-01-01T00:00:00Z" },
+                            { "timestampValue": "9999-12-31T23:59:59.999999999Z" }
+                        ]
+                    }
+                },
+                "max": { "timestampValue": "9999-12-31T23:59:59.999999999Z" },
+                "min": { "timestampValue": "0001-01-01T00:00:00Z" },
+                "nested": {
+                    "mapValue": {
+                        "fields": {
+                            "max": { "timestampValue": "9999-12-31T23:59:59.999999999Z" },
+                            "min": { "timestampValue": "0001-01-01T00:00:00Z" },
+                            "pre_epoch": { "timestampValue": "1969-12-31T23:59:59.500Z" }
+                        }
+                    }
+                }
+            })
         );
     }
 }

@@ -58,6 +58,15 @@ pub(crate) enum ValidatedTransformOp {
     Minimum,
 }
 
+/// Returns the target document resource path for a [`write::Operation`].
+pub(crate) fn write_operation_doc_name(op: &write::Operation) -> &str {
+    match op {
+        write::Operation::Update(doc) => &doc.name,
+        write::Operation::Delete(name) => name,
+        write::Operation::Transform(trans) => &trans.document,
+    }
+}
+
 impl ValidatedWrite {
     pub(crate) fn parse(write: Write, expected_root: &RootRef) -> Result<Self> {
         let Some(operation) = write.operation else {
@@ -66,12 +75,7 @@ impl ValidatedWrite {
             ));
         };
 
-        let raw_name = match &operation {
-            write::Operation::Update(doc) => &doc.name,
-            write::Operation::Delete(name) => name,
-            write::Operation::Transform(trans) => &trans.document,
-        };
-        let doc_ref: DocumentRef = raw_name.parse()?;
+        let doc_ref: DocumentRef = write_operation_doc_name(&operation).parse()?;
 
         super::ensure_owns_root(expected_root, &doc_ref.collection_ref.root_ref)?;
 
@@ -126,20 +130,24 @@ pub(crate) fn validate_geo_point(geo: &LatLng) -> Result<()> {
     Ok(())
 }
 
+/// Validates that a `TimestampValue` falls within Proto3 RFC 3339 bounds
+/// (`0001-01-01T00:00:00Z..=9999-12-31T23:59:59.999999999Z`), matching Cloud Firestore write
+/// and query-operand validation and preventing out-of-range stored timestamps from causing HTTP 500
+/// errors during REST ProtoJSON serialization.
 pub(crate) fn validate_timestamp(ts: &Timestamp) -> Result<()> {
+    if ts.is_valid_proto3() {
+        return Ok(());
+    }
     if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&ts.seconds) {
         return Err(GenericDatabaseError::invalid_argument(format!(
             "Timestamp seconds {} out of range [{MIN_TIMESTAMP_SECONDS}, {MAX_TIMESTAMP_SECONDS}]",
             ts.seconds
         )));
     }
-    if !(0..1_000_000_000).contains(&ts.nanos) {
-        return Err(GenericDatabaseError::invalid_argument(format!(
-            "Timestamp nanos {} out of range [0, 999999999]",
-            ts.nanos
-        )));
-    }
-    Ok(())
+    Err(GenericDatabaseError::invalid_argument(format!(
+        "Timestamp nanos {} out of range [0, 999999999]",
+        ts.nanos
+    )))
 }
 
 /// Validates all field names and values in a document map before storage.
@@ -1198,6 +1206,233 @@ mod tests {
                 ),
                 err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
             );
+        }
+    }
+
+    #[gtest]
+    fn accepts_valid_proto3_boundary_timestamps_across_values_and_transforms() {
+        let root = test_root();
+        let valid_doc = "projects/p/databases/(default)/documents/c/d".to_string();
+        let min_ts = Timestamp {
+            seconds: MIN_TIMESTAMP_SECONDS,
+            nanos:   0,
+        };
+        let pre_epoch_ts = Timestamp {
+            seconds: -1,
+            nanos:   999_999_999,
+        };
+        let epoch_ts = Timestamp {
+            seconds: 0,
+            nanos:   0,
+        };
+        let max_ts = Timestamp {
+            seconds: MAX_TIMESTAMP_SECONDS,
+            nanos:   999_999_999,
+        };
+
+        let fields = HashMap::from([
+            ("min".to_string(), Value::timestamp(min_ts)),
+            ("pre_epoch".to_string(), Value::timestamp(pre_epoch_ts)),
+            ("epoch".to_string(), Value::timestamp(epoch_ts)),
+            ("max".to_string(), Value::timestamp(max_ts)),
+            (
+                "nested".to_string(),
+                Value::map(HashMap::from([
+                    ("min".to_string(), Value::timestamp(min_ts)),
+                    ("max".to_string(), Value::timestamp(max_ts)),
+                ])),
+            ),
+            (
+                "arr".to_string(),
+                Value::array(vec![
+                    Value::timestamp(min_ts),
+                    Value::timestamp(pre_epoch_ts),
+                    Value::timestamp(max_ts),
+                    Value::map(HashMap::from([(
+                        "inner".to_string(),
+                        Value::timestamp(max_ts),
+                    )])),
+                ]),
+            ),
+        ]);
+        assert_that!(validate_writable_fields(&fields), ok(()));
+
+        let parsed = ValidatedWrite::parse(
+            Write {
+                update_mask: Some(DocumentMask {
+                    field_paths: vec!["min".to_string(), "nested.max".to_string()],
+                }),
+                update_transforms: vec![
+                    FieldTransform {
+                        field_path:     "arr".to_string(),
+                        transform_type: Some(TransformType::AppendMissingElements(ArrayValue {
+                            values: vec![
+                                Value::timestamp(min_ts),
+                                Value::map(HashMap::from([(
+                                    "t".to_string(),
+                                    Value::timestamp(max_ts),
+                                )])),
+                            ],
+                        })),
+                    },
+                    FieldTransform {
+                        field_path:     "arr".to_string(),
+                        transform_type: Some(TransformType::RemoveAllFromArray(ArrayValue {
+                            values: vec![Value::timestamp(pre_epoch_ts)],
+                        })),
+                    },
+                    FieldTransform {
+                        field_path:     "hi".to_string(),
+                        transform_type: Some(TransformType::Maximum(Value::timestamp(max_ts))),
+                    },
+                    FieldTransform {
+                        field_path:     "lo".to_string(),
+                        transform_type: Some(TransformType::Minimum(Value::timestamp(min_ts))),
+                    },
+                ],
+                operation: Some(write::Operation::Update(Document {
+                    name: valid_doc,
+                    fields,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            &root,
+        );
+        assert_that!(parsed, ok(anything()));
+    }
+
+    #[gtest]
+    fn rejects_out_of_range_timestamp_values_across_fields_containers_and_transforms() {
+        let root = test_root();
+        let valid_doc = "projects/p/databases/(default)/documents/c/d".to_string();
+
+        for bad_ts in [
+            Timestamp {
+                seconds: MIN_TIMESTAMP_SECONDS - 1,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: MIN_TIMESTAMP_SECONDS - 1,
+                nanos:   999_999_999,
+            },
+            Timestamp {
+                seconds: MAX_TIMESTAMP_SECONDS + 1,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: i64::MIN,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: i64::MAX,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: 0,
+                nanos:   -1,
+            },
+            Timestamp {
+                seconds: 0,
+                nanos:   1_000_000_000,
+            },
+            Timestamp {
+                seconds: 1_700_000_000,
+                nanos:   i32::MIN,
+            },
+            Timestamp {
+                seconds: 1_700_000_000,
+                nanos:   i32::MAX,
+            },
+        ] {
+            let direct_err = validate_timestamp(&bad_ts).unwrap_err();
+            if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&bad_ts.seconds) {
+                expect_that!(
+                    direct_err.to_string(),
+                    contains_substring("Timestamp seconds")
+                );
+            } else {
+                expect_that!(
+                    direct_err.to_string(),
+                    contains_substring("Timestamp nanos")
+                );
+            }
+            let bad_val = Value::timestamp(bad_ts);
+            let nested_map_val =
+                Value::map(HashMap::from([("nested".to_string(), bad_val.clone())]));
+
+            // Top-level, nested map, array element, and map-in-array field values.
+            for fields in [
+                HashMap::from([("ts".to_string(), bad_val.clone())]),
+                HashMap::from([("m".to_string(), nested_map_val.clone())]),
+                HashMap::from([("arr".to_string(), Value::array(vec![bad_val.clone()]))]),
+                HashMap::from([(
+                    "arr".to_string(),
+                    Value::array(vec![nested_map_val.clone()]),
+                )]),
+            ] {
+                assert_that!(
+                    validate_writable_fields(&fields),
+                    err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
+                );
+                // Even when masked out by an empty `update_mask`, invalid field values fail
+                // pre-lock.
+                assert_that!(
+                    ValidatedWrite::parse(
+                        Write {
+                            update_mask: Some(DocumentMask {
+                                field_paths: vec![],
+                            }),
+                            operation: Some(write::Operation::Update(Document {
+                                name: valid_doc.clone(),
+                                fields,
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                        &root,
+                    ),
+                    err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
+                );
+            }
+
+            // Transform operands (`AppendMissingElements`, `RemoveAllFromArray`, `Increment`,
+            // `Maximum`, `Minimum`) validate `TimestampValue`s with `InvalidArgument`.
+            for tf_type in [
+                TransformType::AppendMissingElements(ArrayValue {
+                    values: vec![bad_val.clone()],
+                }),
+                TransformType::AppendMissingElements(ArrayValue {
+                    values: vec![nested_map_val.clone()],
+                }),
+                TransformType::RemoveAllFromArray(ArrayValue {
+                    values: vec![bad_val.clone()],
+                }),
+                TransformType::RemoveAllFromArray(ArrayValue {
+                    values: vec![nested_map_val],
+                }),
+                TransformType::Increment(bad_val.clone()),
+                TransformType::Maximum(bad_val.clone()),
+                TransformType::Minimum(bad_val),
+            ] {
+                assert_that!(
+                    ValidatedWrite::parse(
+                        Write {
+                            update_transforms: vec![FieldTransform {
+                                field_path:     "f".to_string(),
+                                transform_type: Some(tf_type),
+                            }],
+                            operation: Some(write::Operation::Update(Document {
+                                name: valid_doc.clone(),
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                        &root,
+                    ),
+                    err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
+                );
+            }
         }
     }
 

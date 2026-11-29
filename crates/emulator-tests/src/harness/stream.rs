@@ -211,13 +211,15 @@ pub(crate) async fn collect_pipeline(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ListenBatch {
     pub(crate) added_targets: Vec<i32>,
-    pub(crate) was_reset:     bool,
-    pub(crate) saw_current:   bool,
-    pub(crate) changed_docs:  Vec<Document>,
-    pub(crate) deleted_docs:  Vec<String>,
-    pub(crate) removed_docs:  Vec<String>,
-    pub(crate) read_time:     Option<Timestamp>,
-    pub(crate) resume_token:  Vec<u8>,
+    pub(crate) was_reset: bool,
+    pub(crate) saw_current: bool,
+    pub(crate) changed_docs: Vec<Document>,
+    pub(crate) removed_docs_via_change: Vec<Document>,
+    pub(crate) deleted_docs: Vec<String>,
+    pub(crate) removed_docs: Vec<String>,
+    pub(crate) existence_filter_count: Option<i32>,
+    pub(crate) read_time: Option<Timestamp>,
+    pub(crate) resume_token: Vec<u8>,
 }
 
 /// Active bidirectional `Listen` stream handle backed by a background collector task so rapid
@@ -273,7 +275,11 @@ impl ListenHandle {
                 }
                 Some(ResponseType::DocumentChange(dc)) => {
                     if let Some(doc) = dc.document {
-                        batch.changed_docs.push(doc);
+                        if !dc.target_ids.is_empty() {
+                            batch.changed_docs.push(doc);
+                        } else if !dc.removed_target_ids.is_empty() {
+                            batch.removed_docs_via_change.push(doc);
+                        }
                     }
                 }
                 Some(ResponseType::DocumentDelete(dd)) => {
@@ -282,7 +288,10 @@ impl ListenHandle {
                 Some(ResponseType::DocumentRemove(dr)) => {
                     batch.removed_docs.push(dr.document);
                 }
-                Some(ResponseType::Filter(_)) | None => {}
+                Some(ResponseType::Filter(filter)) => {
+                    batch.existence_filter_count = Some(filter.count);
+                }
+                None => {}
             }
         }
         Err(Status::cancelled(

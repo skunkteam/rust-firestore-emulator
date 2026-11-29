@@ -293,20 +293,36 @@ async fn write_mask_and_transform_validation_across_create_update_batch_write_an
     );
     assert_status_code(db.get("atomic/first").await, Code::NotFound);
 
-    // 6. BatchWrite per-write statuses & Write { operation: None } -> Unimplemented in BatchWrite
-    //    and Commit.
-    let batch_resp = db
-        .batch_write(
+    // 6. Structural validation failures (`NaN` vector, reserved mask, `operation: None`) fail at
+    //    top level in both `BatchWrite` and `Commit` without mutating sibling `batch/ok`.
+    assert_status_code(
+        db.batch_write(
             WriteBatchSpec::new()
                 .put("batch/ok", fields!({ "v": vec_val([1.0, 2.0]) }))
-                .put("batch/bad_vec", fields!({ "v": vec_val([f64::NAN]) }))
+                .put("batch/bad_vec", fields!({ "v": vec_val([f64::NAN]) })),
+        )
+        .await,
+        Code::InvalidArgument,
+    );
+    assert_status_code(
+        db.batch_write(
+            WriteBatchSpec::new()
+                .put("batch/ok", fields!({ "v": vec_val([1.0, 2.0]) }))
                 .update_with(
                     "batch/bad_mask",
                     fields!({ "x": 1i64 }),
                     Some(vec!["emb.__type__"]),
                     vec![],
                     None,
-                )
+                ),
+        )
+        .await,
+        Code::InvalidArgument,
+    );
+    assert_status_code(
+        db.batch_write(
+            WriteBatchSpec::new()
+                .put("batch/ok", fields!({ "v": vec_val([1.0, 2.0]) }))
                 .raw(Write {
                     update_mask: None,
                     update_transforms: vec![],
@@ -314,13 +330,10 @@ async fn write_mask_and_transform_validation_across_create_update_batch_write_an
                     operation: None,
                 }),
         )
-        .await
-        .unwrap();
-    expect_eq!(batch_resp.status.len(), 4);
-    expect_eq!(batch_resp.status[0].code, Code::Ok as i32);
-    expect_eq!(batch_resp.status[1].code, Code::InvalidArgument as i32);
-    expect_eq!(batch_resp.status[2].code, Code::InvalidArgument as i32);
-    expect_eq!(batch_resp.status[3].code, Code::Unimplemented as i32);
+        .await,
+        Code::Unimplemented,
+    );
+    assert_status_code(db.get("batch/ok").await, Code::NotFound);
 
     assert_status_code(
         db.commit_writes(WriteBatchSpec::new().raw(Write {

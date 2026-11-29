@@ -10,6 +10,7 @@ repository = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true }
+futures-util = { workspace = true }
 googleapis = { workspace = true }
 itertools = { workspace = true }
 prost = { workspace = true }
@@ -22,7 +23,6 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-futures-util = { workspace = true }
 googletest = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }

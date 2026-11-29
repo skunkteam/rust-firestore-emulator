@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     marker::Unpin,
     pin::Pin,
@@ -11,8 +11,8 @@ use std::{
 
 use googleapis::google::{
     firestore::v1::{
-        Document, DocumentChange, DocumentDelete, DocumentRemove, ListenRequest, ListenResponse,
-        Target, TargetChange, listen_request,
+        Document, DocumentChange, DocumentDelete, DocumentRemove, ExistenceFilter, ListenRequest,
+        ListenResponse, Target, TargetChange, listen_request,
         listen_response::ResponseType,
         target::{self, query_target},
         target_change::TargetChangeType,
@@ -29,14 +29,11 @@ use tracing::{Level, debug, error, instrument, warn};
 
 use crate::{
     DatabaseEdition, FirestoreDatabase, FirestoreProject, GenericDatabaseError,
-    database::{
-        read_consistency::{ReadConsistency, validate_read_time},
-        reference::Ref,
-    },
+    database::{read_consistency::ReadConsistency, reference::Ref},
     document::DocumentVersion,
     error::Result,
     event::DatabaseEvent,
-    query::Query,
+    query::{Query, QueryMatch},
     reference::{DocumentRef, RootRef},
     required_option, unimplemented, unimplemented_bool, unimplemented_collection,
     unimplemented_option,
@@ -53,6 +50,14 @@ const TARGET_CHANGE_DEFAULT: TargetChange = TargetChange {
     read_time: None,
 };
 
+fn target_add() -> ResponseType {
+    ResponseType::TargetChange(TargetChange {
+        target_change_type: TargetChangeType::Add as _,
+        target_ids: vec![TARGET_ID],
+        ..TARGET_CHANGE_DEFAULT
+    })
+}
+
 fn target_reset() -> ResponseType {
     ResponseType::TargetChange(TargetChange {
         target_change_type: TargetChangeType::Reset as _,
@@ -67,6 +72,89 @@ fn document_change(document: Document) -> ResponseType {
         target_ids: vec![TARGET_ID],
         removed_target_ids: vec![],
     })
+}
+
+fn document_removed_change(document: Document) -> ResponseType {
+    ResponseType::DocumentChange(DocumentChange {
+        document: Some(document),
+        target_ids: vec![],
+        removed_target_ids: vec![TARGET_ID],
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedResumeType {
+    FullSnapshot,
+    ResumeAt(Timestamp),
+    FutureReadTime(Timestamp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeResolution {
+    /// Target was rejected non-fatally (`TargetChange(REMOVE)` already sent); keep stream open.
+    Rejected,
+    FullSnapshot,
+    ResumeAt(Timestamp),
+}
+
+fn parse_resume_type(
+    resume_type: Option<target::ResumeType>,
+) -> std::result::Result<ParsedResumeType, GenericDatabaseError> {
+    parse_resume_type_at(resume_type, Timestamp::now())
+}
+
+fn parse_resume_type_at(
+    resume_type: Option<target::ResumeType>,
+    now: Timestamp,
+) -> std::result::Result<ParsedResumeType, GenericDatabaseError> {
+    match resume_type {
+        None => Ok(ParsedResumeType::FullSnapshot),
+        Some(target::ResumeType::ResumeToken(token)) if token.is_empty() => {
+            Ok(ParsedResumeType::FullSnapshot)
+        }
+        Some(target::ResumeType::ResumeToken(token)) => {
+            // Resume tokens are opaque cursors rather than caller-chosen timestamps, so malformed,
+            // pre-epoch (`< 0`), and future (`> now`) tokens reject immediately without `ADD`.
+            let ts = Timestamp::from_token(token)
+                .map_err(|_| GenericDatabaseError::invalid_argument("bad resume token"))?;
+            if ts.seconds < 0 || ts > now {
+                return Err(GenericDatabaseError::invalid_argument("bad resume token"));
+            }
+            Ok(ParsedResumeType::ResumeAt(ts))
+        }
+        Some(target::ResumeType::ReadTime(time)) => {
+            if time.seconds == 0 && time.nanos == 0 {
+                // Cloud treats Proto3's default `(0, 0)` timestamp as an unset `read_time`
+                // sentinel rather than Unix epoch.
+                return Err(GenericDatabaseError::invalid_argument(
+                    "Must provide a read time.",
+                ));
+            }
+            if time.seconds < 0 {
+                return Err(GenericDatabaseError::invalid_argument(format!(
+                    "Invalid read_time: seconds ({}) must be non-negative",
+                    time.seconds
+                )));
+            }
+            if !(0..1_000_000_000).contains(&time.nanos) {
+                return Err(GenericDatabaseError::invalid_argument(format!(
+                    "Invalid read_time: nanos ({}) must be in [0, 999_999_999]",
+                    time.nanos
+                )));
+            }
+            if !time.is_valid_proto3() {
+                return Err(GenericDatabaseError::invalid_argument(format!(
+                    "Invalid read_time: seconds ({}) out of range",
+                    time.seconds
+                )));
+            }
+            if time > now {
+                Ok(ParsedResumeType::FutureReadTime(time))
+            } else {
+                Ok(ParsedResumeType::ResumeAt(time))
+            }
+        }
+    }
 }
 
 fn document_delete(document: &DocumentRef, read_time: Timestamp) -> ResponseType {
@@ -266,7 +354,7 @@ impl Listener {
                             ReadConsistency::Default,
                             database.enterprise_edition(),
                         )?;
-                        self.set_query(database, query).await?;
+                        self.set_query(database, query, resume_type).await?;
                     }
                     target::TargetType::Documents(target::DocumentsTarget { documents }) => {
                         let Ok(document) = documents.into_iter().exactly_one() else {
@@ -368,24 +456,16 @@ impl Listener {
         // up to date until that point and this is (for now) the easiest way to make sure
         // that is actually the case. This is probably okay, but if it becomes a hotspot we
         // might look into optimizing later.
+        let send_if_newer_than = match self.resolve_resume_type(resume_type).await? {
+            ResumeResolution::Rejected => return Ok(()),
+            ResumeResolution::FullSnapshot => None,
+            ResumeResolution::ResumeAt(ts) => Some(ts),
+        };
+
         self.ensure_subscribed_to(&database);
 
-        let send_if_newer_than = resume_type
-            .map(|rt| match rt {
-                target::ResumeType::ResumeToken(token) => {
-                    Timestamp::from_token(token).map_err(GenericDatabaseError::invalid_argument)
-                }
-                target::ResumeType::ReadTime(time) => validate_read_time(time),
-            })
-            .transpose()?;
-
         // Response: I'm on it!
-        self.send(ResponseType::TargetChange(TargetChange {
-            target_change_type: TargetChangeType::Add as _,
-            target_ids: vec![TARGET_ID],
-            ..TARGET_CHANGE_DEFAULT
-        }))
-        .await?;
+        self.send(target_add()).await?;
 
         let (read_time, doc) = retry_on_cleared(
             self.project,
@@ -440,6 +520,7 @@ impl Listener {
         &mut self,
         database: Arc<FirestoreDatabase>,
         query: Box<Query>,
+        resume_type: Option<target::ResumeType>,
     ) -> Result<()> {
         // We rely on the fact that this function will complete before any other events are
         // processed. That's why we know for sure that the output stream is not used for
@@ -447,32 +528,92 @@ impl Listener {
         // up to date until that point and this is (for now) the easiest way to make sure
         // that is actually the case. This is probably okay, but if it becomes a hotspot we
         // might look into optimizing later.
+        let resume_time = match self.resolve_resume_type(resume_type).await? {
+            ResumeResolution::Rejected => return Ok(()),
+            ResumeResolution::FullSnapshot => None,
+            ResumeResolution::ResumeAt(ts) => Some(ts),
+        };
+
         self.ensure_subscribed_to(&database);
 
         debug!(?query);
 
         // Response: I'm on it!
-        self.send(ResponseType::TargetChange(TargetChange {
-            target_change_type: TargetChangeType::Add as _,
-            target_ids: vec![TARGET_ID],
-            ..TARGET_CHANGE_DEFAULT
-        }))
-        .await?;
+        self.send(target_add()).await?;
 
-        let mut target = ListenerTarget::QueryTarget(QueryTarget::new(query));
-        let (read_time, msgs) = reset_target(
+        let mut state = (
+            ListenerTarget::QueryTarget(QueryTarget::new(query)),
+            resume_time,
+        );
+        let required_edition = state.0.required_edition();
+        let (read_time, msgs) = retry_on_cleared(
             self.project,
             &mut self.database_events,
-            &mut target,
             database,
+            required_edition,
+            &mut state,
+            |(target, pending_resume), db| {
+                let prev_time = pending_resume.take();
+                Box::pin(async move {
+                    match prev_time {
+                        None => target.reset(db).await,
+                        Some(prev_time) => match target {
+                            ListenerTarget::QueryTarget(qt) => qt.resume(db, prev_time).await,
+                            ListenerTarget::DocumentTarget(_) => {
+                                unreachable!("QueryTarget must remain a QueryTarget across retries")
+                            }
+                        },
+                    }
+                })
+            },
         )
         .await?;
         self.send_all(msgs).await?;
         self.send_complete(read_time).await?;
 
-        self.target = Some(target);
+        self.target = Some(state.0);
 
         Ok(())
+    }
+
+    async fn resolve_resume_type(
+        &self,
+        resume_type: Option<target::ResumeType>,
+    ) -> Result<ResumeResolution> {
+        match parse_resume_type(resume_type) {
+            Ok(ParsedResumeType::FullSnapshot) => Ok(ResumeResolution::FullSnapshot),
+            Ok(ParsedResumeType::ResumeAt(ts)) => Ok(ResumeResolution::ResumeAt(ts)),
+            Ok(ParsedResumeType::FutureReadTime(time)) => {
+                // Cloud emits ADD -> NO_CHANGE(read_time) -> REMOVE for valid future read_times
+                // rather than rejecting before ADD.
+                self.send(target_add()).await?;
+                self.send(ResponseType::TargetChange(TargetChange {
+                    read_time: Some(time),
+                    resume_token: time.get_token().unwrap_or_default(),
+                    ..TARGET_CHANGE_DEFAULT
+                }))
+                .await?;
+                self.send_target_remove(GenericDatabaseError::invalid_argument(
+                    "The requested 'read_time' cannot be in the future.",
+                ))
+                .await?;
+                Ok(ResumeResolution::Rejected)
+            }
+            Err(err) => {
+                self.send_target_remove(err).await?;
+                Ok(ResumeResolution::Rejected)
+            }
+        }
+    }
+
+    async fn send_target_remove(&self, cause: GenericDatabaseError) -> Result<()> {
+        self.send(ResponseType::TargetChange(TargetChange {
+            target_change_type: TargetChangeType::Remove as _,
+            target_ids: vec![TARGET_ID],
+            cause: Some(cause.into()),
+            ..TARGET_CHANGE_DEFAULT
+        }))
+        .await
     }
 
     fn ensure_subscribed_to(&mut self, database: &FirestoreDatabase) {
@@ -859,16 +1000,9 @@ impl QueryTarget {
         }
     }
 
-    async fn reset(
-        &mut self,
-        database: &FirestoreDatabase,
-    ) -> Result<(Timestamp, Vec<ResponseType>)> {
-        self.ensure_matching_edition(database)?;
-        let mut msgs = vec![target_reset()];
-
-        self.doctargets_by_name.clear();
-        let (read_time, matches) = self.query.once(database).await?;
+    fn record_matches(&mut self, read_time: Timestamp, matches: &[QueryMatch]) {
         self.last_reset_time = read_time;
+        self.doctargets_by_name.clear();
         for m in matches {
             self.doctargets_by_name.insert(
                 m.version.name.clone(),
@@ -877,8 +1011,131 @@ impl QueryTarget {
                     last_read_time: read_time,
                 },
             );
-            msgs.push(document_change(self.query.project(&m)));
         }
+    }
+
+    fn build_reset_messages(&self, matches: &[QueryMatch]) -> Vec<ResponseType> {
+        let mut msgs = Vec::with_capacity(1 + matches.len());
+        msgs.push(target_reset());
+        for m in matches {
+            msgs.push(document_change(self.query.project(m)));
+        }
+        msgs
+    }
+
+    fn apply_reset(
+        &mut self,
+        read_time: Timestamp,
+        matches: &[QueryMatch],
+    ) -> (Timestamp, Vec<ResponseType>) {
+        let msgs = self.build_reset_messages(matches);
+        self.record_matches(read_time, matches);
+        (read_time, msgs)
+    }
+
+    async fn reset(
+        &mut self,
+        database: &FirestoreDatabase,
+    ) -> Result<(Timestamp, Vec<ResponseType>)> {
+        self.ensure_matching_edition(database)?;
+        let (read_time, matches) = self.query.once(database).await?;
+        Ok(self.apply_reset(read_time, &matches))
+    }
+
+    fn is_recoverable_historical_resume_error(err: &GenericDatabaseError) -> bool {
+        !matches!(err, GenericDatabaseError::Aborted(_))
+    }
+
+    fn handle_historical_resume_error(
+        &mut self,
+        read_time: Timestamp,
+        current_matches: &[QueryMatch],
+        err: GenericDatabaseError,
+    ) -> Result<(Timestamp, Vec<ResponseType>)> {
+        // If historical evaluation fails (e.g. a deleted/mutated doc held an invalid
+        // zero-magnitude Cosine vector at `prev_time`), fall back to RESET rather than killing
+        // the stream after ADD; fatal Aborted errors still propagate without mutating state.
+        if Self::is_recoverable_historical_resume_error(&err) {
+            debug!(
+                ?err,
+                "historical query resume failed; falling back to RESET"
+            );
+            return Ok(self.apply_reset(read_time, current_matches));
+        }
+        Err(err)
+    }
+
+    async fn resume(
+        &mut self,
+        database: &FirestoreDatabase,
+        prev_time: Timestamp,
+    ) -> Result<(Timestamp, Vec<ResponseType>)> {
+        self.ensure_matching_edition(database)?;
+        let read_time = Timestamp::now();
+        let (_, current_matches) = self.query.once_at(database, read_time).await?;
+        if self.query.has_limit_or_offset() {
+            // Cloud unconditionally emits TargetChange(RESET) for limit/offset queries on resume
+            // (even on zero changes or non-evicting additions), skipping historical evaluation.
+            return Ok(self.apply_reset(read_time, &current_matches));
+        }
+
+        let prev_matches = match self.query.once_at(database, prev_time).await {
+            Ok((_, matches)) => matches,
+            Err(err) => {
+                return self.handle_historical_resume_error(read_time, &current_matches, err);
+            }
+        };
+
+        let current_names: HashSet<&DocumentRef> =
+            current_matches.iter().map(|m| &m.version.name).collect();
+        let prev_names: HashSet<&DocumentRef> =
+            prev_matches.iter().map(|m| &m.version.name).collect();
+
+        let mut msgs = Vec::new();
+        let mut emitted_doc_changes = 0usize;
+
+        for m in &current_matches {
+            if !prev_names.contains(&m.version.name) || m.version.update_time > prev_time {
+                msgs.push(document_change(self.query.project(m)));
+                emitted_doc_changes += 1;
+            }
+        }
+
+        let mut any_deleted = false;
+        if database.enterprise_edition() {
+            for p in &prev_matches {
+                if current_names.contains(&p.version.name) {
+                    continue;
+                }
+                if let Some(existing_doc) = database
+                    .get_doc(&p.version.name, ReadConsistency::ReadTime(read_time))
+                    .await?
+                {
+                    // Enterprise signals filter exits on existing docs via
+                    // DocumentChange(removed_target_ids) rather than DocumentRemove.
+                    msgs.push(document_removed_change(
+                        self.query.project_base(&existing_doc),
+                    ));
+                    emitted_doc_changes += 1;
+                } else {
+                    any_deleted = true;
+                }
+            }
+        }
+
+        // Standard always emits ExistenceFilter (relying on SDK count reconciliation); Enterprise
+        // emits it on deletions or zero-change resumes.
+        if !database.enterprise_edition() || any_deleted || emitted_doc_changes == 0 {
+            msgs.push(ResponseType::Filter(ExistenceFilter {
+                target_id: TARGET_ID,
+                count: i32::try_from(current_matches.len()).unwrap_or(i32::MAX),
+                unchanged_names: None,
+            }));
+        }
+
+        // Record matches only after all fallible reads succeed so errors never leave
+        // `QueryTarget` partially mutated.
+        self.record_matches(read_time, &current_matches);
 
         Ok((read_time, msgs))
     }

@@ -14,30 +14,26 @@ use serde::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{
-    google::{
-        firestore::v1::{
-            AggregationResult, ArrayValue, Cursor, Document, ExplainOptions,
-            ListCollectionIdsRequest, MapValue, Precondition, RequestOptions,
-            RunAggregationQueryRequest, RunAggregationQueryResponse, RunQueryRequest,
-            RunQueryResponse, StructuredAggregationQuery, StructuredQuery, TransactionOptions,
-            Value, list_collection_ids_request, precondition, run_aggregation_query_request,
-            run_query_request, run_query_response,
-            structured_aggregation_query::{
-                self, Aggregation,
-                aggregation::{Avg, Count, Operator, Sum},
-            },
-            structured_query::{
-                self, CollectionSelector, CompositeFilter, Direction, FieldFilter, FieldReference,
-                Filter, Order, Projection, UnaryFilter, composite_filter, field_filter, filter,
-                unary_filter,
-            },
-            value::ValueType,
+use crate::google::{
+    firestore::v1::{
+        AggregationResult, ArrayValue, Cursor, Document, ExplainOptions, ListCollectionIdsRequest,
+        MapValue, Precondition, RequestOptions, RunAggregationQueryRequest,
+        RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse, StructuredAggregationQuery,
+        StructuredQuery, TransactionOptions, Value, list_collection_ids_request, precondition,
+        run_aggregation_query_request, run_query_request, run_query_response,
+        structured_aggregation_query::{
+            self, Aggregation,
+            aggregation::{Avg, Count, Operator, Sum},
         },
-        protobuf::{Int32Value, Int64Value, Timestamp},
-        r#type::LatLng,
+        structured_query::{
+            self, CollectionSelector, CompositeFilter, Direction, FieldFilter, FieldReference,
+            Filter, Order, Projection, UnaryFilter, composite_filter, field_filter, filter,
+            unary_filter,
+        },
+        value::ValueType,
     },
-    timestamp_ext::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS},
+    protobuf::{Int32Value, Int64Value, Timestamp},
+    r#type::LatLng,
 };
 
 pub(crate) fn deserialize_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -61,9 +57,7 @@ pub(crate) fn serialize_sorted_map<S: Serializer>(
 
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&self.seconds)
-            || !(0..1_000_000_000).contains(&self.nanos)
-        {
+        if !self.is_valid_proto3() {
             return Err(serde::ser::Error::custom(format!(
                 "Timestamp ({}, {}) out of Proto3 RFC 3339 bounds",
                 self.seconds, self.nanos
@@ -110,7 +104,7 @@ impl<'de> Deserialize<'de> for Timestamp {
                 let dt = OffsetDateTime::parse(v, &Rfc3339)
                     .map_err(|e| E::custom(format!("invalid RFC 3339 timestamp '{v}': {e}")))?;
                 let ts = Timestamp::from(dt);
-                if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&ts.seconds) {
+                if !ts.is_valid_proto3() {
                     return Err(E::custom(format!(
                         "timestamp '{v}' is outside Proto3 0001-01-01..=9999-12-31 bounds"
                     )));

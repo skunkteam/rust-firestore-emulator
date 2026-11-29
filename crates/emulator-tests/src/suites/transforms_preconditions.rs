@@ -459,3 +459,291 @@ async fn array_union_deduplicates_on_missing_or_non_array_and_increment_rejects_
         );
     }
 }
+
+#[gtest]
+#[tokio::test]
+async fn batch_write_rejects_duplicate_documents_and_handles_empty_and_mixed_distinct_writes() {
+    use googleapis::google::firestore::v1::Write;
+
+    let mut db = TestEnv::new().build_db();
+
+    // Seed an existing document to verify preconditions and non-mutation on rejected batches.
+    db.put("bw/existing", fields!({ "v": 1i64 })).await.unwrap();
+
+    // 1. Empty `writes` returns empty `status` and `write_results`.
+    let empty_resp = db.batch_write(WriteBatchSpec::new()).await.unwrap();
+    expect_eq!(empty_resp.status.len(), 0);
+    expect_eq!(empty_resp.write_results.len(), 0);
+
+    // 2. Duplicate document writes across all operation combinations reject the entire RPC with
+    //    `InvalidArgument` without executing ANY write in the request (including distinct sibling
+    //    `bw/sibling` or modifying `bw/existing`).
+    let duplicate_specs = [
+        // Update + Update (with valid sibling before duplicates)
+        WriteBatchSpec::new()
+            .put("bw/sibling", fields!({ "v": 99i64 }))
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .put("bw/existing", fields!({ "v": 3i64 })),
+        // Update + Delete
+        WriteBatchSpec::new()
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .delete("bw/existing", None)
+            .put("bw/sibling", fields!({ "v": 99i64 })),
+        // Delete + Update
+        WriteBatchSpec::new()
+            .delete("bw/existing", None)
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .put("bw/sibling", fields!({ "v": 99i64 })),
+        // Delete + Delete
+        WriteBatchSpec::new()
+            .put("bw/sibling", fields!({ "v": 99i64 }))
+            .delete("bw/existing", None)
+            .delete("bw/existing", None),
+        // Update + Transform
+        WriteBatchSpec::new()
+            .put("bw/sibling", fields!({ "v": 99i64 }))
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .standalone_transform("bw/existing", vec![tf_server_timestamp("ts")]),
+        // Transform + Transform
+        WriteBatchSpec::new()
+            .put("bw/sibling", fields!({ "v": 99i64 }))
+            .standalone_transform("bw/existing", vec![tf_server_timestamp("ts1")])
+            .standalone_transform("bw/existing", vec![tf_server_timestamp("ts2")]),
+        // Masked Update + Masked Update on disjoint fields still rejects same document
+        WriteBatchSpec::new()
+            .put("bw/sibling", fields!({ "v": 99i64 }))
+            .update_with(
+                "bw/existing",
+                fields!({ "a": 1i64 }),
+                Some(vec!["a"]),
+                vec![],
+                None,
+            )
+            .update_with(
+                "bw/existing",
+                fields!({ "b": 2i64 }),
+                Some(vec!["b"]),
+                vec![],
+                None,
+            ),
+        // Missing operation + invalid path + duplicate document (malformed before & after)
+        WriteBatchSpec::new()
+            .raw(Write {
+                update_mask: None,
+                update_transforms: vec![],
+                current_document: None,
+                operation: None,
+            })
+            .put(
+                "projects/test-project/databases/(default)/documents/bw/__bad__",
+                fields!({ "v": 1i64 }),
+            )
+            .put("bw/sibling", fields!({ "v": 99i64 }))
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .delete("bw/existing", None),
+        WriteBatchSpec::new()
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .delete("bw/existing", None)
+            .put("bw/d1/sub", fields!({ "v": 1i64 }))
+            .put("bw/sibling", fields!({ "v": 99i64 })),
+        // Cross-database write before or after duplicate document still rejects duplicates
+        WriteBatchSpec::new()
+            .put(
+                "projects/other-project/databases/(default)/documents/bw/foreign",
+                fields!({ "v": 1i64 }),
+            )
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .put("bw/existing", fields!({ "v": 3i64 }))
+            .put("bw/sibling", fields!({ "v": 99i64 })),
+        WriteBatchSpec::new()
+            .put("bw/existing", fields!({ "v": 2i64 }))
+            .put("bw/existing", fields!({ "v": 3i64 }))
+            .put(
+                "projects/other-project/databases/(default)/documents/bw/foreign",
+                fields!({ "v": 1i64 }),
+            ),
+    ];
+
+    for spec in duplicate_specs {
+        assert_status_code(db.batch_write(spec).await, Code::InvalidArgument);
+    }
+
+    assert_status_code(db.get("bw/sibling").await, Code::NotFound);
+    assert_doc_wire_eq(
+        &db.get("bw/existing").await.unwrap(),
+        "bw/existing",
+        &fields!({ "v": 1i64 }),
+    );
+
+    // 3. Pass 2 pre-lock structural validation rejects cross-database, malformed/reserved paths,
+    //    invalid precondition timestamps, missing ops, and standalone transforms at the request
+    //    level before executing any write, without mutating sibling `bw/unwritten`.
+    let invalid_structural_batches = [
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .put(
+                    "projects/other-project/databases/(default)/documents/bw/foreign",
+                    fields!({ "v": 1i64 }),
+                ),
+            Code::InvalidArgument,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .put("bw/d1/sub", fields!({ "v": 1i64 })),
+            Code::InvalidArgument,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .put(
+                    "projects/test-project/databases/(default)/documents/bw/__bad__",
+                    fields!({ "v": 1i64 }),
+                ),
+            Code::InvalidArgument,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .update_with(
+                    "bw/bad_precond_ts",
+                    fields!({ "v": 1i64 }),
+                    None,
+                    vec![],
+                    Some(pre_update_time(Timestamp {
+                        seconds: -62_135_596_801,
+                        nanos:   0,
+                    })),
+                ),
+            Code::InvalidArgument,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .put(
+                    "bw/bad_field_ts",
+                    fields!({
+                        "ts": Timestamp {
+                            seconds: -62_135_596_801,
+                            nanos:   0,
+                        }
+                    }),
+                ),
+            Code::InvalidArgument,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .put("bw/bad_reserved_field", fields!({ "__reserved__": 1i64 })),
+            Code::InvalidArgument,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .update_with(
+                    "bw/bad_mask",
+                    fields!({ "x": 1i64 }),
+                    Some(vec!["emb.__type__"]),
+                    vec![],
+                    None,
+                ),
+            Code::InvalidArgument,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .raw(Write {
+                    update_mask: None,
+                    update_transforms: vec![],
+                    current_document: None,
+                    operation: None,
+                }),
+            Code::Unimplemented,
+        ),
+        (
+            WriteBatchSpec::new()
+                .put("bw/unwritten", fields!({ "v": 1i64 }))
+                .standalone_transform("bw/standalone", vec![tf_server_timestamp("ts")]),
+            Code::Unimplemented,
+        ),
+    ];
+    for (spec, expected_code) in invalid_structural_batches {
+        assert_status_code(db.batch_write(spec).await, expected_code);
+    }
+    assert_status_code(db.get("bw/unwritten").await, Code::NotFound);
+
+    // 4. Valid distinct mixed writes succeed or fail independently on runtime preconditions without
+    //    aborting siblings.
+    db.put("bw/to_delete", fields!({ "v": 7i64 }))
+        .await
+        .unwrap();
+    db.put("bw/stale", fields!({ "v": 2i64 })).await.unwrap();
+    let mixed_resp = db
+        .batch_write(
+            WriteBatchSpec::new()
+                .update_with(
+                    "bw/created",
+                    fields!({ "v": 10i64 }),
+                    None,
+                    vec![tf_increment("cnt", 1i64)],
+                    Some(pre_exists(false)),
+                )
+                .update_with(
+                    "bw/existing",
+                    fields!({ "v": 20i64 }),
+                    None,
+                    vec![],
+                    Some(pre_exists(false)),
+                )
+                .delete("bw/to_delete", Some(pre_exists(true)))
+                .update_with(
+                    "bw/missing",
+                    fields!({ "v": 30i64 }),
+                    None,
+                    vec![],
+                    Some(pre_exists(true)),
+                )
+                .delete(
+                    "bw/stale",
+                    Some(pre_update_time(Timestamp {
+                        seconds: 100,
+                        nanos:   0,
+                    })),
+                ),
+        )
+        .await
+        .unwrap();
+
+    expect_eq!(mixed_resp.status.len(), 5);
+    expect_eq!(mixed_resp.write_results.len(), 5);
+    expect_eq!(mixed_resp.status[0].code, Code::Ok as i32);
+    expect_that!(mixed_resp.write_results[0].update_time, some(anything()));
+    expect_eq!(mixed_resp.write_results[0].transform_results.len(), 1);
+    expect_eq!(mixed_resp.status[1].code, Code::AlreadyExists as i32);
+    expect_that!(mixed_resp.write_results[1].update_time, none());
+    expect_eq!(mixed_resp.status[2].code, Code::Ok as i32);
+    expect_that!(mixed_resp.write_results[2].update_time, none());
+    expect_eq!(mixed_resp.status[3].code, Code::NotFound as i32);
+    expect_that!(mixed_resp.write_results[3].update_time, none());
+    expect_eq!(mixed_resp.status[4].code, Code::FailedPrecondition as i32);
+    expect_that!(mixed_resp.write_results[4].update_time, none());
+
+    assert_doc_wire_eq(
+        &db.get("bw/created").await.unwrap(),
+        "bw/created",
+        &fields!({ "v": 10i64, "cnt": 1i64 }),
+    );
+    assert_doc_wire_eq(
+        &db.get("bw/existing").await.unwrap(),
+        "bw/existing",
+        &fields!({ "v": 1i64 }),
+    );
+    assert_status_code(db.get("bw/to_delete").await, Code::NotFound);
+    assert_status_code(db.get("bw/missing").await, Code::NotFound);
+    assert_doc_wire_eq(
+        &db.get("bw/stale").await.unwrap(),
+        "bw/stale",
+        &fields!({ "v": 2i64 }),
+    );
+}
