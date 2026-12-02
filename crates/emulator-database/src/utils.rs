@@ -1,9 +1,6 @@
-use std::{
-    collections::HashMap,
-    hash::{BuildHasher, Hash},
-};
+use std::{collections::HashMap, hash::Hash};
 
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::RwLock;
 
 #[macro_export]
 macro_rules! unimplemented {
@@ -54,37 +51,138 @@ macro_rules! unimplemented_bool {
     };
 }
 
-pub(crate) trait RwLockHashMapExt<Q: ?Sized, V> {
-    async fn get_or_insert<'a>(
-        &'a self,
-        key: &Q,
-        default: impl FnOnce() -> V + Send,
-    ) -> RwLockReadGuard<'a, V>
-    where
-        V: 'a;
+/// Encapsulates a `tokio::sync::RwLock<HashMap<K, V>>` whose production API enforces the
+/// **synchronous leaf write-lock invariant** at compile time.
+///
+/// Production callers only interact with synchronous closures (`FnOnce() -> V + Send`,
+/// `FnMut(&V) -> bool`) and cloned handles (`Arc` wrappers), and never receive an
+/// `RwLockWriteGuard` or `RwLockReadGuard`. Consequently, production code cannot hold a lock guard
+/// across an `.await` point.
+///
+/// # Why `tokio::sync::RwLock` Instead of `std::sync::RwLock` (For Now)
+///
+/// Four existing unit tests hold an async write lock across `poll!` / `yield_now().await` as a
+/// deterministic pause barrier (in `database/commit.rs` and `database/pipeline/mod.rs`). Keeping
+/// `tokio::sync::RwLock` privately inside this wrapper preserves those test barriers via
+/// `#[cfg(test)]` `write_guard_for_test` without injecting `#[cfg(test)]` pause hooks into
+/// production lookup paths. A future migration to `std::sync::RwLock` is isolated to this struct
+/// and those four test barriers.
+///
+/// # Blocking Read Invariant
+///
+/// [`Self::values_cloned_blocking`] and [`Self::copy_values_into_blocking`] invoke
+/// [`RwLock::blocking_read`]. They **must only** be called from blocking threads (such as
+/// `tokio::task::spawn_blocking` workers), never from Tokio async runtime threads.
+#[derive(Debug)]
+pub(crate) struct SyncWriteMap<K, V> {
+    inner: RwLock<HashMap<K, V>>,
 }
 
-impl<K, V, S> RwLockHashMapExt<K, V> for RwLock<HashMap<K, V, S>>
-where
-    K: Clone + Eq + Hash + Sync + Send,
-    V: Clone + Sync + Send,
-    S: BuildHasher + Sync + Send,
-{
-    async fn get_or_insert<'a>(
-        &'a self,
+impl<K, V> Default for SyncWriteMap<K, V> {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K, V> SyncWriteMap<K, V> {
+    pub(crate) fn new(map: HashMap<K, V>) -> Self {
+        Self {
+            inner: RwLock::new(map),
+        }
+    }
+
+    pub(crate) async fn get_or_insert_cloned(
+        &self,
         key: &K,
         default: impl FnOnce() -> V + Send,
-    ) -> RwLockReadGuard<'a, V>
+    ) -> V
     where
-        V: 'a,
+        K: Clone + Eq + Hash + Sync + Send,
+        V: Clone + Sync + Send,
     {
-        let lock = self.read().await;
-        if let Ok(guard) = RwLockReadGuard::try_map(lock, |lock| lock.get(key)) {
-            return guard;
-        };
-        let mut lock = self.write().await;
-        lock.entry(key.clone()).or_insert_with(default);
-        RwLockReadGuard::map(lock.downgrade(), |lock| &lock[key])
+        {
+            let guard = self.inner.read().await;
+            if let Some(value) = guard.get(key) {
+                return value.clone();
+            }
+        }
+        let mut guard = self.inner.write().await;
+        guard.entry(key.clone()).or_insert_with(default).clone()
+    }
+
+    pub(crate) async fn get_cloned(&self, key: &K) -> Option<V>
+    where
+        K: Eq + Hash,
+        V: Clone,
+    {
+        self.inner.read().await.get(key).cloned()
+    }
+
+    pub(crate) async fn values_cloned(&self) -> Vec<V>
+    where
+        V: Clone,
+    {
+        self.inner.read().await.values().cloned().collect()
+    }
+
+    pub(crate) async fn filter_values_cloned(&self, mut pred: impl FnMut(&V) -> bool) -> Vec<V>
+    where
+        V: Clone,
+    {
+        self.inner
+            .read()
+            .await
+            .values()
+            .filter(|value| pred(value))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) async fn any_value(&self, pred: impl FnMut(&V) -> bool) -> bool {
+        self.inner.read().await.values().any(pred)
+    }
+
+    /// Snapshots cloned map values synchronously without async parking.
+    ///
+    /// # Panics
+    ///
+    /// Panics (aborting release builds under `panic = "abort"`) if called from within a Tokio
+    /// async runtime worker thread; invoke only from `tokio::task::spawn_blocking`.
+    pub(crate) fn values_cloned_blocking(&self) -> Vec<V>
+    where
+        V: Clone,
+    {
+        self.inner.blocking_read().values().cloned().collect()
+    }
+
+    /// Copies cloned map values into `out` synchronously after clearing `out`.
+    ///
+    /// # Panics
+    ///
+    /// Panics (aborting release builds under `panic = "abort"`) if called from within a Tokio
+    /// async runtime worker thread; invoke only from `tokio::task::spawn_blocking`.
+    pub(crate) fn copy_values_into_blocking(&self, out: &mut Vec<V>)
+    where
+        V: Clone,
+    {
+        out.clear();
+        out.extend(self.inner.blocking_read().values().cloned());
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_empty(&self) -> bool {
+        self.inner.read().await.is_empty()
+    }
+
+    /// Exposes an async write guard solely for `#[cfg(test)]` pause-barrier synchronization.
+    /// Never combine with concurrent `*_blocking()` scans in the same test.
+    #[cfg(test)]
+    pub(crate) async fn write_guard_for_test(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<K, V>> {
+        self.inner.write().await
     }
 }
 
@@ -171,5 +269,43 @@ mod tests {
             "expected a WARN tracing event containing 'demo_feature is not supported yet', got: \
              {recorded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_write_map_supports_async_and_spawn_blocking_snapshots() {
+        let map = Arc::new(super::SyncWriteMap::<&'static str, i32>::default());
+        assert!(map.is_empty().await);
+        assert_eq!(map.get_cloned(&"missing").await, None);
+
+        let inserted = map.get_or_insert_cloned(&"a", || 10).await;
+        assert_eq!(inserted, 10);
+        // Existing key uses the read fast path without invoking `default`.
+        let existing = map
+            .get_or_insert_cloned(&"a", || panic!("unexpected default call"))
+            .await;
+        assert_eq!(existing, 10);
+        assert_eq!(map.get_cloned(&"a").await, Some(10));
+        assert_eq!(map.get_or_insert_cloned(&"b", || 20).await, 20);
+
+        let mut async_vals = map.values_cloned().await;
+        async_vals.sort_unstable();
+        assert_eq!(async_vals, vec![10, 20]);
+        assert_eq!(map.filter_values_cloned(|v| *v > 15).await, vec![20]);
+        assert!(map.any_value(|v| *v == 20).await);
+        assert!(!map.any_value(|v| *v == 99).await);
+
+        let map_for_blocking = Arc::clone(&map);
+        let (mut snap, mut copied) = tokio::task::spawn_blocking(move || {
+            let snap = map_for_blocking.values_cloned_blocking();
+            let mut copied = vec![999];
+            map_for_blocking.copy_values_into_blocking(&mut copied);
+            (snap, copied)
+        })
+        .await
+        .unwrap();
+        snap.sort_unstable();
+        copied.sort_unstable();
+        assert_eq!(snap, vec![10, 20]);
+        assert_eq!(copied, vec![10, 20]);
     }
 }

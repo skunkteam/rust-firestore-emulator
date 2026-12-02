@@ -11,11 +11,10 @@ use googleapis::google::{
     firestore::v1::{structured_query::CollectionSelector, *},
     protobuf::Timestamp,
 };
-use itertools::Itertools;
 use prost::Message as _;
 use string_cache::DefaultAtom;
 use tokio::sync::{
-    Mutex, RwLock,
+    Mutex,
     broadcast::{self, Receiver},
 };
 use tracing::{Level, Span, debug, field::display, instrument};
@@ -45,7 +44,7 @@ use crate::{
     database::field_path::FieldReference,
     error::{AbortReason, Result},
     unimplemented_bool,
-    utils::RwLockHashMapExt,
+    utils::SyncWriteMap,
 };
 
 mod aggregation;
@@ -115,9 +114,10 @@ pub struct FirestoreDatabase {
     pub name: RootRef,
     settings: AtomicU8,
     cleared: AtomicBool,
-    /// Invariant: write guards on `collections` are strictly synchronous leaf updates (never held
-    /// across an `.await`), keeping `blocking_read()` safe from `spawn_blocking` workers.
-    collections: RwLock<HashMap<DefaultAtom, Arc<Collection>>>,
+    /// Collection map wrapped in [`SyncWriteMap`] so production callers cannot hold lock guards
+    /// across `.await` points, keeping [`Self::snapshot_collections_blocking`] deadlock-free from
+    /// `spawn_blocking` usage summary scans.
+    collections: SyncWriteMap<DefaultAtom, Arc<Collection>>,
     pub(crate) locks: Arc<LockManager>,
     transactions: RunningTransactions,
     optimistic_commit_lock: Mutex<()>,
@@ -161,7 +161,7 @@ impl FirestoreDatabase {
             name,
             settings: AtomicU8::new(pack_settings(settings)),
             cleared: AtomicBool::new(false),
-            collections: RwLock::new(collections),
+            collections: SyncWriteMap::new(collections),
             locks: Arc::clone(&locks),
             transactions: RunningTransactions::new_with_telemetry(
                 Weak::clone(database),
@@ -253,14 +253,11 @@ impl FirestoreDatabase {
 
     async fn get_collection(&self, collection_name: &CollectionRef) -> Arc<Collection> {
         debug_assert_eq!(self.name, collection_name.root_ref);
-        Arc::clone(
-            &*self
-                .collections
-                .get_or_insert(&collection_name.collection_id, || {
-                    Arc::new(Collection::new(collection_name.clone()))
-                })
-                .await,
-        )
+        self.collections
+            .get_or_insert_cloned(&collection_name.collection_id, || {
+                Arc::new(Collection::new(collection_name.clone()))
+            })
+            .await
     }
 
     pub(crate) async fn get_doc_meta(&self, name: &DocumentRef) -> Result<Arc<DocumentMeta>> {
@@ -280,10 +277,8 @@ impl FirestoreDatabase {
         self.ensure_owns_doc(name)?;
         let col = self
             .collections
-            .read()
-            .await
-            .get(&name.collection_ref.collection_id)
-            .cloned();
+            .get_cloned(&name.collection_ref.collection_id)
+            .await;
         match col {
             Some(col) => Ok(col.peek_doc(name).await),
             None => Ok(None),
@@ -372,16 +367,17 @@ impl FirestoreDatabase {
     /// Get all collections asap collected into a [`Vec`] in order to keep the read lock time
     /// minimal.
     pub(crate) async fn get_all_collections(&self) -> Vec<Arc<Collection>> {
-        self.collections
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect_vec()
+        self.collections.values_cloned().await
     }
 
+    /// Snapshots cloned collection handles for blocking usage-summary scans.
+    ///
+    /// # Panics
+    ///
+    /// Delegates to [`SyncWriteMap::values_cloned_blocking`]; must only be called from a blocking
+    /// thread (`tokio::task::spawn_blocking`), never from a Tokio async worker thread.
     pub(crate) fn snapshot_collections_blocking(&self) -> Vec<Arc<Collection>> {
-        self.collections.blocking_read().values().cloned().collect()
+        self.collections.values_cloned_blocking()
     }
 
     pub(crate) fn reap_transactions_if_due(&self) {

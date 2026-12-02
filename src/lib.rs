@@ -61,6 +61,9 @@ pub async fn run_with_shutdown_grace(
             r.map(|b| grpc_metrics::GrpcMetricsBody::passthrough(tonic::body::Body::new(b)))
         });
 
+    // `GrpcMetricsService` avoids per-call `Pin<Box<...>>` and `pin-project-lite` by relying on
+    // `tonic::service::Routes` producing `RoutesFuture: Unpin` and `tonic::body::Body: Unpin`.
+    // Wrap in `Pin<Box<...>>` or `pin-project-lite` if a `!Unpin` Tower layer is added below.
     let grpc_routes = grpc_metrics::GrpcMetricsService::new(
         tonic::service::Routes::new(emulator_grpc::service(project)).prepare(),
         rpc_counters,

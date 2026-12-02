@@ -168,6 +168,8 @@ impl MapValue {
         }
     }
 
+    /// Compares compact vectors inline and, for regular `Fields` maps, pushes child value pairs
+    /// onto `stack` without clearing or draining `stack`.
     pub(crate) fn storage_eq_with_stack<'a>(
         &'a self,
         other: &'a Self,

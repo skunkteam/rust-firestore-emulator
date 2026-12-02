@@ -5699,7 +5699,9 @@ async fn test_usage_summary_single_flight_409_and_head_bypass() -> Result<()> {
         .try_acquire_usage_summary_permit()
         .expect("usage summary permit should initially be available");
 
-    // 1. Overlapping GET returns 409 Conflict (ABORTED) while permit is held.
+    // 1. Overlapping GET on existing targets returns 409 Conflict (ABORTED) while permit is held,
+    //    whereas missing explicit `?database=` targets still validate upfront to 404 NOT_FOUND on
+    //    both HEAD and GET before permit contention.
     let conflict_res = client.get("/emulator/v1/usage-summary").send().await?;
     expect_eq!(conflict_res.status(), StatusCode::CONFLICT);
     expect_eq!(
@@ -5712,6 +5714,15 @@ async fn test_usage_summary_single_flight_409_and_head_bypass() -> Result<()> {
     let conflict_err: serde_json::Value = conflict_res.json().await?;
     expect_eq!(conflict_err["error"]["code"], 409);
     expect_eq!(conflict_err["error"]["status"], "ABORTED");
+
+    let missing_uri = "/emulator/v1/usage-summary?database=projects/demo/databases/missing";
+    let missing_head = client.request(Method::HEAD, missing_uri).send().await?;
+    expect_eq!(missing_head.status(), StatusCode::NOT_FOUND);
+    let missing_get = client.get(missing_uri).send().await?;
+    expect_eq!(missing_get.status(), StatusCode::NOT_FOUND);
+    let missing_err: serde_json::Value = missing_get.json().await?;
+    expect_eq!(missing_err["error"]["code"], 404);
+    expect_eq!(missing_err["error"]["status"], "NOT_FOUND");
 
     // 2. HEAD bypasses Semaphore(1) and returns 200 OK with empty body while permit is held.
     for head_uri in [

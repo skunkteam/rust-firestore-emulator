@@ -18,7 +18,7 @@ use axum::{
 };
 use emulator_database::{
     ContentionSnapshot, ContentionSubscription, DatabaseConcurrencyMode, DatabaseEdition,
-    FirestoreProject, GenericDatabaseError,
+    FirestoreProject,
     event::ProjectEvent,
     reference::{Ref, RootRef},
     snapshot::{ImportSummary, SnapshotError},
@@ -225,16 +225,8 @@ async fn get_usage_summary(
         .flatten();
 
     if method == Method::HEAD {
-        for root in &unique_targets {
-            state
-                .project
-                .get_existing_database(root)
-                .await
-                .ok_or_else(|| {
-                    RestError::from(GenericDatabaseError::NotFound(format!(
-                        "database not found: {root}"
-                    )))
-                })?;
+        if let Some(roots) = targets_opt.as_deref() {
+            state.project.validate_existing_databases(roots).await?;
         }
         let disposition = usage_summary_disposition(single_target, Timestamp::now())?;
         return Ok((

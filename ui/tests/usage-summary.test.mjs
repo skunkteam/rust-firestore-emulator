@@ -972,4 +972,162 @@ describe("Live Usage Summary API, topbar button, and abortable modal", () => {
       )
     );
   });
+
+  test("usage_summary_a11y_focus_trap_busy_recovery_close_and_double_click_guard", async () => {
+    app.state.databases = [
+      {
+        projectId: "a",
+        databaseId: "d1",
+        rootPath: "projects/a/databases/d1/documents",
+      },
+    ];
+    app.state.activeProjectId = "a";
+    app.state.activeDatabaseId = "d1";
+
+    const usageTriggerBtn = {
+      isConnected: true,
+      focusCalls: 0,
+      focus() {
+        this.focusCalls++;
+        harness.activeElement = this;
+      },
+    };
+
+    // 1. Opening sets aria-describedby & focuses autofocus button, Tab/Shift+Tab wrap, and Escape / X / Cancel restore focus to trigger.
+    for (const closeVia of /** @type {const} */ (["escape", "close_x", "cancel"])) {
+      usageTriggerBtn.focusCalls = 0;
+      harness.activeElement = usageTriggerBtn;
+      findClickHandler(app.renderTopbar(), "Usage")?.();
+
+      const dialogEl = modalRootEl.querySelector('[role="dialog"]');
+      assert.ok(dialogEl);
+      assert.equal(
+        dialogEl.getAttribute("aria-describedby"),
+        "usage-summary-resource-notice"
+      );
+      assert.ok(
+        modalRootEl
+          .querySelectorAll("[id]")
+          .some((el) => el.getAttribute("id") === "usage-summary-resource-notice")
+      );
+
+      const buttons = dialogEl.querySelectorAll("button:not([disabled])");
+      assert.deepEqual(
+        buttons.map((b) => b.textContent.trim()),
+        ["✕", "Current Database", "All Databases", "Cancel"]
+      );
+      assert.equal(harness.activeElement, buttons[1]);
+
+      // Tab from last focusable (Cancel) wraps to first (X); Shift+Tab wraps back to last (Cancel).
+      buttons[3].focus();
+      let preventedTab = false;
+      harness.docKeydownListeners[0]?.({
+        key: "Tab",
+        shiftKey: false,
+        preventDefault() {
+          preventedTab = true;
+        },
+      });
+      assert.equal(preventedTab, true);
+      assert.equal(harness.activeElement, buttons[0]);
+
+      let preventedShiftTab = false;
+      harness.docKeydownListeners[0]?.({
+        key: "Tab",
+        shiftKey: true,
+        preventDefault() {
+          preventedShiftTab = true;
+        },
+      });
+      assert.equal(preventedShiftTab, true);
+      assert.equal(harness.activeElement, buttons[3]);
+
+      if (closeVia === "escape") {
+        harness.docKeydownListeners[0]?.({
+          key: "Escape",
+          preventDefault() {},
+        });
+      } else if (closeVia === "close_x") {
+        findClickHandler(app.renderModal(), "✕")?.();
+      } else {
+        findClickHandler(app.renderModal(), "Cancel")?.();
+      }
+
+      assert.equal(app.state.modal, null);
+      assert.equal(harness.docKeydownListeners.length, 0);
+      assert.equal(usageTriggerBtn.focusCalls, 1);
+      assert.equal(harness.activeElement, usageTriggerBtn);
+    }
+
+    // 2. While busy: focus moves off disabled download button onto Cancel, recovers from null/body drops, Tab wraps safely, double-click ignores second call, and completion restores focus.
+    let fetchCount = 0;
+    /** @type {ReturnType<typeof deferred> | null} */
+    let pendingFetch = deferred();
+    harness.fetchImpl = async (url) => {
+      if (url === "/emulator/v1/usage-summary") {
+        fetchCount++;
+        await pendingFetch?.promise;
+        return blobResponse('{"metadata":{"schemaVersion":1}}', 200, {
+          "Content-Disposition": 'inline; filename="focus-check.json"',
+        });
+      }
+      return jsonResponse([]);
+    };
+
+    usageTriggerBtn.focusCalls = 0;
+    harness.activeElement = usageTriggerBtn;
+    findClickHandler(app.renderTopbar(), "Usage")?.();
+
+    const busyAllHandler = findClickHandler(app.renderModal(), "All Databases");
+    assert.ok(busyAllHandler);
+    const dialogBeforeBusy = modalRootEl.querySelector('[role="dialog"]');
+    assert.ok(dialogBeforeBusy);
+    const allDomBtn = dialogBeforeBusy
+      .querySelectorAll("button:not([disabled])")
+      .find((b) => b.textContent.trim() === "All Databases");
+    assert.ok(allDomBtn);
+    allDomBtn.focus();
+
+    const p1 = busyAllHandler();
+    const p2 = busyAllHandler();
+
+    assert.equal(fetchCount, 1);
+    assert.equal(app.state.modal?.busy, true);
+    assert.equal(allDomBtn.hasAttribute("disabled"), true);
+    assert.equal(
+      /** @type {DomElement | null} */ (harness.activeElement)?.textContent.trim(),
+      "Cancel",
+      "busy transition must move focus from disabled button onto Cancel"
+    );
+
+    // Simulate browser focus drop to document.body / outside dialog during a re-render while busy.
+    harness.activeElement = null;
+    await app.toggleSsePaused();
+    const busyCancelDom = modalRootEl
+      .querySelector('[role="dialog"]')
+      ?.querySelectorAll("button:not([disabled])");
+    assert.equal(busyCancelDom?.length, 1);
+    assert.equal(busyCancelDom?.[0]?.textContent.trim(), "Cancel");
+    assert.equal(harness.activeElement, busyCancelDom?.[0]);
+
+    let busyTabPrevented = false;
+    harness.docKeydownListeners[0]?.({
+      key: "Tab",
+      shiftKey: false,
+      preventDefault() {
+        busyTabPrevented = true;
+      },
+    });
+    assert.equal(busyTabPrevented, true);
+    assert.equal(harness.activeElement, busyCancelDom?.[0]);
+
+    pendingFetch.resolve(undefined);
+    pendingFetch = null;
+    await Promise.all([p1, p2]);
+
+    assert.equal(fetchCount, 1);
+    assert.equal(app.state.modal, null);
+    assert.equal(usageTriggerBtn.focusCalls, 1);
+    assert.equal(harness.activeElement, usageTriggerBtn);
+  });
 });

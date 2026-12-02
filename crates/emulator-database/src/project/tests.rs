@@ -880,6 +880,14 @@ async fn telemetry_clears_imports_and_config_snapshot_track_lifecycle_safely() {
     assert_eq!(custom_snap.config.transaction_idle_timeout_ms, 12_000);
     assert_eq!(custom_snap.config.transaction_max_lifetime_ms, 90_000);
 
+    let clamped_proj: &'static FirestoreProject = Box::leak(Box::new(FirestoreProject::new(
+        FirestoreConfig::default()
+            .with_transaction_timeouts(Duration::from_secs(120), Duration::from_secs(30)),
+    )));
+    let clamped_snap = clamped_proj.telemetry_snapshot();
+    assert_eq!(clamped_snap.config.transaction_idle_timeout_ms, 30_000);
+    assert_eq!(clamped_snap.config.transaction_max_lifetime_ms, 30_000);
+
     let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
     let col: CollectionRef = format!("{root}/c").parse().unwrap();
 
@@ -1091,7 +1099,8 @@ async fn telemetry_contention_write_skew_and_expiry_survive_clears_and_imports()
         1
     );
 
-    // 4. Write timeout: SingleWrite blocked past 2s -> timeouts_total == 1.
+    // 4. Write & Read timeouts: SingleWrite blocked past 2s and pessimistic RW read blocked past 5s
+    //    -> timeouts_total == 2.
     let to_holder = db_std.locks.new_session(
         None,
         SessionKind::SingleWrite,
@@ -1110,9 +1119,29 @@ async fn telemetry_contention_write_skew_and_expiry_survive_clears_and_imports()
         timeout_task.await.unwrap(),
         Err(GenericDatabaseError::Aborted(_))
     ));
+    assert_eq!(project.telemetry_snapshot().contention.timeouts_total, 1);
+
+    let rto_txn = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let db_rto = Arc::clone(&db_std);
+    let d_rto = d_to.clone();
+    let read_timeout_task = tokio::spawn(async move {
+        db_rto
+            .get_doc(&d_rto, ReadConsistency::Transaction(rto_txn))
+            .await
+    });
+    tokio::task::yield_now().await;
+    advance(Duration::from_millis(5_500)).await;
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        read_timeout_task.await.unwrap(),
+        Err(GenericDatabaseError::Aborted(_))
+    ));
     drop(held_to);
     drop(to_holder);
-    assert_eq!(project.telemetry_snapshot().contention.timeouts_total, 1);
+    assert_eq!(project.telemetry_snapshot().contention.timeouts_total, 2);
 
     // 5. Enterprise optimistic write-skew aborts (doc read + query validation).
     let d_opt1: DocumentRef = format!("{ent_root}/qcol/o1").parse().unwrap();
@@ -1166,25 +1195,11 @@ async fn telemetry_contention_write_skew_and_expiry_survive_clears_and_imports()
         2
     );
 
-    // 6. All active-slot expiration sites (reap, get_active, take_for_commit, rollback, inline
-    //    retry, RO).
+    // 6. Active-slot expiration via `reap_transactions_if_due()` and `with_write_state` entry
+    //    points (retry, get_active, take_for_commit, rollback, RO). Because `with_write_state`
+    //    always calls `reap_due_locked` upfront, advance past TTL between calls so each entry point
+    //    drives its own expiration step independently.
     let exp_reap = db_std
-        .new_txn(TransactionOptions::READ_WRITE)
-        .await
-        .unwrap();
-    let exp_get = db_std
-        .new_txn(TransactionOptions::READ_WRITE)
-        .await
-        .unwrap();
-    let exp_commit = db_std
-        .new_txn(TransactionOptions::READ_WRITE)
-        .await
-        .unwrap();
-    let exp_rb = db_std
-        .new_txn(TransactionOptions::READ_WRITE)
-        .await
-        .unwrap();
-    let exp_retry_inline = db_ent
         .new_txn(TransactionOptions::READ_WRITE)
         .await
         .unwrap();
@@ -1198,16 +1213,28 @@ async fn telemetry_contention_write_skew_and_expiry_survive_clears_and_imports()
         })
         .await
         .unwrap();
-
     advance(Duration::from_secs(61)).await;
+    db_std.reap_transactions_if_due();
+    let _ = (exp_reap, exp_ro);
+    assert_eq!(
+        project
+            .telemetry_snapshot()
+            .contention
+            .expired_transactions_total,
+        2
+    );
 
-    // Trigger inline retry expiry on `exp_retry_inline` BEFORE `reap_transactions_if_due` runs.
-    let retried_after_inline_exp = db_ent
+    let exp_retry = db_ent
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    advance(Duration::from_secs(61)).await;
+    let retried_after_exp = db_ent
         .new_txn(TransactionOptions {
             mode: Some(
                 googleapis::google::firestore::v1::transaction_options::Mode::ReadWrite(
                     googleapis::google::firestore::v1::transaction_options::ReadWrite {
-                        retry_transaction: exp_retry_inline.into(),
+                        retry_transaction: exp_retry.into(),
                         ..Default::default()
                     },
                 ),
@@ -1220,25 +1247,52 @@ async fn telemetry_contention_write_skew_and_expiry_survive_clears_and_imports()
             .telemetry_snapshot()
             .contention
             .expired_transactions_total,
-        1
+        3
     );
-    db_ent.rollback(retried_after_inline_exp).await.unwrap();
+    db_ent.rollback(retried_after_exp).await.unwrap();
 
-    // `db_std` has 5 expired active slots (4 RW + 1 RO): test get, commit, rollback, then reap.
+    let exp_get = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    advance(Duration::from_secs(61)).await;
     assert!(matches!(
         db_std
             .get_doc(&d_other, ReadConsistency::Transaction(exp_get))
             .await,
         Err(GenericDatabaseError::Aborted(_))
     ));
+    assert_eq!(
+        project
+            .telemetry_snapshot()
+            .contention
+            .expired_transactions_total,
+        4
+    );
+
+    let exp_commit = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    advance(Duration::from_secs(61)).await;
     assert!(matches!(
         db_std.commit(vec![], Some(exp_commit)).await,
         Err(GenericDatabaseError::Aborted(_))
     ));
+    assert_eq!(
+        project
+            .telemetry_snapshot()
+            .contention
+            .expired_transactions_total,
+        5
+    );
+
+    let exp_rb = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    advance(Duration::from_secs(61)).await;
     assert!(db_std.rollback(exp_rb).await.is_ok());
-    // Reap sweeps remaining `exp_reap` and `exp_ro` (5 total on db_std + 1 inline on db_ent = 6).
-    db_std.reap_transactions_if_due();
-    let _ = (exp_reap, exp_ro);
     assert_eq!(
         project
             .telemetry_snapshot()

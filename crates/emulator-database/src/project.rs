@@ -136,17 +136,28 @@ impl FirestoreProject {
     }
 
     pub fn telemetry_snapshot(&self) -> ProjectTelemetrySnapshot {
-        let duration_to_ms =
-            |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let config = ProjectConfigSnapshot {
             default_enterprise: self.default_enterprise,
             long_contention_timeout: self.long_contention_timeout,
-            write_timeout_ms: duration_to_ms(self.timeouts.write),
-            read_timeout_ms: duration_to_ms(self.timeouts.read),
-            transaction_idle_timeout_ms: duration_to_ms(self.timeouts.txn_idle),
-            transaction_max_lifetime_ms: duration_to_ms(self.timeouts.txn_max),
+            write_timeout_ms: crate::telemetry::duration_to_ms(self.timeouts.write),
+            read_timeout_ms: crate::telemetry::duration_to_ms(self.timeouts.read),
+            transaction_idle_timeout_ms: crate::telemetry::duration_to_ms(self.timeouts.txn_idle),
+            transaction_max_lifetime_ms: crate::telemetry::duration_to_ms(self.timeouts.txn_max),
         };
         self.telemetry.snapshot(self.boot_instant.elapsed(), config)
+    }
+
+    /// Validates that every `RootRef` in `targets` currently exists under one `databases` read
+    /// lock without acquiring the single-flight usage summary semaphore or creating databases.
+    pub async fn validate_existing_databases(
+        &self,
+        targets: &[RootRef],
+    ) -> std::result::Result<(), GenericDatabaseError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let databases = self.databases.read().await;
+        resolve_existing_databases_locked(&databases, Some(targets)).map(|_| ())
     }
 
     #[doc(hidden)]
@@ -156,6 +167,11 @@ impl FirestoreProject {
             .try_acquire_owned()
             .ok()
             .map(|_permit| UsageSummaryPermitGuard { _permit })
+    }
+
+    #[doc(hidden)]
+    pub fn is_usage_summary_active(&self) -> bool {
+        self.usage_summary_semaphore.available_permits() == 0
     }
 
     pub async fn usage_summary(

@@ -224,8 +224,7 @@ impl Value {
         stack: &mut Vec<(&'a Value, &'a Value)>,
     ) -> bool {
         stack.clear();
-        stack.push((self, other));
-        Self::drain_storage_eq(stack)
+        Self::storage_eq_step(self, other, stack) && Self::drain_storage_eq(stack)
     }
 
     pub fn fields_storage_eq(a: &HashMap<String, Self>, b: &HashMap<String, Self>) -> bool {
@@ -1384,6 +1383,20 @@ mod tests {
         expect_false!(pipe_base.storage_eq_with_stack(&pipe_diff_opt_key, &mut stack));
         expect_true!(pipe_base.storage_eq_with_stack(&pipe_clone, &mut stack));
         expect_true!(stack.is_empty());
+    }
+
+    #[gtest]
+    fn storage_eq_with_stack_scalar_fast_path_does_not_allocate() {
+        let int_a = Value::integer(7);
+        let int_b = Value::integer(7);
+        let dbl = Value::double(7.0);
+        let str_a = Value::string("abc");
+        let str_b = Value::string("abc");
+        let mut stack = Vec::new();
+        expect_true!(int_a.storage_eq_with_stack(&int_b, &mut stack));
+        expect_false!(int_a.storage_eq_with_stack(&dbl, &mut stack));
+        expect_true!(str_a.storage_eq_with_stack(&str_b, &mut stack));
+        expect_eq!(stack.capacity(), 0);
     }
 
     #[gtest]

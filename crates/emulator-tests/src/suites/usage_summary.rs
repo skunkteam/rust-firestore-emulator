@@ -45,7 +45,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, transport::Channel};
-use tower::ServiceExt;
+use tower::{Service, ServiceExt};
 
 use crate::harness::{
     builders::{
@@ -58,6 +58,7 @@ use crate::harness::{
 };
 
 struct MultiplexServer {
+    project: &'static FirestoreProject,
     addr: SocketAddr,
     channel: Channel,
     shutdown_tx: oneshot::Sender<()>,
@@ -86,6 +87,7 @@ impl MultiplexServer {
 
         let channel = connect_channel(addr).await;
         Self {
+            project,
             addr,
             channel,
             shutdown_tx,
@@ -913,11 +915,8 @@ async fn e2e_grpc_unary_streaming_error_and_listen_lifecycle() {
 
 #[gtest]
 #[tokio::test]
-async fn e2e_contention_committing_expiry_and_clear_import_monotonicity() {
-    let server = MultiplexServer::start(
-        TestEnv::new().transaction_timeouts(Duration::from_millis(250), Duration::from_secs(10)),
-    )
-    .await;
+async fn e2e_contention_committing_and_clear_import_monotonicity() {
+    let server = MultiplexServer::start(TestEnv::new()).await;
     let mut client = server.grpc();
 
     // Seed Standard `(default)` database and Enterprise `ent` database.
@@ -1199,52 +1198,7 @@ async fn e2e_contention_committing_expiry_and_clear_import_monotonicity() {
         Code::Aborted,
     );
 
-    // 4. Transaction expiration across ALL live databases even under `?database=` filter.
-    let _unused_std_exp = client
-        .begin_transaction(BeginTransactionRequest {
-            database: DATABASE_ROOT.to_string(),
-            options: Some(TransactionOptions::READ_WRITE),
-            request_options: None,
-        })
-        .await
-        .unwrap();
-    let _unused_ent_exp = client
-        .begin_transaction(BeginTransactionRequest {
-            database: ent_db_root.to_string(),
-            options: Some(TransactionOptions::READ_WRITE),
-            request_options: None,
-        })
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(320)).await;
-
-    let (filtered_headers, _, filtered_json) = server
-        .fetch_usage_summary(&format!("database={DATABASE_ROOT}"))
-        .await;
-    let filtered_disp = filtered_headers[header::CONTENT_DISPOSITION]
-        .to_str()
-        .unwrap();
-    assert!(
-        filtered_disp.starts_with("inline; filename=\"test-project-_default_-usage-summary-"),
-        "expected single-DB filename, got {filtered_disp}"
-    );
-    let (filtered_dbs, _) = decode_summary_parts(&filtered_json);
-    expect_eq!(filtered_dbs.len(), 1);
-    expect_eq!(filtered_dbs[0].name.to_string(), DOCUMENTS_ROOT);
-    expect_eq!(filtered_dbs[0].active_transactions, 0);
-    expect_eq!(
-        filtered_json["cumulativeSinceBoot"]["contention"],
-        json!({
-            "woundsTotal": 1,
-            "timeoutsTotal": 0,
-            "upgradeAbortsTotal": 1,
-            "writeBatchRetriesTotal": 0,
-            "optimisticWriteSkewAbortsTotal": 1,
-            "expiredTransactionsTotal": 2,
-        })
-    );
-
-    // 5. Export `.fsemu`, clear `(default)`, import `.fsemu`, clear both DBs, reset contention UI,
+    // 4. Export `.fsemu`, clear `(default)`, import `.fsemu`, clear both DBs, reset contention UI,
     //    and confirm all monotonic totals survive.
     let (exp_status, _, snapshot_bytes) = server
         .http1_raw(Method::GET, "/emulator/v1/export", None, Bytes::new())
@@ -1313,8 +1267,131 @@ async fn e2e_contention_committing_expiry_and_clear_import_monotonicity() {
             "upgradeAbortsTotal": 1,
             "writeBatchRetriesTotal": 0,
             "optimisticWriteSkewAbortsTotal": 1,
-            "expiredTransactionsTotal": 2,
+            "expiredTransactionsTotal": 0,
         })
+    );
+
+    drop(client);
+    server.shutdown().await;
+}
+
+#[gtest]
+#[tokio::test]
+async fn e2e_transaction_expiry_reaping_under_database_filter_and_clear_monotonicity() {
+    let server = MultiplexServer::start(
+        TestEnv::new().transaction_timeouts(Duration::from_millis(250), Duration::from_secs(10)),
+    )
+    .await;
+    let mut client = server.grpc();
+
+    client
+        .update_document(UpdateDocumentRequest {
+            document: Some(Document {
+                name: doc_path("c/seed"),
+                fields: fields!({ "v": 0i64 }),
+                create_time: None,
+                update_time: None,
+            }),
+            update_mask: None,
+            mask: None,
+            current_document: None,
+            request_options: None,
+        })
+        .await
+        .unwrap();
+
+    let ent_db_root = "projects/test-project/databases/ent";
+    let ent_docs_root = format!("{ent_db_root}/documents");
+    let (patch_status, _, _) = server
+        .http1_json(
+            Method::PATCH,
+            &format!("/v1/{ent_db_root}"),
+            Some(&json!({
+                "databaseEdition": "ENTERPRISE",
+                "concurrencyMode": "OPTIMISTIC"
+            })),
+        )
+        .await;
+    expect_eq!(patch_status, StatusCode::OK);
+    client
+        .update_document(UpdateDocumentRequest {
+            document: Some(Document {
+                name: format!("{ent_docs_root}/q/o1"),
+                fields: fields!({ "v": 1i64 }),
+                create_time: None,
+                update_time: None,
+            }),
+            update_mask: None,
+            mask: None,
+            current_document: None,
+            request_options: None,
+        })
+        .await
+        .unwrap();
+
+    let _unused_std_exp = client
+        .begin_transaction(BeginTransactionRequest {
+            database: DATABASE_ROOT.to_string(),
+            options: Some(TransactionOptions::READ_WRITE),
+            request_options: None,
+        })
+        .await
+        .unwrap();
+    let _unused_ent_exp = client
+        .begin_transaction(BeginTransactionRequest {
+            database: ent_db_root.to_string(),
+            options: Some(TransactionOptions::READ_WRITE),
+            request_options: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(320)).await;
+
+    let (filtered_headers, _, filtered_json) = server
+        .fetch_usage_summary(&format!("database={DATABASE_ROOT}"))
+        .await;
+    let filtered_disp = filtered_headers[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap();
+    assert!(
+        filtered_disp.starts_with("inline; filename=\"test-project-_default_-usage-summary-"),
+        "expected single-DB filename, got {filtered_disp}"
+    );
+    let (filtered_dbs, _) = decode_summary_parts(&filtered_json);
+    expect_eq!(filtered_dbs.len(), 1);
+    expect_eq!(filtered_dbs[0].name.to_string(), DOCUMENTS_ROOT);
+    expect_eq!(filtered_dbs[0].active_transactions, 0);
+    expect_eq!(
+        filtered_json["cumulativeSinceBoot"]["contention"]["expiredTransactionsTotal"],
+        2
+    );
+
+    let (clr1_status, _, _) = server
+        .http1_raw(
+            Method::DELETE,
+            &format!("/emulator/v1/{DOCUMENTS_ROOT}"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+    expect_eq!(clr1_status, StatusCode::OK);
+    let (clr2_status, _, _) = server
+        .http1_raw(
+            Method::DELETE,
+            &format!("/emulator/v1/{ent_docs_root}"),
+            None,
+            Bytes::new(),
+        )
+        .await;
+    expect_eq!(clr2_status, StatusCode::OK);
+
+    let (_, _, final_json) = server.fetch_usage_summary("").await;
+    let (final_dbs, _) = decode_summary_parts(&final_json);
+    assert!(final_dbs.is_empty());
+    expect_eq!(final_json["cumulativeSinceBoot"]["databaseClearsTotal"], 2);
+    expect_eq!(
+        final_json["cumulativeSinceBoot"]["contention"]["expiredTransactionsTotal"],
+        2
     );
 
     drop(client);
@@ -1738,7 +1815,17 @@ async fn e2e_concurrent_fast_writers_during_large_scan_and_tcp_disconnect_releas
         }));
     }
 
+    let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while completed_writes.load(Ordering::Relaxed) < 20 {
+        assert!(
+            !writer_tasks.iter().any(JoinHandle::is_finished),
+            "writer task exited unexpectedly during warmup"
+        );
+        assert!(
+            tokio::time::Instant::now() < warmup_deadline,
+            "timed out waiting for 20 concurrent warmup writes (completed={})",
+            completed_writes.load(Ordering::Relaxed)
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
@@ -1755,43 +1842,101 @@ async fn e2e_concurrent_fast_writers_during_large_scan_and_tcp_disconnect_releas
     // 3. Mid-scan live TCP disconnect (HTTP/2 RST_STREAM) cancels blocking worker and releases
     //    single-flight permit cleanly.
     let mut h2_client = server.channel.clone();
-    h2_client.ready().await.unwrap();
-    let req1 = http::Request::builder()
-        .method(Method::GET)
-        .uri("/emulator/v1/usage-summary")
-        .body(tonic::body::Body::new(Empty::<Bytes>::new()))
-        .unwrap();
-    let mut req1_fut = Box::pin(h2_client.clone().oneshot(req1));
-
     let addr = server.addr;
-    let saw_conflict = tokio::select! {
-        biased;
-        res = &mut req1_fut => {
-            panic!("first scan finished before overlapping 409 Conflict probe observed it: {res:?}");
-        }
-        conflict = async {
-            loop {
-                let (st, _, body) = send_http1_raw(
-                    addr,
-                    Method::GET,
-                    "/emulator/v1/usage-summary",
-                    None,
-                    Bytes::new(),
-                )
-                .await;
-                if st == StatusCode::CONFLICT {
-                    let err_json: JsonValue = serde_json::from_slice(&body).unwrap();
-                    expect_eq!(err_json["error"]["status"], "ABORTED");
-                    break true;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+    let mut active_req = None;
+    let mut saw_conflict = false;
+    for _ in 0..5 {
+        h2_client.ready().await.unwrap();
+        let req1 = http::Request::builder()
+            .method(Method::GET)
+            .uri("/emulator/v1/usage-summary")
+            .body(tonic::body::Body::new(Empty::<Bytes>::new()))
+            .unwrap();
+        let mut req1_fut = Box::pin(h2_client.call(req1));
+
+        // Phase A: poll `req1_fut` until the server actually acquires the single-flight permit.
+        // If `req1_fut` finishes cleanly before our observation poll runs, retry the attempt.
+        let acquired = tokio::select! {
+            biased;
+            res = &mut req1_fut => {
+                let resp = res.expect("HTTP/2 usage-summary request should succeed before probe starts");
+                expect_eq!(resp.status(), StatusCode::OK);
+                false
             }
-        } => conflict,
-    };
-    assert!(saw_conflict);
+            ready = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                tokio::task::yield_now().await;
+                while !server.project.is_usage_summary_active() {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for first scan to acquire usage_summary permit"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                true
+            } => ready,
+        };
+        if !acquired {
+            continue;
+        }
+
+        // Phase B: with `req1_fut` holding the permit, an overlapping HTTP/1.1 GET must receive
+        // `409 Conflict` (`ABORTED`) while `req1_fut` remains paused mid-scan.
+        enum ProbeOutcome {
+            OverlapConflict,
+            Req1Finished,
+            ProbeSucceeded,
+        }
+        let outcome = tokio::select! {
+            biased;
+            res = &mut req1_fut => {
+                let resp = res.expect("HTTP/2 usage-summary request should succeed when racing probe");
+                expect_eq!(resp.status(), StatusCode::OK);
+                ProbeOutcome::Req1Finished
+            }
+            probe = send_http1_raw(
+                addr,
+                Method::GET,
+                "/emulator/v1/usage-summary",
+                None,
+                Bytes::new(),
+            ) => {
+                let (st, _, body) = probe;
+                match st {
+                    StatusCode::CONFLICT => {
+                        let err_json: JsonValue = serde_json::from_slice(&body).unwrap();
+                        expect_eq!(err_json["error"]["status"], "ABORTED");
+                        ProbeOutcome::OverlapConflict
+                    }
+                    StatusCode::OK => ProbeOutcome::ProbeSucceeded,
+                    other => panic!(
+                        "unexpected probe status during active scan: {other}: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                }
+            }
+        };
+        match outcome {
+            ProbeOutcome::OverlapConflict => {
+                active_req = Some(req1_fut);
+                saw_conflict = true;
+                break;
+            }
+            ProbeOutcome::ProbeSucceeded => {
+                // `req1_fut` finished between our active check and the TCP probe accept.
+                let resp = req1_fut.await.unwrap();
+                expect_eq!(resp.status(), StatusCode::OK);
+            }
+            ProbeOutcome::Req1Finished => {}
+        }
+    }
+    assert!(
+        saw_conflict,
+        "failed to observe 409 Conflict overlap while holding first HTTP/2 scan open"
+    );
 
     // Drop the in-flight HTTP/2 response future so `h2` transmits `RST_STREAM(CANCEL)` over TCP.
-    drop(req1_fut);
+    drop(active_req);
     tokio::task::yield_now().await;
 
     let mut recovered = false;

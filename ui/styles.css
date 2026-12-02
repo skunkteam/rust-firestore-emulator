@@ -1312,6 +1312,10 @@ input[type="checkbox"]:focus-visible {
   gap: 12px;
 }
 
+.modal-body strong.mono {
+  overflow-wrap: anywhere;
+}
+
 .modal-footer {
   padding: 12px 18px;
   border-top: 1px solid var(--border);

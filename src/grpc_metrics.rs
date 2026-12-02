@@ -328,8 +328,10 @@ impl<B: Body + Unpin> Body for GrpcMetricsBody<B> {
                     if let Some(headers) = frame.trailers_ref() {
                         if let Some(guard) = this.guard.take() {
                             match headers.get(GRPC_STATUS_HEADER).map(|v| v.to_str()) {
-                                None | Some(Ok("0")) => guard.finish_ok(),
-                                Some(Ok(_)) | Some(Err(_)) => guard.finish_error(),
+                                Some(Ok("0")) => guard.finish_ok(),
+                                // Trailers without `grpc-status` (after headers also omitted it)
+                                // violate gRPC-over-HTTP/2 framing and count as `error`.
+                                None | Some(Ok(_)) | Some(Err(_)) => guard.finish_error(),
                             }
                         }
                     } else if this.inner.is_end_stream()
@@ -959,13 +961,13 @@ mod tests {
             }
         );
 
-        // 4. Trailer without grpc-status -> ok; non-UTF-8 trailer grpc-status -> error.
+        // 4. Trailer without grpc-status -> error; non-UTF-8 trailer grpc-status -> error.
         let mut absent_trailer = GrpcMetricsBody::grpc(
             ScriptedBody::new([ScriptedStep::Trailers(HeaderMap::new())]),
             counters.begin(GrpcMethod::ListDocuments),
         );
         assert!(absent_trailer.frame().await.unwrap().unwrap().is_trailers());
-        assert_eq!(counters.snapshot().list_documents.ok, 1);
+        assert_eq!(counters.snapshot().list_documents.error, 1);
 
         let mut bad_trailer = GrpcMetricsBody::grpc(
             ScriptedBody::new([ScriptedStep::Trailers(trailers_with_status(
@@ -1056,5 +1058,44 @@ mod tests {
         assert!(passthrough.frame().await.is_none());
         assert!(passthrough.is_end_stream());
         assert_eq!(counters.snapshot().other, RpcOutcomeCounts::default());
+    }
+
+    #[test]
+    fn from_path_covers_all_firestore_proto_rpcs() {
+        let proto =
+            include_str!("../crates/googleapis/include/google/firestore/v1/firestore.proto");
+        let mut brace_depth = 0usize;
+        let mut proto_rpcs = Vec::new();
+        for line in proto.lines() {
+            let trimmed = line.trim();
+            if brace_depth == 0 {
+                if trimmed.starts_with("service Firestore {") {
+                    brace_depth = 1;
+                }
+                continue;
+            }
+            if brace_depth == 1
+                && let Some(rest) = trimmed.strip_prefix("rpc ")
+                && let Some(name) = rest.split(['(', ' ']).next()
+                && !name.is_empty()
+            {
+                proto_rpcs.push(name);
+            }
+            brace_depth = brace_depth
+                .saturating_add(line.matches('{').count())
+                .saturating_sub(line.matches('}').count());
+            if brace_depth == 0 {
+                break;
+            }
+        }
+        assert_eq!(proto_rpcs.len(), 17);
+        for rpc_name in proto_rpcs {
+            let path = format!("/google.firestore.v1.Firestore/{rpc_name}");
+            assert_ne!(
+                GrpcMethod::from_path(&path),
+                GrpcMethod::Other,
+                "unmapped Firestore RPC in firestore.proto: {path}"
+            );
+        }
     }
 }

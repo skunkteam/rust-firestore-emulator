@@ -169,6 +169,7 @@ export function handleModalKeydown(e, state, containerEl, onClose) {
  *   cardClass?: string,
  *   titleId: string,
  *   title: string,
+ *   describedBy?: string,
  *   busy: boolean,
  *   error: string | null,
  *   close: () => void,
@@ -189,6 +190,7 @@ function renderDialogShell(p) {
         role="dialog"
         aria-modal="true"
         aria-labelledby=${p.titleId}
+        aria-describedby=${p.describedBy ?? nothing}
         tabindex="-1"
       >
         <div class="modal-header">
@@ -956,7 +958,9 @@ function renderUsageSummaryModal(m, state, callbacks, close) {
         m.busy = false;
         m.busyScope = null;
         m.abortController = null;
-        callbacks.onRerender();
+        if (state.modal === m) {
+          callbacks.onRerender();
+        }
         return;
       }
       m.busy = false;
@@ -964,7 +968,6 @@ function renderUsageSummaryModal(m, state, callbacks, close) {
       m.abortController = null;
       downloadBlob(blob, filename);
       state.modal = null;
-      callbacks.onRerender();
       callbacks.onToast(`Downloaded usage summary ${filename}`, "info");
     } catch (err) {
       m.busy = false;
@@ -975,7 +978,9 @@ function renderUsageSummaryModal(m, state, callbacks, close) {
         isAbortError(err) ||
         state.modal !== m
       ) {
-        callbacks.onRerender();
+        if (state.modal === m) {
+          callbacks.onRerender();
+        }
         return;
       }
       m.error = err instanceof Error ? err.message : String(err);
@@ -994,6 +999,7 @@ function renderUsageSummaryModal(m, state, callbacks, close) {
   return renderDialogShell({
     titleId: "modal-title-usage-summary",
     title: "Live Usage Summary",
+    describedBy: "usage-summary-resource-notice",
     busy: m.busy,
     error: m.error,
     close,

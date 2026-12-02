@@ -1081,25 +1081,11 @@ impl RunningTransactions {
                             }
                             Err(err)
                         }
-                        None if now_ns >= active.effective_expiry(idle_ns) => {
-                            let max_expiry_ns = active.max_expiry_ns;
-                            let (read_only, root_seq) = extract_expired_info(
-                                active.txn.as_ref(),
-                                &mut cleanup.sessions_to_expire,
-                            );
-                            if let Some(dropped) = expire_active_slot(
-                                map,
-                                id,
-                                read_only,
-                                root_seq,
-                                max_expiry_ns,
-                                self.telemetry.as_deref(),
-                            ) {
-                                cleanup.txns_to_drop.push(dropped);
-                            }
-                            Err(AbortReason::TransactionExpired.into())
-                        }
                         None => {
+                            debug_assert!(
+                                now_ns < active.effective_expiry(idle_ns),
+                                "with_write_state must reap due active slots before get_active"
+                            );
                             active.record_activity(now_ns);
                             Ok(Arc::clone(&active.txn))
                         }
@@ -1154,23 +1140,12 @@ impl RunningTransactions {
                                 cleanup.txns_to_drop.push(txn);
                             }
                             Err(err)
-                        } else if now_ns >= expiry_ns {
-                            let (read_only, root_seq) = extract_expired_info(
-                                active.txn.as_ref(),
-                                &mut cleanup.sessions_to_expire,
-                            );
-                            if let Some(dropped) = expire_active_slot(
-                                map,
-                                id,
-                                read_only,
-                                root_seq,
-                                max_expiry_ns,
-                                self.telemetry.as_deref(),
-                            ) {
-                                cleanup.txns_to_drop.push(dropped);
-                            }
-                            Err(AbortReason::TransactionExpired.into())
                         } else {
+                            debug_assert!(
+                                now_ns < expiry_ns,
+                                "with_write_state must reap due active slots before \
+                                 take_for_commit"
+                            );
                             let pessimistic = active.pessimistic;
                             match active.txn.as_ref() {
                                 Transaction::ReadOnly(ro) => {
@@ -1292,24 +1267,11 @@ impl RunningTransactions {
                                     rollback_expiry_result(now_ns, max_expiry_ns)
                                 }
                             }
-                            None if now_ns >= expiry_ns => {
-                                let (read_only, root_seq) = extract_expired_info(
-                                    active.txn.as_ref(),
-                                    &mut cleanup.sessions_to_expire,
-                                );
-                                if let Some(dropped) = expire_active_slot(
-                                    map,
-                                    id,
-                                    read_only,
-                                    root_seq,
-                                    max_expiry_ns,
-                                    self.telemetry.as_deref(),
-                                ) {
-                                    cleanup.txns_to_drop.push(dropped);
-                                }
-                                rollback_expiry_result(now_ns, max_expiry_ns)
-                            }
                             None => {
+                                debug_assert!(
+                                    now_ns < expiry_ns,
+                                    "with_write_state must reap due active slots before rollback"
+                                );
                                 let read_only = match active.txn.as_ref() {
                                     Transaction::ReadWrite(rw) => {
                                         cleanup.sessions_to_close.push(Arc::clone(rw.session()));
@@ -1359,7 +1321,6 @@ impl RunningTransactions {
         self.check_id(id)?;
         self.reject_if_cleared(id.lineage_id)?;
 
-        let idle_ns = duration_to_ns(self.timeouts.txn_idle);
         self.with_write_state(|map, now_ns, cleanup| {
             let plan = match map.slots.get(&id.lineage_id) {
                 Some(entry) if id.attempt_gen > entry.current_attempt => Err(
@@ -1374,7 +1335,7 @@ impl RunningTransactions {
                                     "Cannot retry a read-only transaction",
                                 ))
                             }
-                            Transaction::ReadWrite(rw) => {
+                            Transaction::ReadWrite(_) => {
                                 match active_abort_promotion(&active.txn) {
                                     Some(Promotion::Clear) => {
                                         if let Some(dropped) = map.remove_slot(id.lineage_id) {
@@ -1390,32 +1351,23 @@ impl RunningTransactions {
                                             next_attempt,
                                             root_seq
                                                 .map_or(LockPriority::Lazy, LockPriority::Assigned),
-                                            false,
                                         )
                                     }),
-                                    Some(Promotion::Closed) => {
-                                        next_attempt_gen(cur, id).map(|next_attempt| {
-                                            (next_attempt, LockPriority::Lazy, false)
-                                        })
+                                    Some(Promotion::Closed) => next_attempt_gen(cur, id)
+                                        .map(|next_attempt| (next_attempt, LockPriority::Lazy)),
+                                    None => {
+                                        debug_assert!(
+                                            now_ns
+                                                < active.effective_expiry(duration_to_ns(
+                                                    self.timeouts.txn_idle
+                                                )),
+                                            "with_write_state must reap due active slots before \
+                                             start_read_write_with_id"
+                                        );
+                                        Err(GenericDatabaseError::failed_precondition(
+                                            "transaction_id already/still in use",
+                                        ))
                                     }
-                                    None if now_ns >= active.effective_expiry(idle_ns) => {
-                                        let session = Arc::clone(rw.session());
-                                        let root_seq = session.root_seq();
-                                        cleanup.sessions_to_expire.push(session);
-                                        next_attempt_gen(cur, id).map(|next_attempt| {
-                                            (
-                                                next_attempt,
-                                                root_seq.map_or(
-                                                    LockPriority::Lazy,
-                                                    LockPriority::Assigned,
-                                                ),
-                                                true,
-                                            )
-                                        })
-                                    }
-                                    None => Err(GenericDatabaseError::failed_precondition(
-                                        "transaction_id already/still in use",
-                                    )),
                                 }
                             }
                         },
@@ -1444,22 +1396,21 @@ impl RunningTransactions {
                                 (
                                     next_attempt,
                                     root_seq.map_or(LockPriority::Lazy, LockPriority::Assigned),
-                                    false,
                                 )
                             })
                         }
                         TxnSlot::Closed {
                             read_only: false, ..
                         } => next_attempt_gen(cur, id)
-                            .map(|next_attempt| (next_attempt, LockPriority::Lazy, false)),
+                            .map(|next_attempt| (next_attempt, LockPriority::Lazy)),
                     }
                 }
                 None => next_attempt_gen(id.attempt_gen, id)
-                    .map(|next_attempt| (next_attempt, LockPriority::Lazy, false)),
+                    .map(|next_attempt| (next_attempt, LockPriority::Lazy)),
             };
 
             match plan {
-                Ok((next_attempt, priority, expired_active)) => {
+                Ok((next_attempt, priority)) => {
                     let new_id = id.with_attempt(next_attempt);
                     let txn =
                         Arc::new(Transaction::ReadWrite(Arc::new(ReadWriteTransaction::new(
@@ -1479,9 +1430,6 @@ impl RunningTransactions {
                     if let Some(prev) =
                         map.set_slot(id.lineage_id, next_attempt, TxnSlot::Active(active))
                     {
-                        if expired_active && let Some(telemetry) = &self.telemetry {
-                            telemetry.record_expired_transaction();
-                        }
                         cleanup.txns_to_drop.push(prev);
                     }
                     (Ok(new_id), notify)

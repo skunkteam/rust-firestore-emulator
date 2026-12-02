@@ -1204,12 +1204,8 @@ impl Query {
     /// Find all collections that are selected in the FROM clause of the query.
     async fn applicable_collections(&mut self, db: &FirestoreDatabase) -> Vec<Arc<Collection>> {
         db.collections
-            .read()
+            .filter_values_cloned(|col| self.includes_collection(&col.name))
             .await
-            .values()
-            .filter(|&col| self.includes_collection(&col.name))
-            .map(Arc::clone)
-            .collect_vec()
     }
 
     /// Check whether the given collection matches the FROM clause of the query.

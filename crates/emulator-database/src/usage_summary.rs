@@ -281,6 +281,12 @@ pub(crate) async fn collect_project_usage_summary(
     project: &FirestoreProject,
     targets: Option<&[RootRef]>,
 ) -> Result<ProjectUsageSummary> {
+    // 0. Validate explicit `?database=` targets before contending on the single-flight scan lock so
+    //    `GET` and `HEAD` report `404 Not Found` consistently before `409 Conflict`.
+    if let Some(roots) = targets {
+        project.validate_existing_databases(roots).await?;
+    }
+
     // 1. Single-flight guard: reject overlapping scans immediately without queueing.
     let permit = project
         .usage_summary_semaphore
@@ -626,6 +632,10 @@ fn scan_databases_blocking(
                     if cancelled.load(Ordering::Acquire) {
                         return Err(cancelled_err());
                     }
+                    if db.is_cleared() {
+                        db_was_cleared = true;
+                        break 'templates;
+                    }
                     #[cfg(test)]
                     if let Some(hook) = doc_hook {
                         hook();
@@ -669,11 +679,14 @@ fn scan_databases_blocking(
                     }
 
                     for (i, version) in versions_scratch.iter().enumerate() {
-                        if i > 0
-                            && i.is_multiple_of(VERSION_CANCEL_CHECK_INTERVAL)
-                            && cancelled.load(Ordering::Acquire)
-                        {
-                            return Err(cancelled_err());
+                        if i > 0 && i.is_multiple_of(VERSION_CANCEL_CHECK_INTERVAL) {
+                            if cancelled.load(Ordering::Acquire) {
+                                return Err(cancelled_err());
+                            }
+                            if db.is_cleared() {
+                                db_was_cleared = true;
+                                break 'templates;
+                            }
                         }
                         let is_live = i + 1 == version_count;
                         match version {
@@ -1269,6 +1282,7 @@ mod tests {
             HashMap::from([
                 ("nested".to_string(), unchanged_nested.clone()),
                 ("deep".to_string(), deep_map.clone()),
+                ("removed".to_string(), Value::string("gone")),
                 ("mutated".to_string(), Value::string("aaa")),
             ]),
             None,
@@ -1283,6 +1297,7 @@ mod tests {
             HashMap::from([
                 ("nested".to_string(), unchanged_nested),
                 ("deep".to_string(), deep_map),
+                ("added".to_string(), Value::string("here!")), // 5 + 5 = 10B
                 ("mutated".to_string(), Value::string("bbbb")), // 7 + 4 = 11B
             ]),
             None,
@@ -1338,15 +1353,16 @@ mod tests {
 
         let adj = comp_col.adjacent_version_comparisons;
         assert_eq!(adj.compared_transitions, 1);
-        assert_eq!(adj.compared_fields, 3);
+        assert_eq!(adj.compared_fields, 4);
         assert_eq!(adj.unchanged_fields, 2);
+        let changed_bytes = ("added".len() + "here!".len() + "mutated".len() + "bbbb".len()) as u64;
         assert_eq!(
             adj.compared_logical_bytes - adj.unchanged_logical_bytes,
-            "mutated".len() as u64 + "bbbb".len() as u64
+            changed_bytes
         );
         assert_eq!(
             adj.compared_deep_cloned_logical_bytes - adj.unchanged_deep_cloned_logical_bytes,
-            "mutated".len() as u64 + "bbbb".len() as u64
+            changed_bytes
         );
         // Deep nested map (550 levels) + nested refcounted-excluding field:
         // deep field = 4 ("deep") + sum(k0..k549 key lengths) + 4 ("leaf")
