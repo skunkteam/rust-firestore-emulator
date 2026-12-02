@@ -489,22 +489,62 @@ export async function runQuery(parentPath, structuredQuery, opts = {}) {
 }
 
 const DEFAULT_EXPORT_FILENAME = "firestore-emulator-snapshot.fsemu";
+const DEFAULT_USAGE_SUMMARY_FILENAME = "firestore-emulator-usage-summary.json";
 
 /**
  * Extracts a safe basename from a Content-Disposition header value.
  * @param {string | null | undefined} headerValue
+ * @param {string} [fallback]
  * @returns {string}
  */
-function parseContentDispositionFilename(headerValue) {
-  if (!headerValue) return DEFAULT_EXPORT_FILENAME;
+function parseContentDispositionFilename(
+  headerValue,
+  fallback = DEFAULT_EXPORT_FILENAME
+) {
+  if (!headerValue) return fallback;
   const match = /(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(
     headerValue
   );
   const raw = (match?.[1] ?? match?.[2] ?? "").trim();
   const base = raw.split(/[\\/]/).pop() ?? "";
-  return base && base !== "." && base !== ".."
-    ? base
-    : DEFAULT_EXPORT_FILENAME;
+  return base && base !== "." && base !== ".." ? base : fallback;
+}
+
+/**
+ * Fetches a binary or JSON download blob from an emulator control-plane endpoint,
+ * encoding repeatable `?database=` targets and forwarding an optional `AbortSignal`.
+ * @param {string} endpoint
+ * @param {string} fallbackFilename
+ * @param {string[]} [databases]
+ * @param {{ signal?: AbortSignal }} [opts]
+ * @returns {Promise<{ blob: Blob, filename: string }>}
+ */
+async function fetchEmulatorBlob(
+  endpoint,
+  fallbackFilename,
+  databases = [],
+  opts = {}
+) {
+  const params = new URLSearchParams();
+  for (const db of databases) {
+    params.append("database", db);
+  }
+  const qs = params.toString();
+  const url = `${endpoint}${qs ? `?${qs}` : ""}`;
+  const res = await fetch(
+    url,
+    opts.signal ? { signal: opts.signal } : undefined
+  );
+  if (!res.ok) {
+    const text = await res.text();
+    throw parseApiError(res, text);
+  }
+  const blob = await res.blob();
+  const filename = parseContentDispositionFilename(
+    res.headers?.get("content-disposition"),
+    fallbackFilename
+  );
+  return { blob, filename };
 }
 
 /**
@@ -513,22 +553,26 @@ function parseContentDispositionFilename(headerValue) {
  * @returns {Promise<{ blob: Blob, filename: string }>}
  */
 export async function exportSnapshot(databases = []) {
-  const params = new URLSearchParams();
-  for (const db of databases) {
-    params.append("database", db);
-  }
-  const qs = params.toString();
-  const url = `/emulator/v1/export${qs ? `?${qs}` : ""}`;
-  const res = await fetch(url);
-  if (!res.ok) {
-    const text = await res.text();
-    throw parseApiError(res, text);
-  }
-  const blob = await res.blob();
-  const filename = parseContentDispositionFilename(
-    res.headers?.get("content-disposition")
+  return fetchEmulatorBlob(
+    "/emulator/v1/export",
+    DEFAULT_EXPORT_FILENAME,
+    databases
   );
-  return { blob, filename };
+}
+
+/**
+ * Downloads a live usage summary JSON blob, optionally scoped to specific databases.
+ * @param {string[]} [databases]
+ * @param {{ signal?: AbortSignal }} [opts]
+ * @returns {Promise<{ blob: Blob, filename: string }>}
+ */
+export async function exportUsageSummary(databases = [], opts = {}) {
+  return fetchEmulatorBlob(
+    "/emulator/v1/usage-summary",
+    DEFAULT_USAGE_SUMMARY_FILENAME,
+    databases,
+    opts
+  );
 }
 
 /**

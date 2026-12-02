@@ -846,3 +846,478 @@ async fn import_lock_rejects_overlaps_and_releases_on_errors_or_cancellation() {
         .unwrap();
     assert_eq!(summary2.total_documents(), 1);
 }
+
+#[tokio::test]
+async fn telemetry_clears_imports_and_config_snapshot_track_lifecycle_safely() {
+    use std::time::Duration;
+
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let default_proj: &'static FirestoreProject =
+        Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+    let default_snap = default_proj.telemetry_snapshot();
+    assert!(!default_snap.config.default_enterprise);
+    assert!(!default_snap.config.long_contention_timeout);
+    assert_eq!(default_snap.config.write_timeout_ms, 2_000);
+    assert_eq!(default_snap.config.read_timeout_ms, 5_000);
+    assert_eq!(default_snap.config.transaction_idle_timeout_ms, 60_000);
+    assert_eq!(default_snap.config.transaction_max_lifetime_ms, 270_000);
+
+    let custom_proj: &'static FirestoreProject = Box::leak(Box::new(FirestoreProject::new(
+        FirestoreConfig {
+            default_enterprise: true,
+            long_contention_timeout: true,
+            ..Default::default()
+        }
+        .with_transaction_timeouts(Duration::from_secs(12), Duration::from_secs(90)),
+    )));
+    let custom_snap = custom_proj.telemetry_snapshot();
+    assert!(custom_snap.config.default_enterprise);
+    assert!(custom_snap.config.long_contention_timeout);
+    assert_eq!(custom_snap.config.write_timeout_ms, 15_000);
+    assert_eq!(custom_snap.config.read_timeout_ms, 16_000);
+    assert_eq!(custom_snap.config.transaction_idle_timeout_ms, 12_000);
+    assert_eq!(custom_snap.config.transaction_max_lifetime_ms, 90_000);
+
+    let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
+    let col: CollectionRef = format!("{root}/c").parse().unwrap();
+
+    // Clearing an unknown database does not increment database_clears_total.
+    default_proj.clear_database(&root).await;
+    assert_eq!(default_proj.telemetry_snapshot().database_clears_total, 0);
+
+    let db = default_proj.database(&root).await;
+    db.create_doc(
+        &col,
+        "d1",
+        HashMap::from([("v".to_string(), Value::integer(1))]),
+        None,
+    )
+    .await
+    .unwrap();
+    let non_empty_snap = collect_export_bytes(default_proj, None).await.unwrap();
+
+    default_proj.clear_database(&root).await;
+    assert_eq!(default_proj.telemetry_snapshot().database_clears_total, 1);
+
+    // Empty (0-DB) snapshot import does not increment imports_total.
+    let empty_proj: &'static FirestoreProject =
+        Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+    let empty_snap = collect_export_bytes(empty_proj, None).await.unwrap();
+    default_proj
+        .import_snapshot(bytes_stream(vec![Ok(Bytes::from(empty_snap))]))
+        .await
+        .unwrap();
+    assert_eq!(default_proj.telemetry_snapshot().imports_total, 0);
+
+    // Stream failure does not increment imports_total.
+    let split_at = non_empty_snap.len() / 2;
+    assert!(
+        default_proj
+            .import_snapshot(bytes_stream(vec![
+                Ok(Bytes::copy_from_slice(&non_empty_snap[..split_at])),
+                Err(SnapshotError::Stream("boom".to_string())),
+            ]))
+            .await
+            .is_err()
+    );
+    assert_eq!(default_proj.telemetry_snapshot().imports_total, 0);
+
+    // Cancelled mid-stream import does not increment imports_total.
+    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, SnapshotError>>(4);
+    tx.send(Ok(Bytes::copy_from_slice(&non_empty_snap[..split_at])))
+        .await
+        .unwrap();
+    let mut import_fut = Box::pin(default_proj.import_snapshot(ReceiverStream::new(rx)));
+    assert!(futures_util::poll!(&mut import_fut).is_pending());
+    drop(import_fut);
+    drop(tx);
+    assert_eq!(default_proj.telemetry_snapshot().imports_total, 0);
+
+    // Non-empty imports increment imports_total without touching database_clears_total.
+    default_proj
+        .import_snapshot(bytes_stream(vec![Ok(Bytes::from(non_empty_snap.clone()))]))
+        .await
+        .unwrap();
+    default_proj
+        .import_snapshot(bytes_stream(vec![Ok(Bytes::from(non_empty_snap))]))
+        .await
+        .unwrap();
+    let final_snap = default_proj.telemetry_snapshot();
+    assert_eq!(final_snap.imports_total, 2);
+    assert_eq!(final_snap.database_clears_total, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn telemetry_contention_write_skew_and_expiry_survive_clears_and_imports() {
+    use std::time::Duration;
+
+    use googleapis::google::firestore::v1::{
+        TransactionOptions, structured_query::CollectionSelector,
+    };
+    use tokio::time::advance;
+
+    use crate::{
+        SessionKind,
+        database::{lock::LockPriority, query::QueryBuilder},
+        read_consistency::ReadConsistency,
+    };
+
+    let project: &'static FirestoreProject =
+        Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+    let std_root: RootRef = "projects/p/databases/std".parse().unwrap();
+    let ent_root: RootRef = "projects/p/databases/ent".parse().unwrap();
+    let db_std = project.database(&std_root).await;
+    let db_ent = project.database(&ent_root).await;
+    db_ent.set_config(true, true);
+
+    let d_other: DocumentRef = format!("{std_root}/c/other").parse().unwrap();
+    let d_wound: DocumentRef = format!("{std_root}/c/wound").parse().unwrap();
+    let d_up: DocumentRef = format!("{std_root}/c/upgrade").parse().unwrap();
+    let d_wb1: DocumentRef = format!("{std_root}/c/wb1").parse().unwrap();
+    let d_wb2: DocumentRef = format!("{std_root}/c/wb2").parse().unwrap();
+    let d_to: DocumentRef = format!("{std_root}/c/timeout").parse().unwrap();
+
+    let upsert = |doc_ref: &DocumentRef, v: i64| Write {
+        operation: Some(write::Operation::Update(Document {
+            name: doc_ref.to_string(),
+            fields: HashMap::from([("v".to_string(), Value::integer(v))]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    // 1. Wound: older (seq=1) wounds younger (seq=2) on d_wound.
+    let older = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    drop(
+        db_std
+            .get_doc(&d_other, ReadConsistency::Transaction(older))
+            .await
+            .unwrap(),
+    );
+    let younger = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    drop(
+        db_std
+            .get_doc(&d_wound, ReadConsistency::Transaction(younger))
+            .await
+            .unwrap(),
+    );
+    db_std
+        .commit(vec![upsert(&d_wound, 1)], Some(older))
+        .await
+        .unwrap();
+    assert_eq!(project.telemetry_snapshot().contention.wounds_total, 1);
+
+    // 2. Upgrade abort: older t1 & younger t2 read d_up; t2 parks to upgrade; t1 commits -> t2
+    //    wakes and aborts with UpgradeContention.
+    let up_t1 = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let up_t2 = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    drop(
+        db_std
+            .get_doc(&d_up, ReadConsistency::Transaction(up_t1))
+            .await
+            .unwrap(),
+    );
+    drop(
+        db_std
+            .get_doc(&d_up, ReadConsistency::Transaction(up_t2))
+            .await
+            .unwrap(),
+    );
+    let mut up_t2_commit = Box::pin(db_std.commit(vec![upsert(&d_up, 3)], Some(up_t2)));
+    assert!(futures_util::poll!(&mut up_t2_commit).is_pending());
+    db_std
+        .commit(vec![upsert(&d_up, 2)], Some(up_t1))
+        .await
+        .unwrap();
+    let up_err = up_t2_commit.await.unwrap_err();
+    assert!(matches!(up_err, GenericDatabaseError::Aborted(_)));
+    assert_eq!(
+        project.telemetry_snapshot().contention.upgrade_aborts_total,
+        1
+    );
+
+    // 3. WriteBatch retry: older txn wounds parked WriteBatch -> wounds_total += 1, retry += 1.
+    let wb_older = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    drop(
+        db_std
+            .get_doc(&d_other, ReadConsistency::Transaction(wb_older))
+            .await
+            .unwrap(),
+    );
+    let blocker = db_std.locks.new_session(
+        None,
+        SessionKind::SingleWrite,
+        LockPriority::NextSeq,
+        false,
+        false,
+    );
+    let held_wb1 = blocker.acquire_write(&d_wb1).await.unwrap();
+    let w1 = upsert(&d_wb1, 10);
+    let w2 = upsert(&d_wb2, 20);
+    let mut batch_fut = Box::pin(db_std.commit(vec![w1, w2], None));
+    assert!(futures_util::poll!(&mut batch_fut).is_pending());
+    // Wounding the parked WriteBatch frees its held write on d_wb2 and commits wb_older cleanly.
+    db_std
+        .commit(vec![upsert(&d_wb2, 21)], Some(wb_older))
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut batch_fut).is_pending());
+    drop(held_wb1);
+    drop(blocker);
+    batch_fut.await.unwrap();
+    assert_eq!(project.telemetry_snapshot().contention.wounds_total, 2);
+    assert_eq!(
+        project
+            .telemetry_snapshot()
+            .contention
+            .write_batch_retries_total,
+        1
+    );
+
+    // 4. Write timeout: SingleWrite blocked past 2s -> timeouts_total == 1.
+    let to_holder = db_std.locks.new_session(
+        None,
+        SessionKind::SingleWrite,
+        LockPriority::NextSeq,
+        false,
+        false,
+    );
+    let held_to = to_holder.acquire_write(&d_to).await.unwrap();
+    let db_to = Arc::clone(&db_std);
+    let w_to = upsert(&d_to, 99);
+    let timeout_task = tokio::spawn(async move { db_to.write(w_to).await });
+    tokio::task::yield_now().await;
+    advance(Duration::from_millis(2_500)).await;
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        timeout_task.await.unwrap(),
+        Err(GenericDatabaseError::Aborted(_))
+    ));
+    drop(held_to);
+    drop(to_holder);
+    assert_eq!(project.telemetry_snapshot().contention.timeouts_total, 1);
+
+    // 5. Enterprise optimistic write-skew aborts (doc read + query validation).
+    let d_opt1: DocumentRef = format!("{ent_root}/qcol/o1").parse().unwrap();
+    let d_opt2: DocumentRef = format!("{ent_root}/qcol/o2").parse().unwrap();
+    let d_opt3: DocumentRef = format!("{ent_root}/qcol/o3").parse().unwrap();
+
+    let opt_doc_txn = db_ent
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    drop(
+        db_ent
+            .get_doc(&d_opt1, ReadConsistency::Transaction(opt_doc_txn))
+            .await
+            .unwrap(),
+    );
+    db_ent.write(upsert(&d_opt1, 1)).await.unwrap();
+    let skew_doc_err = db_ent
+        .commit(vec![upsert(&d_opt2, 2)], Some(opt_doc_txn))
+        .await
+        .unwrap_err();
+    assert!(matches!(skew_doc_err, GenericDatabaseError::Aborted(_)));
+
+    let opt_q_txn = db_ent
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let mut q = QueryBuilder::from(
+        ent_root.clone().into(),
+        vec![CollectionSelector {
+            collection_id:   "qcol".to_string(),
+            all_descendants: false,
+        }],
+    )
+    .enterprise_edition(true)
+    .consistency(ReadConsistency::Transaction(opt_q_txn))
+    .build()
+    .unwrap();
+    drop(db_ent.run_query(&mut q).await.unwrap());
+    db_ent.write(upsert(&d_opt3, 3)).await.unwrap();
+    let skew_q_err = db_ent
+        .commit(vec![upsert(&d_opt2, 4)], Some(opt_q_txn))
+        .await
+        .unwrap_err();
+    assert!(matches!(skew_q_err, GenericDatabaseError::Aborted(_)));
+    assert_eq!(
+        project
+            .telemetry_snapshot()
+            .contention
+            .optimistic_write_skew_aborts_total,
+        2
+    );
+
+    // 6. All active-slot expiration sites (reap, get_active, take_for_commit, rollback, inline
+    //    retry, RO).
+    let exp_reap = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let exp_get = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let exp_commit = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let exp_rb = db_std
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let exp_retry_inline = db_ent
+        .new_txn(TransactionOptions::READ_WRITE)
+        .await
+        .unwrap();
+    let exp_ro = db_std
+        .new_txn(TransactionOptions {
+            mode: Some(
+                googleapis::google::firestore::v1::transaction_options::Mode::ReadOnly(
+                    Default::default(),
+                ),
+            ),
+        })
+        .await
+        .unwrap();
+
+    advance(Duration::from_secs(61)).await;
+
+    // Trigger inline retry expiry on `exp_retry_inline` BEFORE `reap_transactions_if_due` runs.
+    let retried_after_inline_exp = db_ent
+        .new_txn(TransactionOptions {
+            mode: Some(
+                googleapis::google::firestore::v1::transaction_options::Mode::ReadWrite(
+                    googleapis::google::firestore::v1::transaction_options::ReadWrite {
+                        retry_transaction: exp_retry_inline.into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        project
+            .telemetry_snapshot()
+            .contention
+            .expired_transactions_total,
+        1
+    );
+    db_ent.rollback(retried_after_inline_exp).await.unwrap();
+
+    // `db_std` has 5 expired active slots (4 RW + 1 RO): test get, commit, rollback, then reap.
+    assert!(matches!(
+        db_std
+            .get_doc(&d_other, ReadConsistency::Transaction(exp_get))
+            .await,
+        Err(GenericDatabaseError::Aborted(_))
+    ));
+    assert!(matches!(
+        db_std.commit(vec![], Some(exp_commit)).await,
+        Err(GenericDatabaseError::Aborted(_))
+    ));
+    assert!(db_std.rollback(exp_rb).await.is_ok());
+    // Reap sweeps remaining `exp_reap` and `exp_ro` (5 total on db_std + 1 inline on db_ent = 6).
+    db_std.reap_transactions_if_due();
+    let _ = (exp_reap, exp_ro);
+    assert_eq!(
+        project
+            .telemetry_snapshot()
+            .contention
+            .expired_transactions_total,
+        6
+    );
+
+    // 7. Survives clear_contention_history, clear_database, and import_snapshot; cleared DB drops
+    //    subsequent increments.
+    let before_clears = project.telemetry_snapshot().contention;
+    let export_bytes = collect_export_bytes(project, None).await.unwrap();
+    project.clear_contention_history(None).await;
+    assert_eq!(project.telemetry_snapshot().contention, before_clears);
+
+    let db_std_handle = Arc::clone(&db_std);
+    project.clear_database(&std_root).await;
+    project.clear_database(&ent_root).await;
+    // Stale upgrade abort on already-cleared DB does not increment telemetry.
+    db_std_handle
+        .locks
+        .record_upgrade_abort(1, None, SessionKind::PessimisticTxn, Some(1), &d_up);
+    assert_eq!(project.telemetry_snapshot().contention, before_clears);
+
+    project
+        .import_snapshot(bytes_stream(vec![Ok(Bytes::from(export_bytes))]))
+        .await
+        .unwrap();
+    assert_eq!(project.telemetry_snapshot().contention, before_clears);
+}
+
+#[tokio::test]
+async fn resolve_databases_for_usage_summary_handles_dedup_missing_and_empty() {
+    let project: &'static FirestoreProject =
+        Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+    let root_a: RootRef = "projects/p/databases/a".parse().unwrap();
+    let root_b: RootRef = "projects/p/databases/b".parse().unwrap();
+    let missing: RootRef = "projects/p/databases/missing".parse().unwrap();
+
+    let _db_b = project.database(&root_b).await;
+    let _db_a = project.database(&root_a).await;
+
+    // Missing target rejects with NotFound without lazy creation.
+    let err = project
+        .resolve_databases_for_usage_summary(Some(std::slice::from_ref(&missing)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GenericDatabaseError::NotFound(_)));
+    assert_eq!(project.database_names().await.len(), 2);
+
+    // Duplicate targets deduplicate and sort; all_dbs stays sorted by RootRef.
+    let (targets, all_dbs) = project
+        .resolve_databases_for_usage_summary(Some(&[
+            root_b.clone(),
+            root_a.clone(),
+            root_b.clone(),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        targets.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
+        vec![root_a.clone(), root_b.clone()]
+    );
+    assert_eq!(
+        all_dbs.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
+        vec![root_a.clone(), root_b.clone()]
+    );
+
+    // Empty slice resolves zero target DBs while still returning all live DBs for reaping.
+    let (empty_targets, all_after_empty) = project
+        .resolve_databases_for_usage_summary(Some(&[]))
+        .await
+        .unwrap();
+    assert!(empty_targets.is_empty());
+    assert_eq!(
+        all_after_empty
+            .iter()
+            .map(|d| d.name.clone())
+            .collect::<Vec<_>>(),
+        vec![root_a, root_b]
+    );
+}

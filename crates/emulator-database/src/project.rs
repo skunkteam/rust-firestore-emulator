@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -11,7 +12,7 @@ use googleapis::google::{
     firestore::v1::{ListenRequest, ListenResponse},
     protobuf::Timestamp,
 };
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 use tokio_stream::{Stream, StreamExt};
 use tracing::{Level, debug, instrument};
 
@@ -28,19 +29,57 @@ use crate::{
         ExportSnapshotPlan, ExportTarget, ImportSummary, ImportedDatabase, SnapshotError,
         codec::SnapshotDecoder,
     },
+    telemetry::{ProjectConfigSnapshot, ProjectTelemetry, ProjectTelemetrySnapshot},
     timeouts::Timeouts,
+    usage_summary::{ProjectUsageSummary, collect_project_usage_summary},
 };
 
 const MAX_PROJECT_EVENT_BACKLOG: usize = 1024;
 
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct UsageSummaryPermitGuard {
+    _permit: OwnedSemaphorePermit,
+}
+
+fn resolve_existing_databases_locked(
+    databases: &HashMap<RootRef, Arc<FirestoreDatabase>>,
+    targets: Option<&[RootRef]>,
+) -> std::result::Result<Vec<Arc<FirestoreDatabase>>, GenericDatabaseError> {
+    match targets {
+        Some(roots) => {
+            let unique: BTreeSet<&RootRef> = roots.iter().collect();
+            let mut resolved = Vec::with_capacity(unique.len());
+            for root in unique {
+                let db = databases.get(root).ok_or_else(|| {
+                    GenericDatabaseError::not_found(format!("database not found: {root}"))
+                })?;
+                resolved.push(Arc::clone(db));
+            }
+            Ok(resolved)
+        }
+        None => {
+            let mut all: Vec<Arc<FirestoreDatabase>> = databases.values().cloned().collect();
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(all)
+        }
+    }
+}
+
 pub struct FirestoreProject {
     pub(crate) timeouts: Timeouts,
     pub(crate) default_enterprise: bool,
+    pub(crate) long_contention_timeout: bool,
+    boot_instant: Instant,
+    telemetry: Arc<ProjectTelemetry>,
+    pub(crate) usage_summary_semaphore: Arc<Semaphore>,
     databases: RwLock<HashMap<RootRef, Arc<FirestoreDatabase>>>,
     events: broadcast::Sender<ProjectEvent>,
     contention: ContentionBroadcaster,
     import_lock: Mutex<()>,
     next_import_id: AtomicU64,
+    #[cfg(test)]
+    usage_summary_doc_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 // A lot of structs refer back to FirestoreProject, so make sure not to print them out in Debug to
@@ -74,12 +113,89 @@ impl FirestoreProject {
         Self {
             timeouts,
             default_enterprise: config.default_enterprise,
+            long_contention_timeout: config.long_contention_timeout,
+            boot_instant: Instant::now(),
+            telemetry: Arc::new(ProjectTelemetry::default()),
+            usage_summary_semaphore: Arc::new(Semaphore::new(1)),
             databases: Default::default(),
             events: broadcast::channel(MAX_PROJECT_EVENT_BACKLOG).0,
             contention: ContentionBroadcaster::new(),
             import_lock: Mutex::new(()),
             next_import_id: AtomicU64::new(1),
+            #[cfg(test)]
+            usage_summary_doc_hook: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn telemetry(&self) -> &ProjectTelemetry {
+        &self.telemetry
+    }
+
+    pub(crate) fn telemetry_arc(&self) -> &Arc<ProjectTelemetry> {
+        &self.telemetry
+    }
+
+    pub fn telemetry_snapshot(&self) -> ProjectTelemetrySnapshot {
+        let duration_to_ms =
+            |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let config = ProjectConfigSnapshot {
+            default_enterprise: self.default_enterprise,
+            long_contention_timeout: self.long_contention_timeout,
+            write_timeout_ms: duration_to_ms(self.timeouts.write),
+            read_timeout_ms: duration_to_ms(self.timeouts.read),
+            transaction_idle_timeout_ms: duration_to_ms(self.timeouts.txn_idle),
+            transaction_max_lifetime_ms: duration_to_ms(self.timeouts.txn_max),
+        };
+        self.telemetry.snapshot(self.boot_instant.elapsed(), config)
+    }
+
+    #[doc(hidden)]
+    pub fn try_acquire_usage_summary_permit(&self) -> Option<UsageSummaryPermitGuard> {
+        self.usage_summary_semaphore
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|_permit| UsageSummaryPermitGuard { _permit })
+    }
+
+    pub async fn usage_summary(
+        &self,
+        targets: Option<&[RootRef]>,
+    ) -> std::result::Result<ProjectUsageSummary, GenericDatabaseError> {
+        collect_project_usage_summary(self, targets).await
+    }
+
+    pub(crate) async fn resolve_databases_for_usage_summary(
+        &self,
+        targets: Option<&[RootRef]>,
+    ) -> std::result::Result<
+        (Vec<Arc<FirestoreDatabase>>, Vec<Arc<FirestoreDatabase>>),
+        GenericDatabaseError,
+    > {
+        let databases = self.databases.read().await;
+        let target_dbs = resolve_existing_databases_locked(&databases, targets)?;
+        let all_dbs = if targets.is_none() {
+            target_dbs.clone()
+        } else {
+            resolve_existing_databases_locked(&databases, None)?
+        };
+        Ok((target_dbs, all_dbs))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_usage_summary_doc_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .usage_summary_doc_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usage_summary_doc_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.usage_summary_doc_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn send_project_event(&self, event: ProjectEvent) {
@@ -164,6 +280,7 @@ impl FirestoreProject {
             debug!("database unknown");
             return;
         };
+        self.telemetry.record_database_clear();
         let strong = Arc::strong_count(&database) - 1;
         let weak = Arc::weak_count(&database);
         debug!("database cleared, remaining references: strong: {strong}, weak: {weak}");
@@ -243,33 +360,14 @@ impl FirestoreProject {
         targets: Option<&[RootRef]>,
     ) -> std::result::Result<ExportSnapshotPlan, GenericDatabaseError> {
         let databases = self.databases.read().await;
-        let export_targets = match targets {
-            Some(roots) => {
-                let unique: BTreeSet<&RootRef> = roots.iter().collect();
-                let mut resolved = Vec::with_capacity(unique.len());
-                for root in unique {
-                    let db = databases.get(root).ok_or_else(|| {
-                        GenericDatabaseError::not_found(format!("database not found: {root}"))
-                    })?;
-                    resolved.push(ExportTarget {
-                        database: Arc::clone(db),
-                        settings: db.settings(),
-                    });
-                }
-                resolved
-            }
-            None => {
-                let mut all: Vec<ExportTarget> = databases
-                    .values()
-                    .map(|db| ExportTarget {
-                        database: Arc::clone(db),
-                        settings: db.settings(),
-                    })
-                    .collect();
-                all.sort_by(|a, b| a.database.name.cmp(&b.database.name));
-                all
-            }
-        };
+        let resolved = resolve_existing_databases_locked(&databases, targets)?;
+        let export_targets = resolved
+            .into_iter()
+            .map(|database| {
+                let settings = database.settings();
+                ExportTarget { database, settings }
+            })
+            .collect();
         let snapshot_time = Timestamp::now();
         drop(databases);
         Ok(ExportSnapshotPlan::new(snapshot_time, export_targets))
@@ -340,6 +438,8 @@ impl FirestoreProject {
                     replaced,
                 });
             }
+
+            self.telemetry.record_import();
         }
 
         drop(replaced_dbs);

@@ -566,6 +566,7 @@ dependencies = [
  "futures-util",
  "googleapis",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -45,7 +45,8 @@ impl DatabaseConcurrencyMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DatabaseSettings {
     pub edition: DatabaseEdition,
     pub concurrency_mode: DatabaseConcurrencyMode,
@@ -173,6 +174,17 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<DatabaseConcurrencyMode>("\"OPTIMISTIC\"").unwrap(),
             DatabaseConcurrencyMode::Optimistic
+        );
+
+        let settings = DatabaseSettings::for_edition(DatabaseEdition::Enterprise);
+        let serialized = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"edition":"ENTERPRISE","concurrencyMode":"OPTIMISTIC"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<DatabaseSettings>(&serialized).unwrap(),
+            settings
         );
     }
 }

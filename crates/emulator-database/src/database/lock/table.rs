@@ -1472,6 +1472,10 @@ impl LockTable {
         (contended_documents, total_contended, truncated)
     }
 
+    pub(super) fn contended_doc_count(&self) -> usize {
+        self.contended_docs.len()
+    }
+
     #[cfg(test)]
     pub(super) fn assert_contended_docs_consistent(&self) {
         let expected: BTreeSet<DocumentRef> = self

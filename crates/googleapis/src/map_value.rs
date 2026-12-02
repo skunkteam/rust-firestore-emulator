@@ -168,6 +168,29 @@ impl MapValue {
         }
     }
 
+    pub(crate) fn storage_eq_with_stack<'a>(
+        &'a self,
+        other: &'a Self,
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        self.debug_assert_invariants();
+        other.debug_assert_invariants();
+        match (&self.inner, &other.inner) {
+            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.len() == b.len()
+                        && a.iter()
+                            .zip(b.iter())
+                            .all(|(x, y)| x.to_bits() == y.to_bits()))
+            }
+            (MapValueInner::Fields(a), MapValueInner::Fields(b)) => {
+                Value::push_fields_storage_eq(a, b, stack)
+            }
+            (MapValueInner::Vector(_), MapValueInner::Fields(_))
+            | (MapValueInner::Fields(_), MapValueInner::Vector(_)) => false,
+        }
+    }
+
     fn build_vector_fields(values: Vec<Value>) -> HashMap<String, Value> {
         HashMap::from([
             (
@@ -985,6 +1008,122 @@ mod tests {
 
         let empty_dbg = format!("{:?}", MapValue::default());
         expect_eq!(empty_dbg, "MapValue { fields: {} }");
+    }
+
+    #[gtest]
+    fn storage_eq_with_stack_vectors_nan_and_deep_map_chains() {
+        // 1. Arc::ptr_eq vector equality
+        let vec_shared = MapValue::from_coords(vec![1.5, -0.0, 3.25]);
+        let vec_clone = vec_shared.clone();
+        expect_true!(Arc::ptr_eq(
+            vec_shared.as_vector_arc().unwrap(),
+            vec_clone.as_vector_arc().unwrap()
+        ));
+
+        let mut stack = Vec::new();
+        expect_true!(vec_shared.storage_eq_with_stack(&vec_clone, &mut stack));
+        expect_true!(stack.is_empty());
+
+        let v_shared = Value {
+            value_type: Some(ValueType::MapValue(vec_shared.clone())),
+        };
+        let v_clone = Value {
+            value_type: Some(ValueType::MapValue(vec_clone.clone())),
+        };
+        expect_true!(v_shared.storage_eq_with_stack(&v_clone, &mut stack));
+        expect_true!(stack.is_empty());
+
+        // 2. Element-wise to_bits() vector equality (including distinct Arcs and -0.0 vs +0.0)
+        let vec_distinct_eq = MapValue::from_coords(vec![1.5, -0.0, 3.25]);
+        let vec_pos_zero = MapValue::from_coords(vec![1.5, 0.0, 3.25]);
+        let vec_diff_len = MapValue::from_coords(vec![1.5, -0.0]);
+        expect_false!(Arc::ptr_eq(
+            vec_shared.as_vector_arc().unwrap(),
+            vec_distinct_eq.as_vector_arc().unwrap()
+        ));
+        expect_true!(vec_shared.storage_eq_with_stack(&vec_distinct_eq, &mut stack));
+        expect_false!(vec_shared.storage_eq_with_stack(&vec_pos_zero, &mut stack));
+        expect_false!(vec_shared.storage_eq_with_stack(&vec_diff_len, &mut stack));
+
+        // Malformed NaN vectors stay in Fields and preserve bit-exact NaN equality via to_bits().
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
+        let nan_a = MapValue::from_coords(vec![pos_nan, 2.0]);
+        let nan_a_same = MapValue::from_coords(vec![pos_nan, 2.0]);
+        let nan_b_diff_bits = MapValue::from_coords(vec![neg_nan, 2.0]);
+        expect_false!(nan_a.is_vector());
+        expect_true!(nan_a.storage_eq(&nan_a_same));
+        expect_false!(nan_a.storage_eq(&nan_b_diff_bits));
+
+        let v_nan_a = Value {
+            value_type: Some(ValueType::MapValue(nan_a)),
+        };
+        let v_nan_a_same = Value {
+            value_type: Some(ValueType::MapValue(nan_a_same)),
+        };
+        let v_nan_b_diff_bits = Value {
+            value_type: Some(ValueType::MapValue(nan_b_diff_bits)),
+        };
+        expect_true!(v_nan_a.storage_eq_with_stack(&v_nan_a_same, &mut stack));
+        expect_false!(v_nan_a.storage_eq_with_stack(&v_nan_b_diff_bits, &mut stack));
+
+        // Fields storage_eq_with_stack pushes without clearing caller stack and checks
+        // variant/len/keys.
+        let sentinel_a = Value::integer(1);
+        let sentinel_b = Value::integer(1);
+        stack.clear();
+        stack.push((&sentinel_a, &sentinel_b));
+        let map_a = MapValue::from(HashMap::from([("k".to_string(), Value::integer(10))]));
+        let map_b = MapValue::from(HashMap::from([("k".to_string(), Value::integer(10))]));
+        let map_diff_key =
+            MapValue::from(HashMap::from([("other".to_string(), Value::integer(10))]));
+        let map_diff_len = MapValue::from(HashMap::from([
+            ("k".to_string(), Value::integer(10)),
+            ("extra".to_string(), Value::integer(20)),
+        ]));
+        expect_true!(map_a.storage_eq_with_stack(&map_b, &mut stack));
+        expect_eq!(stack.len(), 2);
+        expect_false!(map_a.storage_eq_with_stack(&map_diff_key, &mut stack));
+        expect_false!(map_a.storage_eq_with_stack(&map_diff_len, &mut stack));
+        expect_false!(vec_shared.storage_eq_with_stack(&map_a, &mut stack));
+        expect_false!(map_a.storage_eq_with_stack(&vec_shared, &mut stack));
+        stack.clear();
+
+        // 3. 500+ level nested MapValue chains via MapValue::storage_eq and
+        //    Value::storage_eq_with_stack
+        const DEPTH: usize = 600;
+        fn build_deep_map(depth: usize, leaf: Value) -> MapValue {
+            let mut current = MapValue::from(HashMap::from([("leaf".to_string(), leaf)]));
+            for _ in 0..depth {
+                current = MapValue::from(HashMap::from([(
+                    "next".to_string(),
+                    Value {
+                        value_type: Some(ValueType::MapValue(current)),
+                    },
+                )]));
+            }
+            current
+        }
+
+        let deep_a = build_deep_map(DEPTH, Value::integer(7));
+        let deep_a_copy = build_deep_map(DEPTH, Value::integer(7));
+        let deep_diff = build_deep_map(DEPTH, Value::double(7.0));
+        expect_true!(deep_a.storage_eq(&deep_a_copy));
+        expect_false!(deep_a.storage_eq(&deep_diff));
+
+        let v_deep_a = Value {
+            value_type: Some(ValueType::MapValue(deep_a)),
+        };
+        let v_deep_a_copy = Value {
+            value_type: Some(ValueType::MapValue(deep_a_copy)),
+        };
+        let v_deep_diff = Value {
+            value_type: Some(ValueType::MapValue(deep_diff)),
+        };
+        expect_true!(v_deep_a.storage_eq_with_stack(&v_deep_a_copy, &mut stack));
+        expect_true!(stack.is_empty());
+        expect_false!(v_deep_a.storage_eq_with_stack(&v_deep_diff, &mut stack));
+        expect_true!(stack.is_empty());
     }
 
     #[gtest]

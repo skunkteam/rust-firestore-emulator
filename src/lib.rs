@@ -1,6 +1,6 @@
 #![allow(unused_crate_dependencies)]
 
-use std::{future::Future, io, time::Duration};
+use std::{future::Future, io, sync::Arc, time::Duration};
 
 use emulator_database::FirestoreProject;
 use emulator_tracing::Tracing;
@@ -18,6 +18,7 @@ use tokio::{
 use tower::{ServiceBuilder, ServiceExt};
 use tracing::{Level, debug, enabled, error, info};
 
+mod grpc_metrics;
 mod multiplex;
 
 pub type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
@@ -46,16 +47,24 @@ pub async fn run_with_shutdown_grace(
     shutdown_grace: Duration,
     tracing: &'static impl Tracing,
 ) -> Result<()> {
+    let rpc_counters = Arc::new(grpc_metrics::GrpcRpcCounters::new());
+    let snapshot_counters = Arc::clone(&rpc_counters);
     let rest_router = emulator_http::RouterBuilder::new(project)
+        .with_grpc_rpc_snapshot(move || snapshot_counters.snapshot())
         .add_dynamic_tracing(tracing)
         .build()
         // possible slight performance improvement by doing some prepare work early:
         .with_state(())
         // convert it into a service that is compatible with tonic's GRPC services:
         .into_service()
-        .map_response(|r| r.map(tonic::body::Body::new));
+        .map_response(|r| {
+            r.map(|b| grpc_metrics::GrpcMetricsBody::passthrough(tonic::body::Body::new(b)))
+        });
 
-    let grpc_routes = tonic::service::Routes::new(emulator_grpc::service(project)).prepare();
+    let grpc_routes = grpc_metrics::GrpcMetricsService::new(
+        tonic::service::Routes::new(emulator_grpc::service(project)).prepare(),
+        rpc_counters,
+    );
 
     let service = TowerToHyperService::new(
         ServiceBuilder::new()

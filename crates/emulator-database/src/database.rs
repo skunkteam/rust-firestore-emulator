@@ -115,6 +115,8 @@ pub struct FirestoreDatabase {
     pub name: RootRef,
     settings: AtomicU8,
     cleared: AtomicBool,
+    /// Invariant: write guards on `collections` are strictly synchronous leaf updates (never held
+    /// across an `.await`), keeping `blocking_read()` safe from `spawn_blocking` workers.
     collections: RwLock<HashMap<DefaultAtom, Arc<Collection>>>,
     pub(crate) locks: Arc<LockManager>,
     transactions: RunningTransactions,
@@ -148,10 +150,11 @@ impl FirestoreDatabase {
                 .iter()
                 .all(|(id, col)| *id == col.name.collection_id && col.name.root_ref == name)
         );
-        let locks = Arc::new(LockManager::with_broadcaster(
+        let locks = Arc::new(LockManager::with_broadcaster_and_telemetry(
             name.clone(),
             project.timeouts,
             project.contention_broadcaster(),
+            Arc::clone(project.telemetry_arc()),
         ));
         let db = Arc::new_cyclic(|database| FirestoreDatabase {
             project,
@@ -160,7 +163,12 @@ impl FirestoreDatabase {
             cleared: AtomicBool::new(false),
             collections: RwLock::new(collections),
             locks: Arc::clone(&locks),
-            transactions: RunningTransactions::new(Weak::clone(database), locks, project.timeouts),
+            transactions: RunningTransactions::new_with_telemetry(
+                Weak::clone(database),
+                locks,
+                project.timeouts,
+                Arc::clone(project.telemetry_arc()),
+            ),
             optimistic_commit_lock: Default::default(),
             events: std::sync::Mutex::new(EventChannel::Idle),
         });
@@ -370,6 +378,34 @@ impl FirestoreDatabase {
             .values()
             .cloned()
             .collect_vec()
+    }
+
+    pub(crate) fn snapshot_collections_blocking(&self) -> Vec<Arc<Collection>> {
+        self.collections.blocking_read().values().cloned().collect()
+    }
+
+    pub(crate) fn reap_transactions_if_due(&self) {
+        self.transactions.reap_if_due();
+    }
+
+    pub(crate) fn active_listener_count(&self) -> usize {
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*events {
+            EventChannel::Active(sender) => sender.receiver_count(),
+            EventChannel::Idle | EventChannel::Cleared => 0,
+        }
+    }
+
+    pub(crate) fn active_transaction_counts(&self) -> (usize, usize) {
+        self.transactions.reap_if_due();
+        self.transactions.active_counts()
+    }
+
+    pub(crate) fn contended_doc_count(&self) -> usize {
+        self.locks.contended_doc_count()
     }
 
     #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]

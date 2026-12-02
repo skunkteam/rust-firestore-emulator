@@ -92,6 +92,7 @@ emulator-http = { workspace = true }
 emulator-tracing = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

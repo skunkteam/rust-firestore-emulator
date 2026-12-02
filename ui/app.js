@@ -1842,6 +1842,17 @@ function openImportModal() {
   renderApp();
 }
 
+function openUsageSummaryModal() {
+  state.modal = {
+    kind: "usage_summary",
+    busy: false,
+    busyScope: null,
+    error: null,
+    abortController: null,
+  };
+  renderApp();
+}
+
 /**
  * @param {string} parentPath
  * @param {string} [collectionId]
@@ -2054,6 +2065,15 @@ export function renderTopbar() {
               </button>
             `
           : nothing}
+
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="Download live usage summary (JSON)"
+          @click=${openUsageSummaryModal}
+        >
+          Usage
+        </button>
 
         <button
           type="button"

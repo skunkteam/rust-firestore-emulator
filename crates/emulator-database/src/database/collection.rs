@@ -14,6 +14,8 @@ use crate::{error::Result, utils::RwLockHashMapExt};
 #[derive(Debug)]
 pub(crate) struct Collection {
     pub name:  CollectionRef,
+    /// Invariant: write guards on `documents` are strictly synchronous leaf updates (never held
+    /// across an `.await`), keeping `blocking_read()` safe from `spawn_blocking` workers.
     documents: RwLock<HashMap<DefaultAtom, Arc<DocumentMeta>>>,
 }
 
@@ -65,6 +67,11 @@ impl Collection {
     /// Get all documents in an allocated Vec, not using Iterator to keep the lock time minimal.
     pub(crate) async fn docs(&self) -> Vec<Arc<DocumentMeta>> {
         self.documents.read().await.values().cloned().collect()
+    }
+
+    pub(crate) fn copy_docs_into_blocking(&self, out: &mut Vec<Arc<DocumentMeta>>) {
+        out.clear();
+        out.extend(self.documents.blocking_read().values().cloned());
     }
 
     /// Checks if this collection has a document with a current version without entering lock wait

@@ -390,8 +390,16 @@ impl FirestoreDatabase {
             }
         }
 
-        if rw.is_optimistic() && !writes.is_empty() {
-            rw.check_concurrency_violations(&write_leases).await?;
+        if rw.is_optimistic()
+            && !writes.is_empty()
+            && let Err(err) = rw.check_concurrency_violations(&write_leases).await
+        {
+            if matches!(err, CommitError::Aborted(AbortReason::OptimisticWriteSkew)) {
+                self.project
+                    .telemetry()
+                    .record_optimistic_write_skew_abort();
+            }
+            return Err(err);
         }
         if self.is_cleared() {
             return Err(CommitError::Aborted(AbortReason::DatabaseCleared));

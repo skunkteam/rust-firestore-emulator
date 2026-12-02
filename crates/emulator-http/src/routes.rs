@@ -18,7 +18,10 @@ use emulator_database::FirestoreProject;
 use emulator_tracing::Tracing;
 use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
-use crate::error::RestError;
+use crate::{
+    error::RestError,
+    telemetry::{GrpcRpcSnapshot, GrpcRpcSnapshotProvider},
+};
 
 mod emulator;
 mod logging;
@@ -34,23 +37,40 @@ const NO_CACHE: HeaderValue = HeaderValue::from_static("no-cache");
 
 #[derive(Debug)]
 pub struct RouterBuilder {
+    project: &'static FirestoreProject,
     router: Router,
     has_dynamic_tracing: bool,
+    grpc_rpc_snapshot: GrpcRpcSnapshotProvider,
 }
 
 impl RouterBuilder {
     pub fn new(project: &'static FirestoreProject) -> Self {
         Self {
+            project,
             router: Router::new()
                 .nest("/emulator/v1", emulator::router())
                 .nest("/v1/projects", projects::router())
                 .with_state(project),
             has_dynamic_tracing: false,
+            grpc_rpc_snapshot: GrpcRpcSnapshotProvider::default(),
         }
     }
 
+    pub fn with_grpc_rpc_snapshot(
+        mut self,
+        provider: impl Fn() -> GrpcRpcSnapshot + Send + Sync + 'static,
+    ) -> Self {
+        self.grpc_rpc_snapshot = GrpcRpcSnapshotProvider::new(provider);
+        self
+    }
+
     pub fn add_dynamic_tracing(self, tracing: &'static impl Tracing) -> Self {
-        let Self { router, .. } = self;
+        let Self {
+            project,
+            router,
+            grpc_rpc_snapshot,
+            ..
+        } = self;
         let router = router
             .nest("/emulator/v1/logging", logging::router(tracing))
             .route(
@@ -58,16 +78,22 @@ impl RouterBuilder {
                 any(logging::unmatched_logging_route),
             );
         Self {
+            project,
             router,
             has_dynamic_tracing: true,
+            grpc_rpc_snapshot,
         }
     }
 
     pub fn build(self) -> Router {
         let Self {
+            project,
             mut router,
             has_dynamic_tracing,
+            grpc_rpc_snapshot,
         } = self;
+
+        router = router.merge(emulator::usage_summary_router(project, grpc_rpc_snapshot));
 
         if !has_dynamic_tracing {
             router = router
