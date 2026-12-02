@@ -1927,7 +1927,17 @@ async fn e2e_concurrent_fast_writers_during_large_scan_and_tcp_disconnect_releas
                 let resp = req1_fut.await.unwrap();
                 expect_eq!(resp.status(), StatusCode::OK);
             }
-            ProbeOutcome::Req1Finished => {}
+            ProbeOutcome::Req1Finished => {
+                // If `send_http1_raw` reached the server right as `req1_fut` completed and acquired
+                // `Semaphore(1)`, wait briefly for its `CancelOnDrop` permit release before
+                // retrying.
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while server.project.is_usage_summary_active()
+                    && tokio::time::Instant::now() < drain_deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
         }
     }
     assert!(
