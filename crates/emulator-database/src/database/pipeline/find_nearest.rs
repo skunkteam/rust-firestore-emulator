@@ -88,7 +88,7 @@ pub(super) fn execute(stage: Stage, docs: Vec<Document>) -> Result<Vec<Document>
         }
     };
 
-    let query_vector = vector::extract_vector_coords(vector_arg, |v| {
+    let query_vector = vector::extract_vector(vector_arg, |v| {
         format!(
             "Expected vector to be VectorValue, but was {}.",
             proto_pascal_type_name(v)
@@ -104,7 +104,7 @@ pub(super) fn execute(stage: Stage, docs: Vec<Document>) -> Result<Vec<Document>
         }
     };
 
-    vector::validate_query_vector_for_measure(&query_vector, distance_measure, true)?;
+    vector::validate_query_vector_for_measure(query_vector, distance_measure, true)?;
 
     let unknown: Vec<&str> = stage
         .options
@@ -159,15 +159,14 @@ pub(super) fn execute(stage: Stage, docs: Vec<Document>) -> Result<Vec<Document>
     for doc in docs {
         let Some(coords) = vector_field
             .get_value(&doc.fields)
-            .and_then(|v| v.iter_vector_f64())
+            .and_then(Value::as_vector_f64)
         else {
             continue;
         };
         if coords.len() != query_vector.len() {
             continue;
         }
-        let dist =
-            vector::compute_distance(distance_measure, query_vector.iter().copied(), coords)?;
+        let dist = vector::compute_distance(distance_measure, query_vector, coords)?;
         candidates.push((doc, dist));
     }
 

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use crate::google::firestore::v1::{Value, value::ValueType};
+use crate::google::firestore::v1::{MapValue, Value, value::ValueType};
 
 pub const VECTOR_MAP_TYPE_KEY: &str = "__type__";
 pub const VECTOR_MAP_TYPE_SENTINEL: &str = "__vector__";
@@ -30,91 +30,86 @@ impl VectorFormatError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VectorClassification<'a> {
+    NotVectorMap(&'a HashMap<String, Value>),
+    Valid(&'a [f64]),
+    Invalid(VectorFormatError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawVectorClassification<'a> {
     NotVectorMap,
     Valid(&'a [Value]),
     Invalid(VectorFormatError),
 }
 
-/// Classifies a Firestore `MapValue` field map as a non-vector map, a valid `VectorValue`
+/// Classifies a raw Firestore `MapValue` field map as a non-vector map, a valid `VectorValue`
 /// slice, or a malformed vector sentinel map with a typed diagnostic.
-pub fn classify_vector_map(fields: &HashMap<String, Value>) -> VectorClassification<'_> {
+pub(crate) fn classify_vector_map(fields: &HashMap<String, Value>) -> RawVectorClassification<'_> {
     let Some(Value {
         value_type: Some(ValueType::StringValue(ty)),
     }) = fields.get(VECTOR_MAP_TYPE_KEY)
     else {
-        return VectorClassification::NotVectorMap;
+        return RawVectorClassification::NotVectorMap;
     };
     if ty != VECTOR_MAP_TYPE_SENTINEL {
-        return VectorClassification::NotVectorMap;
+        return RawVectorClassification::NotVectorMap;
     }
 
     if fields.len() > 2 {
-        return VectorClassification::Invalid(VectorFormatError::ExtraneousEntries);
+        return RawVectorClassification::Invalid(VectorFormatError::ExtraneousEntries);
     }
 
     let Some(Value {
         value_type: Some(ValueType::ArrayValue(arr)),
     }) = fields.get(VECTOR_MAP_VALUE_KEY)
     else {
-        return VectorClassification::Invalid(VectorFormatError::MissingValueArray);
+        return RawVectorClassification::Invalid(VectorFormatError::MissingValueArray);
     };
 
     if arr.values.is_empty() {
-        return VectorClassification::Invalid(VectorFormatError::EmptyVector);
+        return RawVectorClassification::Invalid(VectorFormatError::EmptyVector);
     }
     if arr.values.len() > MAX_VECTOR_DIMENSIONS {
-        return VectorClassification::Invalid(VectorFormatError::TooManyDimensions);
+        return RawVectorClassification::Invalid(VectorFormatError::TooManyDimensions);
     }
 
     for v in &arr.values {
         match v.value_type {
             Some(ValueType::DoubleValue(d)) => {
                 if d.is_nan() {
-                    return VectorClassification::Invalid(VectorFormatError::NanElement);
+                    return RawVectorClassification::Invalid(VectorFormatError::NanElement);
                 }
             }
-            _ => return VectorClassification::Invalid(VectorFormatError::NonDoubleElement),
+            _ => return RawVectorClassification::Invalid(VectorFormatError::NonDoubleElement),
         }
     }
 
-    VectorClassification::Valid(&arr.values)
+    RawVectorClassification::Valid(&arr.values)
 }
 
 impl Value {
     pub fn vector(coords: impl IntoIterator<Item = f64>) -> Self {
-        let values = coords.into_iter().map(Self::double).collect();
-        Self::map(HashMap::from([
-            (
-                VECTOR_MAP_TYPE_KEY.to_string(),
-                Self::string(VECTOR_MAP_TYPE_SENTINEL),
-            ),
-            (VECTOR_MAP_VALUE_KEY.to_string(), Self::array(values)),
-        ]))
-    }
-
-    pub fn is_vector(&self) -> bool {
-        self.as_vector_values().is_some()
-    }
-
-    pub fn as_vector_values(&self) -> Option<&[Self]> {
-        match self.value_type.as_ref() {
-            Some(ValueType::MapValue(map)) => match classify_vector_map(&map.fields) {
-                VectorClassification::Valid(values) => Some(values),
-                VectorClassification::NotVectorMap | VectorClassification::Invalid(_) => None,
-            },
-            _ => None,
+        Self {
+            value_type: Some(ValueType::MapValue(MapValue::from_coords(
+                coords.into_iter().collect(),
+            ))),
         }
     }
 
-    pub fn iter_vector_f64(&self) -> Option<impl ExactSizeIterator<Item = f64> + Clone + '_> {
-        self.as_vector_values().map(|values| {
-            values.iter().map(|v| match v.value_type {
-                Some(ValueType::DoubleValue(d)) => d,
-                _ => unreachable!("valid vector values only contain DoubleValue"),
-            })
-        })
+    pub fn is_vector(&self) -> bool {
+        matches!(
+            self.value_type.as_ref(),
+            Some(ValueType::MapValue(map)) if map.is_vector()
+        )
+    }
+
+    pub fn as_vector_f64(&self) -> Option<&[f64]> {
+        match self.value_type.as_ref() {
+            Some(ValueType::MapValue(map)) => map.as_vector_arc().map(Arc::as_ref),
+            _ => None,
+        }
     }
 }
 
@@ -130,22 +125,24 @@ mod tests {
     fn valid_vectors_within_1_to_2048_dims_and_special_floats() {
         let one_d = Value::vector([42.5]);
         expect_true!(one_d.is_vector());
-        expect_eq!(one_d.as_vector_values().map(<[Value]>::len), Some(1));
-        expect_eq!(
-            one_d.iter_vector_f64().map(Iterator::collect::<Vec<_>>),
-            Some(vec![42.5])
-        );
+        expect_eq!(one_d.as_vector_f64(), Some(&[42.5][..]));
+        if let Some(ValueType::MapValue(map)) = one_d.value_type.as_ref() {
+            expect_eq!(map.classify_vector(), VectorClassification::Valid(&[42.5]));
+        } else {
+            panic!("expected MapValue");
+        }
 
         let max_d = Value::vector((0..MAX_VECTOR_DIMENSIONS).map(|i| i as f64));
         expect_true!(max_d.is_vector());
         expect_eq!(
-            max_d.iter_vector_f64().map(|it| it.len()),
+            max_d.as_vector_f64().map(<[f64]>::len),
             Some(MAX_VECTOR_DIMENSIONS)
         );
 
         let special = Value::vector([-0.0, f64::NEG_INFINITY, f64::INFINITY]);
         expect_true!(special.is_vector());
-        let coords: Vec<f64> = special.iter_vector_f64().unwrap().collect();
+        let coords = special.as_vector_f64().unwrap();
+        expect_eq!(coords.len(), 3);
         expect_eq!(coords[0].to_bits(), (-0.0_f64).to_bits());
         expect_eq!(coords[1], f64::NEG_INFINITY);
         expect_eq!(coords[2], f64::INFINITY);
@@ -154,27 +151,31 @@ mod tests {
     #[gtest]
     fn non_vector_maps_and_none_value_type() {
         expect_false!(Value::default().is_vector());
-        expect_that!(Value::default().as_vector_values(), none());
-        expect_true!(Value::default().iter_vector_f64().is_none());
+        expect_that!(Value::default().as_vector_f64(), none());
 
-        let regular = Value::map(HashMap::from([("a".to_string(), Value::integer(1))]));
-        expect_false!(regular.is_vector());
+        let regular_fields = HashMap::from([("a".to_string(), Value::integer(1))]);
+        let regular_map = MapValue::from(regular_fields.clone());
         expect_eq!(
-            classify_vector_map(&HashMap::from([("a".to_string(), Value::integer(1))])),
-            VectorClassification::NotVectorMap
+            regular_map.classify_vector(),
+            VectorClassification::NotVectorMap(&regular_fields)
         );
+        let regular = Value::map(regular_fields);
+        expect_false!(regular.is_vector());
+        expect_that!(regular.as_vector_f64(), none());
 
         let other_type =
             HashMap::from([(VECTOR_MAP_TYPE_KEY.to_string(), Value::string("__other__"))]);
+        let other_map = MapValue::from(other_type.clone());
         expect_eq!(
-            classify_vector_map(&other_type),
-            VectorClassification::NotVectorMap
+            other_map.classify_vector(),
+            VectorClassification::NotVectorMap(&other_type)
         );
 
         let non_string_type = HashMap::from([(VECTOR_MAP_TYPE_KEY.to_string(), Value::integer(1))]);
+        let non_string_map = MapValue::from(non_string_type.clone());
         expect_eq!(
-            classify_vector_map(&non_string_type),
-            VectorClassification::NotVectorMap
+            non_string_map.classify_vector(),
+            VectorClassification::NotVectorMap(&non_string_type)
         );
     }
 
@@ -192,21 +193,23 @@ mod tests {
             ("extra".to_string(), Value::integer(1)),
         ]);
         expect_eq!(
-            classify_vector_map(&extraneous),
+            MapValue::from(extraneous.clone()).classify_vector(),
             VectorClassification::Invalid(VectorFormatError::ExtraneousEntries)
         );
         expect_eq!(
             VectorFormatError::ExtraneousEntries.as_error_message(),
             "Vector value map has extraneous entries."
         );
-        expect_false!(Value::map(extraneous).is_vector());
+        let extraneous_val = Value::map(extraneous);
+        expect_false!(extraneous_val.is_vector());
+        expect_that!(extraneous_val.as_vector_f64(), none());
 
         let missing_value = HashMap::from([(
             VECTOR_MAP_TYPE_KEY.to_string(),
             Value::string(VECTOR_MAP_TYPE_SENTINEL),
         )]);
         expect_eq!(
-            classify_vector_map(&missing_value),
+            MapValue::from(missing_value).classify_vector(),
             VectorClassification::Invalid(VectorFormatError::MissingValueArray)
         );
 
@@ -218,7 +221,7 @@ mod tests {
             (VECTOR_MAP_VALUE_KEY.to_string(), Value::double(1.0)),
         ]);
         expect_eq!(
-            classify_vector_map(&non_array_value),
+            MapValue::from(non_array_value).classify_vector(),
             VectorClassification::Invalid(VectorFormatError::MissingValueArray)
         );
         expect_eq!(
@@ -234,7 +237,7 @@ mod tests {
             (VECTOR_MAP_VALUE_KEY.to_string(), Value::array(vec![])),
         ]);
         expect_eq!(
-            classify_vector_map(&empty),
+            MapValue::from(empty).classify_vector(),
             VectorClassification::Invalid(VectorFormatError::EmptyVector)
         );
         expect_eq!(
@@ -253,7 +256,7 @@ mod tests {
             ),
         ]);
         expect_eq!(
-            classify_vector_map(&too_many),
+            MapValue::from(too_many).classify_vector(),
             VectorClassification::Invalid(VectorFormatError::TooManyDimensions)
         );
         expect_eq!(
@@ -272,7 +275,7 @@ mod tests {
             ),
         ]);
         expect_eq!(
-            classify_vector_map(&non_double),
+            MapValue::from(non_double).classify_vector(),
             VectorClassification::Invalid(VectorFormatError::NonDoubleElement)
         );
         expect_eq!(
@@ -291,7 +294,7 @@ mod tests {
             ),
         ]);
         expect_eq!(
-            classify_vector_map(&nan_elem),
+            MapValue::from(nan_elem).classify_vector(),
             VectorClassification::Invalid(VectorFormatError::NanElement)
         );
         expect_eq!(

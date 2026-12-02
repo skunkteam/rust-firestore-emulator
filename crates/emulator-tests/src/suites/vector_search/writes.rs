@@ -1,27 +1,71 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    task::{Context, Poll},
+};
 
+use bytes::Bytes;
 use googleapis::{
     VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY, fields,
-    google::firestore::v1::{Value, Write, value::ValueType},
+    google::{
+        firestore::v1::{
+            CommitRequest, RunQueryRequest, Value, Write,
+            firestore_client::FirestoreClient,
+            structured_query::{
+                CollectionSelector, FieldReference, find_nearest::DistanceMeasure as ProtoMeasure,
+            },
+        },
+        protobuf::Int32Value,
+    },
     val,
 };
 use googletest::prelude::*;
+use http::Uri;
+use prost::{
+    Message as _,
+    encoding::{WireType, encode_key, encode_varint, int32, string},
+};
 use tonic::Code;
+use tower::Service;
 
 use crate::harness::{
     builders::{
-        WriteBatchSpec, doc_mask, tf_append_missing, tf_increment, tf_remove_all,
+        WriteBatchSpec, doc_mask, doc_path, tf_append_missing, tf_increment, tf_remove_all,
         tf_server_timestamp, vec_val,
     },
-    env::TestEnv,
+    env::{DATABASE_ROOT, DOCUMENTS_ROOT, TestEnv},
     matchers::{assert_doc_wire_eq, assert_status_code},
+    stream::collect_run_query,
 };
 
 fn raw_map(fields: HashMap<String, Value>) -> Value {
-    Value {
-        value_type: Some(ValueType::MapValue(
-            googleapis::google::firestore::v1::MapValue { fields },
-        )),
+    Value::map(fields)
+}
+
+#[derive(Clone)]
+struct InjectRawBody<S> {
+    inner:  S,
+    chunks: Vec<Bytes>,
+}
+
+impl<S> Service<http::Request<tonic::body::Body>> for InjectRawBody<S>
+where
+    S: Service<http::Request<tonic::body::Body>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+        let (parts, _body) = req.into_parts();
+        let body = tonic::body::Body::new(axum::body::Body::from_stream(tokio_stream::iter(
+            self.chunks.clone().into_iter().map(Ok::<_, Infallible>),
+        )));
+        self.inner.call(http::Request::from_parts(parts, body))
     }
 }
 
@@ -63,10 +107,9 @@ async fn write_mask_and_transform_validation_across_create_update_batch_write_an
     );
 
     let fetched = db.get("valid/v1").await.unwrap();
-    let special_coords: Vec<f64> = fetched.fields["special"]
-        .iter_vector_f64()
-        .expect("valid vector")
-        .collect();
+    let special_coords = fetched.fields["special"]
+        .as_vector_f64()
+        .expect("valid vector");
     expect_eq!(special_coords[0].to_bits(), (-0.0_f64).to_bits());
     expect_eq!(special_coords[1], f64::NEG_INFINITY);
     expect_eq!(special_coords[2], f64::INFINITY);
@@ -345,4 +388,194 @@ async fn write_mask_and_transform_validation_across_create_update_batch_write_an
         .await,
         Code::Unimplemented,
     );
+}
+
+#[gtest]
+#[tokio::test]
+async fn chunked_grpc_order2_commit_and_run_query_preserve_1536d_vectors_and_neg_zero() {
+    fn encode_len_delimited(tag: u32, payload: &[u8], buf: &mut Vec<u8>) {
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(payload.len() as u64, buf);
+        buf.extend_from_slice(payload);
+    }
+
+    fn encode_map_entry_bytes(tag: u32, key: &str, value_bytes: &[u8], buf: &mut Vec<u8>) {
+        let key_str = key.to_string();
+        let entry_len = string::encoded_len(1, &key_str)
+            + prost::encoding::key_len(2)
+            + prost::encoding::encoded_len_varint(value_bytes.len() as u64)
+            + value_bytes.len();
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(entry_len as u64, buf);
+        string::encode(1, &key_str, buf);
+        encode_len_delimited(2, value_bytes, buf);
+    }
+
+    fn encode_order2_vector_value(coords: &[f64]) -> Vec<u8> {
+        let mut map_bytes = Vec::new();
+        let array_val = Value::array(coords.iter().copied().map(Value::double).collect());
+        encode_map_entry_bytes(
+            1,
+            VECTOR_MAP_VALUE_KEY,
+            &array_val.encode_to_vec(),
+            &mut map_bytes,
+        );
+        encode_map_entry_bytes(
+            1,
+            VECTOR_MAP_TYPE_KEY,
+            &Value::string(VECTOR_MAP_TYPE_SENTINEL).encode_to_vec(),
+            &mut map_bytes,
+        );
+        let value_pos = map_bytes
+            .windows(VECTOR_MAP_VALUE_KEY.len())
+            .position(|w| w == VECTOR_MAP_VALUE_KEY.as_bytes())
+            .expect("value key in Order-2 map");
+        let type_pos = map_bytes
+            .windows(VECTOR_MAP_TYPE_KEY.len())
+            .position(|w| w == VECTOR_MAP_TYPE_KEY.as_bytes())
+            .expect("__type__ key in Order-2 map");
+        assert!(
+            value_pos < type_pos,
+            "expected Order-2 payload (value before __type__)"
+        );
+        assert!(
+            map_bytes.len() > 16 * 1024,
+            "1,536D vector must exceed 16 KiB frame size"
+        );
+
+        let mut value_bytes = Vec::new();
+        encode_len_delimited(6, &map_bytes, &mut value_bytes);
+        value_bytes
+    }
+
+    fn grpc_frame_chunks(proto_payload: &[u8], max_chunk_bytes: usize) -> Vec<Bytes> {
+        let mut frame = Vec::with_capacity(5 + proto_payload.len());
+        frame.push(0u8);
+        frame.extend_from_slice(&(proto_payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(proto_payload);
+
+        let chunks: Vec<Bytes> = frame
+            .chunks(max_chunk_bytes)
+            .map(Bytes::copy_from_slice)
+            .collect();
+        assert!(chunks.len() >= 2, "expected multi-chunk split");
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 16 * 1024));
+        chunks
+    }
+
+    let mut db = TestEnv::new().build_db();
+    let coords: Vec<f64> = (0..1536)
+        .map(|i| if i == 0 { -0.0 } else { (i as f64) * 0.25 })
+        .collect();
+    let other_coords = vec![1.0_f64; 1536];
+    db.put(
+        "order2/d2",
+        fields!({ "emb": vec_val(other_coords.clone()), "tag": "second" }),
+    )
+    .await
+    .unwrap();
+
+    let order2_vec_bytes = encode_order2_vector_value(&coords);
+
+    // 1. Unary `Commit` with Order-2 1,536D vector split across `<= 16 KiB` chunks.
+    let mut doc_bytes = Vec::new();
+    string::encode(1, &doc_path("order2/d1"), &mut doc_bytes);
+    encode_map_entry_bytes(2, "emb", &order2_vec_bytes, &mut doc_bytes);
+    encode_map_entry_bytes(
+        2,
+        "tag",
+        &Value::string("first").encode_to_vec(),
+        &mut doc_bytes,
+    );
+
+    let mut write_bytes = Vec::new();
+    encode_len_delimited(1, &doc_bytes, &mut write_bytes);
+
+    let mut commit_req_bytes = Vec::new();
+    string::encode(1, &DATABASE_ROOT.to_string(), &mut commit_req_bytes);
+    encode_len_delimited(2, &write_bytes, &mut commit_req_bytes);
+
+    let commit_svc = InjectRawBody {
+        inner:  emulator_grpc::service(db.project()),
+        chunks: grpc_frame_chunks(&commit_req_bytes, 8 * 1024),
+    };
+    let mut commit_client =
+        FirestoreClient::with_origin(commit_svc, Uri::from_static("http://localhost"));
+    let commit_resp = commit_client
+        .commit(CommitRequest::default())
+        .await
+        .expect("chunked Order-2 Commit succeeds")
+        .into_inner();
+    expect_eq!(commit_resp.write_results.len(), 1);
+
+    let fetched = db
+        .get("order2/d1")
+        .await
+        .expect("get Order-2 committed doc");
+    let expected_d1_fields = fields!({ "emb": vec_val(coords.clone()), "tag": "first" });
+    assert_doc_wire_eq(&fetched, "order2/d1", &expected_d1_fields);
+    let got_coords = fetched.fields["emb"]
+        .as_vector_f64()
+        .expect("compacted vector");
+    expect_eq!(got_coords.len(), 1536);
+    expect_eq!(got_coords[0].to_bits(), (-0.0_f64).to_bits());
+
+    // 2. `RunQuery` with Order-2 1,536D query vector split across `<= 16 KiB` chunks.
+    let mut fn_bytes = Vec::new();
+    encode_len_delimited(
+        1,
+        &FieldReference {
+            field_path: "emb".to_string(),
+        }
+        .encode_to_vec(),
+        &mut fn_bytes,
+    );
+    encode_len_delimited(2, &order2_vec_bytes, &mut fn_bytes);
+    int32::encode(3, &(ProtoMeasure::Euclidean as i32), &mut fn_bytes);
+    encode_len_delimited(4, &Int32Value { value: 2 }.encode_to_vec(), &mut fn_bytes);
+    string::encode(5, &"dist".to_string(), &mut fn_bytes);
+
+    let mut sq_bytes = Vec::new();
+    encode_len_delimited(
+        2,
+        &CollectionSelector {
+            collection_id:   "order2".to_string(),
+            all_descendants: false,
+        }
+        .encode_to_vec(),
+        &mut sq_bytes,
+    );
+    encode_len_delimited(9, &fn_bytes, &mut sq_bytes);
+
+    let mut run_query_bytes = Vec::new();
+    string::encode(1, &DOCUMENTS_ROOT.to_string(), &mut run_query_bytes);
+    encode_len_delimited(2, &sq_bytes, &mut run_query_bytes);
+
+    let query_svc = InjectRawBody {
+        inner:  emulator_grpc::service(db.project()),
+        chunks: grpc_frame_chunks(&run_query_bytes, 8 * 1024),
+    };
+    let mut query_client =
+        FirestoreClient::with_origin(query_svc, Uri::from_static("http://localhost"));
+    let query_stream = query_client
+        .run_query(RunQueryRequest::default())
+        .await
+        .expect("chunked Order-2 RunQuery succeeds")
+        .into_inner();
+    let output = collect_run_query(query_stream)
+        .await
+        .expect("collect RunQuery stream");
+    expect_eq!(output.documents.len(), 2);
+    expect_eq!(output.documents[0].name, doc_path("order2/d1"));
+    expect_eq!(output.documents[0].fields["dist"].as_double(), Some(0.0));
+    let ret_coords = output.documents[0].fields["emb"]
+        .as_vector_f64()
+        .expect("returned vector compacted");
+    expect_eq!(ret_coords[0].to_bits(), (-0.0_f64).to_bits());
+    assert_doc_wire_eq(
+        &output.documents[0],
+        "order2/d1",
+        &fields!({ "emb": vec_val(coords), "tag": "first", "dist": 0.0_f64 }),
+    );
+    expect_eq!(output.documents[1].name, doc_path("order2/d2"));
 }

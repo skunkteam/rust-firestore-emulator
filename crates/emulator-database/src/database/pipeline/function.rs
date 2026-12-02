@@ -256,10 +256,10 @@ fn eval_vector_distance(
         return Ok(Some(Value::null()));
     }
     let a_vals = a
-        .iter_vector_f64()
+        .as_vector_f64()
         .ok_or_else(|| expected_vector_error(fn_name, &a))?;
     let b_vals = b
-        .iter_vector_f64()
+        .as_vector_f64()
         .ok_or_else(|| expected_vector_error(fn_name, &b))?;
     if a_vals.len() != b_vals.len() {
         return Err(GenericDatabaseError::invalid_argument(format!(
@@ -278,10 +278,11 @@ fn eval_vector_length(args: &[Value], name: &str, doc: &Document) -> Result<Opti
     if v.is_null() {
         return Ok(Some(Value::null()));
     }
-    let vals = v
-        .as_vector_values()
+    let len = v
+        .as_vector_f64()
+        .map(<[f64]>::len)
         .ok_or_else(|| expected_vector_error(name, &v))?;
-    Ok(Some(Value::integer(vals.len() as i64)))
+    Ok(Some(Value::integer(len as i64)))
 }
 
 fn eval_not(args: &[Value], name: &str, doc: &Document) -> Result<Option<Value>> {

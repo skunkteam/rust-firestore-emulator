@@ -25,6 +25,23 @@ fn strip_partial_eq_derives(path: &Path, replacements: &[(&str, &str)]) {
     fs::write(path, contents).unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
 }
 
+/// Asserts that `prost-build` omitted `MapValue` (replaced via `.extern_path`) and re-exports
+/// `crate::map_value::MapValue` so `google::firestore::v1::MapValue` and glob imports stay intact.
+fn reexport_extern_map_value(path: &Path) {
+    let mut contents = fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    assert!(
+        !contents.contains("pub struct MapValue"),
+        "expected prost-build to omit `pub struct MapValue` in {} via .extern_path",
+        path.display()
+    );
+    if !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    contents.push_str("pub use crate::map_value::MapValue;\n");
+    fs::write(path, contents).unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
+}
+
 fn main() {
     let serde_camel_default = "#[derive(serde::Serialize, \
                                serde::Deserialize)]\n#[serde(rename_all = \"camelCase\", default)]";
@@ -36,17 +53,15 @@ fn main() {
         .include_file("googleapis.rs")
         .compile_well_known_types(true)
         .bytes("bytes_value")
+        .extern_path(
+            ".google.firestore.v1.MapValue",
+            "crate::map_value::MapValue",
+        )
         .type_attribute(".google.protobuf.Timestamp", "#[derive(PartialOrd, Ord)]")
         .type_attribute(".google.firestore.v1.ArrayValue", serde_camel_default)
         .field_attribute(
             ".google.firestore.v1.ArrayValue.values",
             deserialize_null_default,
-        )
-        .type_attribute(".google.firestore.v1.MapValue", serde_camel_default)
-        .field_attribute(
-            ".google.firestore.v1.MapValue.fields",
-            "#[serde(serialize_with = \"crate::ser::serialize_sorted_map\", deserialize_with = \
-             \"crate::ser::deserialize_null_default\")]",
         )
         .type_attribute(".google.firestore.v1.Document", serde_camel_default)
         .field_attribute(
@@ -142,8 +157,9 @@ fn main() {
         .unwrap();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let v1_path = out_dir.join("google.firestore.v1.rs");
     strip_partial_eq_derives(
-        &out_dir.join("google.firestore.v1.rs"),
+        &v1_path,
         &[
             (
                 "#[derive(Clone, PartialEq, ::prost::Message)]\npub struct Value",
@@ -155,6 +171,7 @@ fn main() {
             ),
         ],
     );
+    reexport_extern_map_value(&v1_path);
     strip_partial_eq_derives(
         &out_dir.join("google.r#type.rs"),
         &[(

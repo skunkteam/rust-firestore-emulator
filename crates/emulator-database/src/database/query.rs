@@ -8,7 +8,7 @@ use std::{
 };
 
 use googleapis::{
-    VectorClassification, VectorFormatError, classify_vector_map,
+    VectorClassification, VectorFormatError,
     google::{
         firestore::v1::{
             Cursor, Document, StructuredQuery, Value,
@@ -473,7 +473,7 @@ fn validate_query_operand_value(value: &Value, enterprise_edition: bool) -> Resu
         ) => Err(GenericDatabaseError::invalid_argument(
             "Value type is not supported in StructuredQuery operands.",
         )),
-        Some(ValueType::MapValue(map)) => match classify_vector_map(&map.fields) {
+        Some(ValueType::MapValue(map)) => match map.classify_vector() {
             VectorClassification::Valid(_) => Ok(()),
             VectorClassification::Invalid(VectorFormatError::NanElement) if !enterprise_edition => {
                 Ok(())
@@ -481,8 +481,8 @@ fn validate_query_operand_value(value: &Value, enterprise_edition: bool) -> Resu
             VectorClassification::Invalid(err) => Err(GenericDatabaseError::invalid_argument(
                 err.as_error_message(),
             )),
-            VectorClassification::NotVectorMap => {
-                for v in map.fields.values() {
+            VectorClassification::NotVectorMap(fields) => {
+                for v in fields.values() {
                     validate_query_operand_value(v, enterprise_edition)?;
                 }
                 Ok(())
@@ -1301,22 +1301,26 @@ impl Query {
         let Some(coords) = spec
             .vector_field
             .get_value(fields)
-            .and_then(|v| v.iter_vector_f64())
+            .and_then(Value::as_vector_f64)
         else {
             return Ok(None);
         };
         if coords.len() != spec.query_vector.len() {
             return Ok(None);
         }
-        if !self.enterprise_edition && coords.clone().any(|x| !x.is_finite()) {
-            return Ok(None);
-        }
-        let dist = vector::compute_query_distance(
-            spec.distance_measure,
-            self.enterprise_edition,
-            spec.query_vector.iter().copied(),
-            coords,
-        )?;
+        let dist = if self.enterprise_edition {
+            vector::compute_distance(spec.distance_measure, &spec.query_vector, coords)?
+        } else {
+            let Some(dist) = vector::compute_standard_candidate_distance(
+                spec.distance_measure,
+                &spec.query_vector,
+                coords,
+            )?
+            else {
+                return Ok(None);
+            };
+            dist
+        };
         if let Some(threshold) = spec.distance_threshold {
             if !spec.distance_measure.passes_threshold(dist, threshold) {
                 return Ok(None);

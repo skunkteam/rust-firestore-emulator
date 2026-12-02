@@ -683,9 +683,15 @@ fn apply_transform(
             field_path.set_value(fields, new_value.clone());
             new_value
         }
-        ValidatedTransformOp::Increment(value) => field_path
-            .transform_value(fields, |cur| cur.unwrap_or_else(Value::null) + value)
-            .clone(),
+        ValidatedTransformOp::Increment(value) => {
+            let mut out = Value::null();
+            field_path.transform_value(fields, |cur| {
+                let next = cur.unwrap_or_else(Value::null) + value;
+                out = next.clone();
+                next
+            });
+            out
+        }
         ValidatedTransformOp::Maximum => unimplemented!("TransformType::Maximum"),
         ValidatedTransformOp::Minimum => unimplemented!("TransformType::Minimum"),
         ValidatedTransformOp::AppendMissingElements(elements) => {
