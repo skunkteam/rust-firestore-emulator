@@ -402,6 +402,88 @@ fn vector_map_and_document_serialize_keys_deterministically_and_preserve_neg_zer
 }
 
 #[gtest]
+fn map_value_protojson_empty_vectors_unknown_keys_and_malformed_vectors() {
+    use crate::vector_ext::{
+        VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY, VectorClassification,
+        VectorFormatError,
+    };
+
+    // Empty MapValue emits {"fields":{}}
+    expect_eq!(
+        serde_json::to_string(&MapValue::default()).unwrap(),
+        r#"{"fields":{}}"#
+    );
+
+    // Unknown outer keys on MapValue are tolerated, while duplicate "fields" keys fail
+    let with_unknown: MapValue =
+        serde_json::from_str(r#"{"fields":{"a":{"integerValue":"1"}},"unknownOuter":123}"#)
+            .unwrap();
+    expect_eq!(
+        with_unknown.as_fields().unwrap().get("a"),
+        Some(&Value::integer(1))
+    );
+    expect_that!(
+        serde_json::from_str::<MapValue>(r#"{"fields":{},"fields":{}}"#),
+        err(anything())
+    );
+
+    // Valid Vector streams "__type__" before "value" with exact -0.0 and Infinity formatting
+    let vec_val = Value::vector([-0.0, 2.5, f64::INFINITY, f64::NEG_INFINITY]);
+    let vec_json = serde_json::to_string(&vec_val).unwrap();
+    expect_eq!(
+        vec_json,
+        r#"{"mapValue":{"fields":{"__type__":{"stringValue":"__vector__"},"value":{"arrayValue":{"values":[{"doubleValue":-0.0},{"doubleValue":2.5},{"doubleValue":"Infinity"},{"doubleValue":"-Infinity"}]}}}}}"#
+    );
+
+    // Both Order-1 and Order-2 JSON vector inputs deserialize into compacted Vector
+    let order1_json = serde_json::to_string(&vec_val).unwrap();
+    let order2_json = r#"{"mapValue":{"fields":{"value":{"arrayValue":{"values":[{"doubleValue":-0.0},{"doubleValue":2.5},{"doubleValue":"Infinity"},{"doubleValue":"-Infinity"}]}},"__type__":{"stringValue":"__vector__"}}}}"#;
+    for raw in [&order1_json, order2_json] {
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        expect_true!(parsed.is_vector());
+        expect_true!(parsed.storage_eq(&vec_val));
+    }
+
+    // Malformed JSON vector maps stay in Fields without panicking or compacting
+    let malformed_cases = [
+        (
+            r#"{"fields":{"__type__":{"stringValue":"__vector__"}}}"#,
+            VectorFormatError::MissingValueArray,
+        ),
+        (
+            r#"{"fields":{"__type__":{"stringValue":"__vector__"},"value":{"arrayValue":{"values":[]}}}}"#,
+            VectorFormatError::EmptyVector,
+        ),
+        (
+            r#"{"fields":{"__type__":{"stringValue":"__vector__"},"value":{"arrayValue":{"values":[{"integerValue":"1"}]}}}}"#,
+            VectorFormatError::NonDoubleElement,
+        ),
+        (
+            r#"{"fields":{"__type__":{"stringValue":"__vector__"},"value":{"arrayValue":{"values":[{"doubleValue":"NaN"}]}}}}"#,
+            VectorFormatError::NanElement,
+        ),
+        (
+            r#"{"fields":{"__type__":{"stringValue":"__vector__"},"value":{"arrayValue":{"values":[{"doubleValue":1.0}]}},"extra":{"booleanValue":true}}}"#,
+            VectorFormatError::ExtraneousEntries,
+        ),
+    ];
+    for (raw, expected_err) in malformed_cases {
+        let parsed: MapValue = serde_json::from_str(raw).unwrap();
+        expect_false!(parsed.is_vector());
+        expect_that!(parsed.as_fields(), some(anything()));
+        expect_eq!(
+            parsed.classify_vector(),
+            VectorClassification::Invalid(expected_err)
+        );
+    }
+
+    // Keep sentinel constants exercised in ser::tests
+    expect_eq!(VECTOR_MAP_TYPE_KEY, "__type__");
+    expect_eq!(VECTOR_MAP_TYPE_SENTINEL, "__vector__");
+    expect_eq!(VECTOR_MAP_VALUE_KEY, "value");
+}
+
+#[gtest]
 fn timestamp_offset_bounds_and_rfc3339_conformance() {
     // Offset-shifted boundary timestamps crossing 0001..=9999 UTC must error without panicking.
     for oob in [
@@ -687,7 +769,8 @@ fn protojson_null_as_default_and_string_int_normalization() {
         serde_json::from_value(json!({ "pageSize": "25" })).unwrap();
     expect_eq!(lci_str.page_size, 25);
 
-    // All 10 build.rs derived structs accept explicit JSON null on non-Option fields
+    // All 9 build.rs derived structs (plus manual MapValue) accept explicit JSON null on non-Option
+    // fields
     let arr: ArrayValue = serde_json::from_value(json!({ "values": null })).unwrap();
     expect_eq!(arr, ArrayValue::default());
 

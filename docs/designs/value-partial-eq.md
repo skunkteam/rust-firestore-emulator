@@ -6,6 +6,9 @@
 
 --------------------------------------------------------------------------------
 
+> [!NOTE]
+> Superseded in part by [`compact-vector-memory.md`](./compact-vector-memory.md) (PR 1): replaces `prost`-derived `MapValue` with encapsulated `MapValue` storing valid vectors as `Arc<[f64]>`, using `O(1)` rank lookup via `value_type_rank`, `Arc::ptr_eq` fast paths, and `MapValue::storage_eq` instead of raw `a.fields` access, `classify_vector_map`, and `classify_value_type_rank`.
+
 ## Overview
 
 In the Firestore emulator, [`googleapis::google::firestore::v1::Value`](../../crates/googleapis/src/value_ext.rs) is the central data representation for document fields, query filters, cursors, field transforms, and pipeline expressions. Prior to this change, `Value` inherited a structural `#[derive(PartialEq)]` implementation from `prost-build` while implementing `Eq`, `PartialOrd`, and `Ord` manually in [`crates/googleapis/src/value_ext.rs`](../../crates/googleapis/src/value_ext.rs) according to Firestore's cross-type comparison rules.

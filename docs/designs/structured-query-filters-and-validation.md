@@ -6,6 +6,9 @@
 
 ---
 
+> [!NOTE]
+> Superseded in part by [`compact-vector-memory.md`](./compact-vector-memory.md) (PR 1): moves query vector extraction and operand classification onto `MapValue::as_vector_arc()` and `MapValue::classify_vector()` instead of `googleapis::classify_vector_map`.
+
 ## Overview
 
 `rust-firestore-emulator` emulates Google Cloud Firestore in memory across six Rust workspace crates under `crates/*`—touching runtime crates ([emulator-database](../../crates/emulator-database/Cargo.toml) and [emulator-http](../../crates/emulator-http/Cargo.toml)) alongside `googleapis`, `emulator-grpc`, `emulator-tracing`, and verification crate [emulator-tests](../../crates/emulator-tests/Cargo.toml)—paired with a zero-build browser Web UI ([ui/README.md](../../ui/README.md)) and a `@google-cloud/firestore` conformance suite ([test-suite/README.md](../../test-suite/README.md)) verified against live Cloud Firestore (`firestore-test-406503`). In production, Cloud Firestore offers **Standard Edition** (index-backed `StructuredQuery` execution with pessimistic concurrency by default) and **Enterprise Edition** (`StructuredQuery` plus index-free multi-stage `ExecutePipeline`, supporting optimistic and pessimistic concurrency).

@@ -40,15 +40,7 @@ macro_rules! val {
         }
     };
     ({$($entries:tt)*}) => {
-        $crate::google::firestore::v1::Value {
-            value_type: ::core::option::Option::Some(
-                $crate::google::firestore::v1::value::ValueType::MapValue(
-                    $crate::google::firestore::v1::MapValue {
-                        fields: $crate::fields!({ $($entries)* }),
-                    },
-                ),
-            ),
-        }
+        $crate::google::firestore::v1::Value::map($crate::fields!({ $($entries)* }))
     };
     ($val:expr) => {
         $crate::google::firestore::v1::Value::from($val)
@@ -288,6 +280,11 @@ mod tests {
             "projects/p/databases/(default)/documents/users/alice"
         );
         expect_true!(d_named.fields["name"].storage_eq(&Value::string("Alice")));
+
+        let vec_literal = val!({ "__type__": "__vector__", "value": [1.0, 2.0] });
+        expect_true!(vec_literal.is_vector());
+        expect_eq!(vec_literal.as_vector_f64(), Some(&[1.0, 2.0][..]));
+        expect_that!(vec_literal.as_map(), none());
     }
 
     #[cfg(feature = "client")]

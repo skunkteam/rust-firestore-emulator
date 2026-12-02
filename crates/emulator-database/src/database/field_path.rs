@@ -154,53 +154,77 @@ impl FieldPath {
     /// value was absent or not an object.
     pub fn delete_value(&self, fields: &mut HashMap<String, Value>) -> Option<Value> {
         match &self.0[..] {
-            [] => unreachable!(),
+            [] => unreachable!("FieldPath always has at least one segment"),
             [key] => fields.remove(key),
-            [first, path @ .., last] => path
-                .iter()
-                .try_fold(fields.get_mut(first)?, |prev, key| {
-                    prev.as_map_mut()?.get_mut(key)
-                })?
-                .as_map_mut()?
-                .remove(last),
+            segments => delete_value_segments(fields, segments),
         }
     }
 
     /// Walk the path as represented by this [`FieldPath`] into the given object and transform the
-    /// value that is found at the end of the path (if any) using the given function. Returns a
-    /// reference to the transformed value.
-    pub fn transform_value<'a>(
+    /// value that is found at the end of the path (if any) using the given function.
+    pub fn transform_value(
         &self,
-        fields: &'a mut HashMap<String, Value>,
+        fields: &mut HashMap<String, Value>,
         transform: impl FnOnce(Option<Value>) -> Value,
-    ) -> &'a Value {
-        let Ok(value) =
+    ) {
+        let Ok(()) =
             self.try_transform_value(fields, |val| Ok(transform(val)) as Result<_, Infallible>);
-        value
     }
 
-    pub fn try_transform_value<'a, E>(
+    pub fn try_transform_value<E>(
         &self,
-        fields: &'a mut HashMap<String, Value>,
+        fields: &mut HashMap<String, Value>,
         transform: impl FnOnce(Option<Value>) -> Result<Value, E>,
-    ) -> Result<&'a Value, E> {
-        {
-            let fields: &'a mut HashMap<String, Value> = fields;
-            let (last, path) = self.0.split_last().unwrap();
-            let fields = path.iter().fold(fields, |parent, key| {
-                parent
-                    .entry(key.to_string())
-                    .and_modify(|cur| {
-                        if cur.as_map().is_none() {
-                            *cur = Value::map(Default::default())
-                        }
-                    })
-                    .or_insert_with(|| Value::map(Default::default()))
-                    .as_map_mut()
-                    .unwrap()
-            });
+    ) -> Result<(), E> {
+        match &self.0[..] {
+            [] => unreachable!("FieldPath always has at least one segment"),
+            [key] => {
+                let new_value = transform(fields.remove(key))?;
+                fields.insert(key.clone(), new_value);
+                Ok(())
+            }
+            segments => try_transform_segments(fields, segments, transform),
+        }
+    }
+}
+
+fn delete_value_segments(
+    fields: &mut HashMap<String, Value>,
+    segments: &[String],
+) -> Option<Value> {
+    match segments {
+        [] => unreachable!("FieldPath always has at least one segment"),
+        [last] => fields.remove(last),
+        [head, tail @ ..] => fields
+            .get_mut(head)?
+            .with_map_mut(|nested| delete_value_segments(nested, tail))?,
+    }
+}
+
+fn try_transform_segments<E>(
+    fields: &mut HashMap<String, Value>,
+    segments: &[String],
+    transform: impl FnOnce(Option<Value>) -> Result<Value, E>,
+) -> Result<(), E> {
+    match segments {
+        [] => unreachable!("FieldPath always has at least one segment"),
+        [last] => {
             let new_value = transform(fields.remove(last))?;
-            Ok(fields.entry(last.to_string()).or_insert(new_value))
+            fields.insert(last.clone(), new_value);
+            Ok(())
+        }
+        [head, tail @ ..] => {
+            let child = fields
+                .entry(head.clone())
+                .and_modify(|cur| {
+                    if cur.as_map().is_none() {
+                        *cur = Value::map(Default::default());
+                    }
+                })
+                .or_insert_with(|| Value::map(Default::default()));
+            child
+                .with_map_mut(|nested| try_transform_segments(nested, tail, transform))
+                .expect("non-map values were just replaced with an empty map")
         }
     }
 }
@@ -517,6 +541,31 @@ mod tests {
             some(eq(&Value::vector([1.0, 2.0])))
         );
 
+        // Transforming a child path on a Vector replaces it with an empty map before inserting.
+        assert_eq!(
+            nested_subpath.try_transform_value(
+                &mut fields,
+                |prev| -> std::result::Result<_, Infallible> {
+                    assert!(prev.is_none());
+                    Ok(Value::string("via_try"))
+                }
+            ),
+            Ok(())
+        );
+        assert_that!(
+            emb_path.get_value(&fields),
+            some(eq(&Value::map(HashMap::from([(
+                "nested".to_string(),
+                Value::string("via_try")
+            )]))))
+        );
+
+        // Restoring the Vector and overwriting via set_value on a subpath also replaces atomically.
+        emb_path.set_value(&mut fields, Value::vector([3.0, 4.0]));
+        assert_that!(
+            emb_path.get_value(&fields),
+            some(eq(&Value::vector([3.0, 4.0])))
+        );
         nested_subpath.set_value(&mut fields, Value::string("replaced"));
         assert_that!(
             emb_path.get_value(&fields),
@@ -525,6 +574,109 @@ mod tests {
                 Value::string("replaced")
             )]))))
         );
+
+        // Top-level delete removes and returns the Vector atomically.
+        emb_path.set_value(&mut fields, Value::vector([5.0, 6.0]));
+        assert_that!(
+            emb_path.delete_value(&mut fields),
+            some(eq(&Value::vector([5.0, 6.0])))
+        );
+        assert_that!(emb_path.get_value(&fields), none());
+    }
+
+    #[gtest]
+    fn field_path_mutations_recompact_valid_vectors_including_on_early_err() {
+        use googleapis::{VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY};
+
+        // 1. Deleting `"extra"` from an ExtraneousEntries map re-compacts it into a Vector.
+        let mut fields = HashMap::from([(
+            "outer".to_string(),
+            Value::map(HashMap::from([(
+                "emb".to_string(),
+                Value::map(HashMap::from([
+                    (
+                        VECTOR_MAP_TYPE_KEY.to_string(),
+                        Value::string(VECTOR_MAP_TYPE_SENTINEL),
+                    ),
+                    (
+                        VECTOR_MAP_VALUE_KEY.to_string(),
+                        Value::array(vec![Value::double(1.0), Value::double(-0.0)]),
+                    ),
+                    ("extra".to_string(), Value::integer(7)),
+                ])),
+            )])),
+        )]);
+        assert!(!fields["outer"].as_map().unwrap()["emb"].is_vector());
+
+        let extra_path: FieldPath = "outer.emb.extra".parse().unwrap();
+        assert_that!(
+            extra_path.delete_value(&mut fields),
+            some(eq(&Value::integer(7)))
+        );
+
+        let emb = &fields["outer"].as_map().unwrap()["emb"];
+        assert!(emb.is_vector());
+        let coords = emb.as_vector_f64().unwrap();
+        assert_eq!(coords.len(), 2);
+        assert_eq!(coords[0], 1.0);
+        assert_eq!(coords[1].to_bits(), (-0.0_f64).to_bits());
+
+        // 2. Transforming `"value"` on a malformed NonDoubleElement vector into valid doubles
+        //    re-compacts it into a Vector.
+        let mut malformed_fields = HashMap::from([(
+            "emb".to_string(),
+            Value::map(HashMap::from([
+                (
+                    VECTOR_MAP_TYPE_KEY.to_string(),
+                    Value::string(VECTOR_MAP_TYPE_SENTINEL),
+                ),
+                (
+                    VECTOR_MAP_VALUE_KEY.to_string(),
+                    Value::array(vec![Value::integer(1)]),
+                ),
+            ])),
+        )]);
+        assert!(!malformed_fields["emb"].is_vector());
+        let value_path: FieldPath = "emb.value".parse().unwrap();
+        value_path.transform_value(&mut malformed_fields, |_| {
+            Value::array(vec![Value::double(2.5), Value::double(3.5)])
+        });
+        assert!(malformed_fields["emb"].is_vector());
+        assert_eq!(
+            malformed_fields["emb"].as_vector_f64(),
+            Some(&[2.5, 3.5][..])
+        );
+
+        // 3. Early `Err` in `try_transform_value` still triggers `CompactOnDrop` across ancestor
+        //    maps when `"extra"` was already removed before the closure fails.
+        let mut err_fields = HashMap::from([(
+            "outer".to_string(),
+            Value::map(HashMap::from([(
+                "emb".to_string(),
+                Value::map(HashMap::from([
+                    (
+                        VECTOR_MAP_TYPE_KEY.to_string(),
+                        Value::string(VECTOR_MAP_TYPE_SENTINEL),
+                    ),
+                    (
+                        VECTOR_MAP_VALUE_KEY.to_string(),
+                        Value::array(vec![Value::double(9.0)]),
+                    ),
+                    ("extra".to_string(), Value::integer(1)),
+                ])),
+            )])),
+        )]);
+        let res = extra_path.try_transform_value(&mut err_fields, |prev| {
+            assert_eq!(prev, Some(Value::integer(1)));
+            Err::<Value, _>("abort")
+        });
+        assert_eq!(res, Err("abort"));
+
+        let outer_map = err_fields["outer"]
+            .as_map()
+            .expect("ancestor outer map remains Fields");
+        assert!(outer_map["emb"].is_vector());
+        assert_eq!(outer_map["emb"].as_vector_f64(), Some(&[9.0][..]));
     }
 
     #[gtest]

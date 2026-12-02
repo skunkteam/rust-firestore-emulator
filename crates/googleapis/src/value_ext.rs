@@ -1,17 +1,14 @@
-use std::{cmp, collections::HashMap, iter::Sum, ops::Add};
+use std::{cmp, collections::HashMap, iter::Sum, ops::Add, sync::Arc};
 
 use bytes::Bytes;
 use itertools::Itertools;
 
-use crate::{
-    google::{
-        firestore::v1::{
-            ArrayValue, Function, MapValue, Pipeline, Value, pipeline::Stage, value::ValueType,
-        },
-        protobuf::Timestamp,
-        r#type::LatLng,
+use crate::google::{
+    firestore::v1::{
+        ArrayValue, Function, MapValue, Pipeline, Value, pipeline::Stage, value::ValueType,
     },
-    vector_ext::{VectorClassification, classify_vector_map},
+    protobuf::Timestamp,
+    r#type::LatLng,
 };
 
 impl Value {
@@ -29,7 +26,7 @@ impl Value {
 
     pub fn map(fields: HashMap<String, Self>) -> Self {
         Self {
-            value_type: Some(ValueType::MapValue(MapValue { fields })),
+            value_type: Some(ValueType::MapValue(MapValue::from(fields))),
         }
     }
 
@@ -97,21 +94,18 @@ impl Value {
     }
 
     pub fn as_map(&self) -> Option<&HashMap<String, Self>> {
-        if self.is_vector() {
-            return None;
-        }
         match self.value_type.as_ref() {
-            Some(ValueType::MapValue(MapValue { fields })) => Some(fields),
+            Some(ValueType::MapValue(map)) => map.as_fields(),
             _ => None,
         }
     }
 
-    pub fn as_map_mut(&mut self) -> Option<&mut HashMap<String, Self>> {
-        if self.is_vector() {
-            return None;
-        }
+    pub fn with_map_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut HashMap<String, Self>) -> R,
+    ) -> Option<R> {
         match self.value_type.as_mut() {
-            Some(ValueType::MapValue(MapValue { fields })) => Some(fields),
+            Some(ValueType::MapValue(map)) => map.with_fields_mut(f),
             _ => None,
         }
     }
@@ -235,9 +229,7 @@ impl Value {
                 a.values.len() == b.values.len()
                     && a.values.iter().zip(&b.values).all(|(x, y)| x.storage_eq(y))
             }
-            (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) => {
-                Self::fields_storage_eq(&a.fields, &b.fields)
-            }
+            (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) => a.storage_eq(b),
             (Some(ValueType::FieldReferenceValue(a)), Some(ValueType::FieldReferenceValue(b))) => {
                 a == b
             }
@@ -275,35 +267,34 @@ impl Value {
     }
 }
 
-fn classify_value_type_rank(vt: Option<&ValueType>) -> (u8, Option<&[Value]>) {
+fn value_type_rank(vt: Option<&ValueType>) -> u8 {
     // See: https://firebase.google.com/docs/firestore/manage-data/data-types#value_type_ordering
     match vt {
-        None => (0, None),
-        Some(ValueType::NullValue(_)) => (1, None),
-        Some(ValueType::BooleanValue(_)) => (2, None),
-        Some(ValueType::DoubleValue(value)) if value.is_nan() => (3, None),
-        Some(ValueType::IntegerValue(_)) => (4, None),
-        Some(ValueType::DoubleValue(_)) => (4, None),
-        Some(ValueType::TimestampValue(_)) => (5, None),
-        Some(ValueType::StringValue(_)) => (6, None),
-        Some(ValueType::BytesValue(_)) => (7, None),
-        Some(ValueType::ReferenceValue(_)) => (8, None),
-        Some(ValueType::GeoPointValue(_)) => (9, None),
-        Some(ValueType::ArrayValue(_)) => (10, None),
-        Some(ValueType::MapValue(map)) => match classify_vector_map(&map.fields) {
-            VectorClassification::Valid(values) => (11, Some(values)),
-            VectorClassification::NotVectorMap | VectorClassification::Invalid(_) => (12, None),
-        },
+        None => 0,
+        Some(ValueType::NullValue(_)) => 1,
+        Some(ValueType::BooleanValue(_)) => 2,
+        Some(ValueType::DoubleValue(value)) if value.is_nan() => 3,
+        Some(ValueType::IntegerValue(_)) => 4,
+        Some(ValueType::DoubleValue(_)) => 4,
+        Some(ValueType::TimestampValue(_)) => 5,
+        Some(ValueType::StringValue(_)) => 6,
+        Some(ValueType::BytesValue(_)) => 7,
+        Some(ValueType::ReferenceValue(_)) => 8,
+        Some(ValueType::GeoPointValue(_)) => 9,
+        Some(ValueType::ArrayValue(_)) => 10,
+        Some(ValueType::MapValue(map)) => {
+            if map.is_vector() {
+                11
+            } else {
+                12
+            }
+        }
         // The following are not allowed to be used when writing documents.
-        Some(ValueType::FieldReferenceValue(_)) => (u8::MAX - 3, None),
-        Some(ValueType::VariableReferenceValue(_)) => (u8::MAX - 2, None),
-        Some(ValueType::FunctionValue(_)) => (u8::MAX - 1, None),
-        Some(ValueType::PipelineValue(_)) => (u8::MAX, None),
+        Some(ValueType::FieldReferenceValue(_)) => u8::MAX - 3,
+        Some(ValueType::VariableReferenceValue(_)) => u8::MAX - 2,
+        Some(ValueType::FunctionValue(_)) => u8::MAX - 1,
+        Some(ValueType::PipelineValue(_)) => u8::MAX,
     }
-}
-
-fn value_type_rank(vt: Option<&ValueType>) -> u8 {
-    classify_value_type_rank(vt).0
 }
 
 /// Datastore allowed numeric IDs where Firestore only allows strings.
@@ -380,8 +371,8 @@ fn cmp_i64_f64(i: i64, d: f64) -> cmp::Ordering {
 }
 
 fn cmp_value_type(a: &ValueType, b: &ValueType) -> cmp::Ordering {
-    let (rank_a, vec_a) = classify_value_type_rank(Some(a));
-    let (rank_b, vec_b) = classify_value_type_rank(Some(b));
+    let rank_a = value_type_rank(Some(a));
+    let rank_b = value_type_rank(Some(b));
     rank_a.cmp(&rank_b).then_with(|| {
         // See: https://cloud.google.com/firestore/docs/concepts/data-types#data_types
         match (a, b) {
@@ -401,11 +392,31 @@ fn cmp_value_type(a: &ValueType, b: &ValueType) -> cmp::Ordering {
             }
             (ValueType::GeoPointValue(a), ValueType::GeoPointValue(b)) => a.cmp(b),
             (ValueType::ArrayValue(a), ValueType::ArrayValue(b)) => a.values.cmp(&b.values),
-            (ValueType::MapValue(a), ValueType::MapValue(b)) => match (vec_a, vec_b) {
-                (Some(va), Some(vb)) => va.len().cmp(&vb.len()).then_with(|| va.cmp(vb)),
-                (None, None) => a.fields.iter().sorted().cmp(b.fields.iter().sorted()),
-                _ => unreachable!("logic error in Ord implementation of Value"),
-            },
+            (ValueType::MapValue(a), ValueType::MapValue(b)) => {
+                match (a.as_vector_arc(), b.as_vector_arc()) {
+                    (Some(va), Some(vb)) => {
+                        if Arc::ptr_eq(va, vb) {
+                            cmp::Ordering::Equal
+                        } else {
+                            va.len().cmp(&vb.len()).then_with(|| {
+                                for (&x, &y) in va.iter().zip(vb.iter()) {
+                                    let ord = cmp_f64(x, y);
+                                    if ord != cmp::Ordering::Equal {
+                                        return ord;
+                                    }
+                                }
+                                cmp::Ordering::Equal
+                            })
+                        }
+                    }
+                    (None, None) => {
+                        let fa = a.as_fields().expect("non-vector MapValue must hold Fields");
+                        let fb = b.as_fields().expect("non-vector MapValue must hold Fields");
+                        fa.iter().sorted().cmp(fb.iter().sorted())
+                    }
+                    _ => unreachable!("logic error in Ord implementation of Value"),
+                }
+            }
             (ValueType::FieldReferenceValue(a), ValueType::FieldReferenceValue(b)) => a.cmp(b),
             (ValueType::VariableReferenceValue(a), ValueType::VariableReferenceValue(b)) => {
                 a.cmp(b)
@@ -422,20 +433,7 @@ fn cmp_value_type(a: &ValueType, b: &ValueType) -> cmp::Ordering {
 impl PartialEq for ValueType {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (ValueType::MapValue(a), ValueType::MapValue(b)) => {
-                match (
-                    classify_vector_map(&a.fields),
-                    classify_vector_map(&b.fields),
-                ) {
-                    (VectorClassification::Valid(va), VectorClassification::Valid(vb)) => {
-                        va.len() == vb.len() && va == vb
-                    }
-                    (VectorClassification::Valid(_), _) | (_, VectorClassification::Valid(_)) => {
-                        false
-                    }
-                    _ => a.fields.len() == b.fields.len() && a.fields == b.fields,
-                }
-            }
+            (ValueType::MapValue(a), ValueType::MapValue(b)) => a == b,
             (ValueType::ArrayValue(a), ValueType::ArrayValue(b)) => a.values == b.values,
             (ValueType::StringValue(a), ValueType::StringValue(b)) => a == b,
             (ValueType::BytesValue(a), ValueType::BytesValue(b)) => a == b,
@@ -749,7 +747,7 @@ impl<T: Into<Value>> From<Option<T>> for Value {
 
 #[cfg(test)]
 mod tests {
-    use std::{cmp::Ordering, collections::HashMap};
+    use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
     use googletest::prelude::*;
     use itertools::Itertools;
@@ -1077,7 +1075,7 @@ mod tests {
         expect_that!(empty.as_function_value(), none());
         expect_that!(empty.as_reference(), none());
         expect_that!(empty.as_map(), none());
-        expect_that!(empty.as_map_mut(), none());
+        expect_that!(empty.with_map_mut(|_| {}), none());
         expect_that!(empty.as_string(), none());
         expect_that!(empty.as_array(), none());
         expect_that!(empty.as_boolean(), none());
@@ -1109,12 +1107,12 @@ mod tests {
         let mut vec_val = Value::vector([1.0, 2.0]);
         expect_true!(vec_val.is_vector());
         expect_that!(vec_val.as_map(), none());
-        expect_that!(vec_val.as_map_mut(), none());
+        expect_that!(vec_val.with_map_mut(|_| {}), none());
 
         let mut regular_map = Value::map(HashMap::from([("a".to_string(), Value::integer(1))]));
         expect_false!(regular_map.is_vector());
         expect_that!(regular_map.as_map(), some(anything()));
-        expect_that!(regular_map.as_map_mut(), some(anything()));
+        expect_that!(regular_map.with_map_mut(|m| m.len()), some(eq(1)));
 
         let mut malformed_vec = Value::map(HashMap::from([
             (
@@ -1128,23 +1126,44 @@ mod tests {
         ]));
         expect_false!(malformed_vec.is_vector());
         expect_that!(malformed_vec.as_map(), some(anything()));
-        expect_that!(malformed_vec.as_map_mut(), some(anything()));
+        expect_that!(
+            malformed_vec.with_map_mut(|fields| {
+                fields.insert(
+                    VECTOR_MAP_VALUE_KEY.to_string(),
+                    Value::array(vec![Value::double(1.0)]),
+                );
+            }),
+            some(anything())
+        );
+        expect_true!(malformed_vec.is_vector());
     }
 
     #[gtest]
     fn vector_extraction_and_ordering() {
         let v1 = Value::vector([1.0, 2.0, 3.0]);
         expect_true!(v1.is_vector());
-        expect_eq!(v1.as_vector_values().map(<[Value]>::len), Some(3));
-        expect_eq!(
-            v1.iter_vector_f64().map(Iterator::collect::<Vec<_>>),
-            Some(vec![1.0, 2.0, 3.0])
-        );
+        expect_eq!(v1.as_vector_f64(), Some(&[1.0, 2.0, 3.0][..]));
+
+        let v1_clone = v1.clone();
+        if let (Some(ValueType::MapValue(m1)), Some(ValueType::MapValue(m2))) =
+            (v1.value_type.as_ref(), v1_clone.value_type.as_ref())
+        {
+            expect_true!(Arc::ptr_eq(
+                m1.as_vector_arc().unwrap(),
+                m2.as_vector_arc().unwrap()
+            ));
+        } else {
+            panic!("expected MapValue");
+        }
+        expect_eq!(v1, v1_clone);
+        expect_eq!(v1.cmp(&v1_clone), Ordering::Equal);
+        expect_true!(v1.storage_eq(&v1_clone));
 
         let neg_zero = Value::vector([-0.0, 2.0]);
         let pos_zero = Value::vector([0.0, 2.0]);
         expect_eq!(neg_zero, pos_zero);
         expect_eq!(neg_zero.cmp(&pos_zero), Ordering::Equal);
+        expect_false!(neg_zero.storage_eq(&pos_zero));
 
         // Array < Vector < Map, and vectors sort by dimension length before elements.
         let arr = Value::array(vec![Value::double(999.0)]);

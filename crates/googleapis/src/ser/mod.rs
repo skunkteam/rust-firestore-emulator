@@ -10,30 +10,34 @@ use prost::bytes::Bytes;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
-    ser::SerializeMap,
+    ser::{SerializeMap, SerializeSeq, SerializeStruct},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::google::{
-    firestore::v1::{
-        AggregationResult, ArrayValue, Cursor, Document, ExplainOptions, ListCollectionIdsRequest,
-        MapValue, Precondition, RequestOptions, RunAggregationQueryRequest,
-        RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse, StructuredAggregationQuery,
-        StructuredQuery, TransactionOptions, Value, list_collection_ids_request, precondition,
-        run_aggregation_query_request, run_query_request, run_query_response,
-        structured_aggregation_query::{
-            self, Aggregation,
-            aggregation::{Avg, Count, Operator, Sum},
+use crate::{
+    google::{
+        firestore::v1::{
+            AggregationResult, ArrayValue, Cursor, Document, ExplainOptions,
+            ListCollectionIdsRequest, MapValue, Precondition, RequestOptions,
+            RunAggregationQueryRequest, RunAggregationQueryResponse, RunQueryRequest,
+            RunQueryResponse, StructuredAggregationQuery, StructuredQuery, TransactionOptions,
+            Value, list_collection_ids_request, precondition, run_aggregation_query_request,
+            run_query_request, run_query_response,
+            structured_aggregation_query::{
+                self, Aggregation,
+                aggregation::{Avg, Count, Operator, Sum},
+            },
+            structured_query::{
+                self, CollectionSelector, CompositeFilter, Direction, FieldFilter, FieldReference,
+                Filter, Order, Projection, UnaryFilter, composite_filter, field_filter, filter,
+                unary_filter,
+            },
+            value::ValueType,
         },
-        structured_query::{
-            self, CollectionSelector, CompositeFilter, Direction, FieldFilter, FieldReference,
-            Filter, Order, Projection, UnaryFilter, composite_filter, field_filter, filter,
-            unary_filter,
-        },
-        value::ValueType,
+        protobuf::{Int32Value, Int64Value, Timestamp},
+        r#type::LatLng,
     },
-    protobuf::{Int32Value, Int64Value, Timestamp},
-    r#type::LatLng,
+    vector_ext::{VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY},
 };
 
 pub(crate) fn deserialize_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -343,6 +347,104 @@ impl<'de> Deserialize<'de> for LatLng {
             latitude,
             longitude,
         })
+    }
+}
+
+impl Serialize for MapValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct SortedFields<'a>(&'a HashMap<String, Value>);
+
+        impl Serialize for SortedFields<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serialize_sorted_map(self.0, serializer)
+            }
+        }
+
+        struct VectorFields<'a>(&'a [f64]);
+
+        impl Serialize for VectorFields<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(VECTOR_MAP_TYPE_KEY, &VectorTypeValue)?;
+                map.serialize_entry(VECTOR_MAP_VALUE_KEY, &VectorArrayValueOuter(self.0))?;
+                map.end()
+            }
+        }
+
+        struct VectorTypeValue;
+
+        impl Serialize for VectorTypeValue {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("stringValue", VECTOR_MAP_TYPE_SENTINEL)?;
+                map.end()
+            }
+        }
+
+        struct VectorArrayValueOuter<'a>(&'a [f64]);
+
+        impl Serialize for VectorArrayValueOuter<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("arrayValue", &VectorArrayValueInner(self.0))?;
+                map.end()
+            }
+        }
+
+        struct VectorArrayValueInner<'a>(&'a [f64]);
+
+        impl Serialize for VectorArrayValueInner<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut s = serializer.serialize_struct("ArrayValue", 1)?;
+                s.serialize_field("values", &VectorCoordSeq(self.0))?;
+                s.end()
+            }
+        }
+
+        struct VectorCoordSeq<'a>(&'a [f64]);
+
+        impl Serialize for VectorCoordSeq<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for &coord in self.0 {
+                    seq.serialize_element(&VectorDoubleValue(coord))?;
+                }
+                seq.end()
+            }
+        }
+
+        struct VectorDoubleValue(f64);
+
+        impl Serialize for VectorDoubleValue {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("doubleValue", &ProtoDoubleRef(self.0))?;
+                map.end()
+            }
+        }
+
+        let mut s = serializer.serialize_struct("MapValue", 1)?;
+        if let Some(fields) = self.as_fields() {
+            s.serialize_field("fields", &SortedFields(fields))?;
+        } else if let Some(coords) = self.as_vector_arc() {
+            s.serialize_field("fields", &VectorFields(coords))?;
+        } else {
+            unreachable!("MapValue must hold either Fields or Vector");
+        }
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for MapValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
+        struct MapValueDe {
+            #[serde(deserialize_with = "deserialize_null_default")]
+            fields: HashMap<String, Value>,
+        }
+        let helper = MapValueDe::deserialize(deserializer)?;
+        Ok(MapValue::from(helper.fields))
     }
 }
 

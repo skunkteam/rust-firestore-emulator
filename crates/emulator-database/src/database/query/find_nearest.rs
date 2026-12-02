@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, sync::Arc};
 
 use googleapis::{
     MAX_VECTOR_DIMENSIONS, VectorFormatError, google::firestore::v1::structured_query,
@@ -16,7 +16,7 @@ use crate::{
 #[derive(Clone)]
 pub struct FindNearest {
     pub vector_field: FieldPath,
-    pub query_vector: Vec<f64>,
+    pub query_vector: Arc<[f64]>,
     pub distance_measure: DistanceMeasure,
     pub limit: usize,
     pub distance_result_field: Option<FieldPath>,
@@ -41,13 +41,13 @@ impl fmt::Debug for FindNearest {
 impl FindNearest {
     pub fn new(
         vector_field: FieldPath,
-        query_vector: Vec<f64>,
+        query_vector: impl Into<Arc<[f64]>>,
         distance_measure: DistanceMeasure,
         limit: usize,
     ) -> Self {
         Self {
             vector_field,
-            query_vector,
+            query_vector: query_vector.into(),
             distance_measure,
             limit,
             distance_result_field: None,

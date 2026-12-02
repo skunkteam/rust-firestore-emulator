@@ -279,7 +279,7 @@ async fn query_builder_find_nearest_validates_and_executes() -> Result<()> {
         QueryBuilder::from_collection(col_ref.clone())
             .find_nearest(FindNearest::new(
                 "emb".parse()?,
-                vec![],
+                Vec::<f64>::new(),
                 DistanceMeasure::Euclidean,
                 2,
             ))
@@ -2197,5 +2197,163 @@ fn require_existing_fields_filters_missing_fields_and_preserves_explicit_nulls_i
     assert!(q.matches_prefilters(&has_both_null));
     assert!(!q.matches_prefilters(&missing_b));
     assert!(!q.matches_prefilters(&non_map_nested));
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn standard_find_nearest_handles_non_finite_zero_norm_and_arc_sharing() -> Result<()> {
+    use googleapis::google::{
+        firestore::v1::{
+            StructuredQuery,
+            structured_query::{
+                self, FieldReference as ProtoFieldRef,
+                find_nearest::DistanceMeasure as ProtoMeasure,
+            },
+            value::ValueType,
+        },
+        protobuf::Int32Value,
+    };
+
+    let database = fresh_database()?;
+    let col = "fn-std-edge";
+    let col_ref = CollectionRef::new(database.name.clone(), col);
+
+    // 1. Standard Edition omits `[0.0, f64::INFINITY]` and `[f64::INFINITY, 1.0]` without returning
+    //    InvalidArgument.
+    insert_docs(&database, col, ["inf", "inf_same", "ok"], |id| match id {
+        "inf" => [("emb", Value::vector([0.0, f64::INFINITY]))],
+        "inf_same" => [("emb", Value::vector([f64::INFINITY, 1.0]))],
+        _ => [("emb", Value::vector([1.0, 0.0]))],
+    })?;
+
+    let mut cos_q = QueryBuilder::from_collection(col_ref.clone())
+        .find_nearest(FindNearest::new(
+            "emb".parse()?,
+            vec![1.0, 0.0],
+            DistanceMeasure::Cosine,
+            5,
+        ))
+        .build()?;
+    let (_, matches) = assert_ready_ok!(spawn(cos_q.once(&database)).poll_until_idle());
+    assert_eq!(
+        matches
+            .iter()
+            .map(|m| m.version.name.document_id.as_str())
+            .collect_vec(),
+        vec!["document-ok"]
+    );
+
+    // Standard Euclidean and DotProduct with `+Infinity` query omit non-finite candidates
+    // (including `inf_same` which would produce `NaN` in Euclidean if not skipped).
+    let mut euc_inf_q = QueryBuilder::from_collection(col_ref.clone())
+        .find_nearest(
+            FindNearest::new(
+                "emb".parse()?,
+                vec![f64::INFINITY, 1.0],
+                DistanceMeasure::Euclidean,
+                5,
+            )
+            .distance_threshold(f64::INFINITY),
+        )
+        .build()?;
+    let (_, euc_m) = assert_ready_ok!(spawn(euc_inf_q.once(&database)).poll_until_idle());
+    assert_eq!(
+        euc_m
+            .iter()
+            .map(|item| item.version.name.document_id.as_str())
+            .collect_vec(),
+        vec!["document-ok"]
+    );
+
+    let mut dot_inf_q = QueryBuilder::from_collection(col_ref.clone())
+        .find_nearest(FindNearest::new(
+            "emb".parse()?,
+            vec![f64::INFINITY, 1.0],
+            DistanceMeasure::DotProduct,
+            5,
+        ))
+        .build()?;
+    let (_, dot_m) = assert_ready_ok!(spawn(dot_inf_q.once(&database)).poll_until_idle());
+    assert_eq!(
+        dot_m
+            .iter()
+            .map(|item| item.version.name.document_id.as_str())
+            .collect_vec(),
+        vec!["document-ok"]
+    );
+
+    // 2. Standard Cosine rejects `[0.0, 0.0]` and underflowing `[1e-200, 0.0]` candidates with
+    //    FailedPrecondition.
+    for (sub_col, bad_vec) in [
+        ("fn-std-zero", [0.0, 0.0]),
+        ("fn-std-underflow", [1e-200, 0.0]),
+    ] {
+        insert_docs(&database, sub_col, ["bad"], |_| {
+            [("emb", Value::vector(bad_vec))]
+        })?;
+        let mut q =
+            QueryBuilder::from_collection(CollectionRef::new(database.name.clone(), sub_col))
+                .find_nearest(FindNearest::new(
+                    "emb".parse()?,
+                    vec![1.0, 0.0],
+                    DistanceMeasure::Cosine,
+                    5,
+                ))
+                .build()?;
+        let res = assert_ready!(spawn(q.once(&database)).poll_until_idle());
+        assert_that!(
+            res,
+            err(eq(&GenericDatabaseError::failed_precondition(
+                "Cannot compute cosine distance against a vector with a magnitude of zero."
+            )))
+        );
+    }
+
+    // 3. Query::clone shares `FindNearest.query_vector` via `Arc::ptr_eq`, and
+    //    `Query::from_structured` shares the decoded query vector's `Arc`.
+    let cloned_cos = cos_q.clone();
+    assert!(Arc::ptr_eq(
+        &cos_q.find_nearest.as_ref().unwrap().query_vector,
+        &cloned_cos.find_nearest.as_ref().unwrap().query_vector
+    ));
+
+    let query_vec_val = Value::vector([1.0, 2.0, 3.0]);
+    let Some(ValueType::MapValue(map)) = query_vec_val.value_type.as_ref() else {
+        panic!("expected MapValue");
+    };
+    let expected_arc = Arc::clone(map.as_vector_arc().unwrap());
+    let structured_q = Query::from_structured(
+        database.name.clone().into(),
+        StructuredQuery {
+            from: vec![CollectionSelector {
+                collection_id:   col.to_string(),
+                all_descendants: false,
+            }],
+            find_nearest: Some(structured_query::FindNearest {
+                vector_field: Some(ProtoFieldRef {
+                    field_path: "emb".to_string(),
+                }),
+                query_vector: Some(query_vec_val),
+                distance_measure: ProtoMeasure::Cosine as i32,
+                limit: Some(Int32Value { value: 3 }),
+                distance_result_field: String::new(),
+                distance_threshold: None,
+            }),
+            ..Default::default()
+        },
+        ReadConsistency::Default,
+        false,
+    )?;
+    let structured_clone = structured_q.clone();
+    assert!(Arc::ptr_eq(
+        &expected_arc,
+        &structured_q.find_nearest.as_ref().unwrap().query_vector
+    ));
+    assert!(Arc::ptr_eq(
+        &structured_q.find_nearest.as_ref().unwrap().query_vector,
+        &structured_clone.find_nearest.as_ref().unwrap().query_vector
+    ));
+
     Ok(())
 }

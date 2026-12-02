@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use googleapis::{
-    MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS, VectorClassification, classify_vector_map,
+    MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS, VectorClassification,
     google::{
         firestore::v1::{
             DocumentMask, Precondition, Value, Write,
@@ -208,12 +208,12 @@ pub(crate) fn validate_writable_value(value: &Value, in_array: bool) -> Result<(
             }
             Ok(())
         }
-        Some(ValueType::MapValue(map)) => match classify_vector_map(&map.fields) {
+        Some(ValueType::MapValue(map)) => match map.classify_vector() {
             VectorClassification::Valid(_) => Ok(()),
             VectorClassification::Invalid(err) => Err(GenericDatabaseError::invalid_argument(
                 err.as_error_message(),
             )),
-            VectorClassification::NotVectorMap => validate_writable_fields(&map.fields),
+            VectorClassification::NotVectorMap(fields) => validate_writable_fields(fields),
         },
         Some(ValueType::GeoPointValue(geo)) => validate_geo_point(geo),
         Some(ValueType::TimestampValue(ts)) => validate_timestamp(ts),

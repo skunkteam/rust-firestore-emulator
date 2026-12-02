@@ -1055,3 +1055,192 @@ mod proptests {
         }
     }
 }
+
+#[test]
+fn order1_vector_snapshot_export_is_deterministic_and_roundtrips() {
+    let root = RootRef::try_new("proj-vec", "(default)").unwrap();
+    let settings = DatabaseSettings::for_edition(DatabaseEdition::Standard);
+
+    let vec_1d = vec![42.5_f64];
+    let vec_1536d: Vec<f64> = (0..1536).map(|i| (i as f64) * 0.25).collect();
+    let vec_special = vec![-0.0_f64, f64::NEG_INFINITY, f64::INFINITY];
+
+    let doc_1d = DocumentRef::new(CollectionRef::new(root.clone(), "vecs"), "d_1d");
+    let doc_1536d = DocumentRef::new(CollectionRef::new(root.clone(), "vecs"), "d_1536d");
+    let doc_special = DocumentRef::new(CollectionRef::new(root.clone(), "vecs"), "d_special");
+
+    let f_1d = HashMap::from([("emb".to_string(), Value::vector(vec_1d.clone()))]);
+    let f_1536d = HashMap::from([("emb".to_string(), Value::vector(vec_1536d.clone()))]);
+    let f_special = HashMap::from([("emb".to_string(), Value::vector(vec_special.clone()))]);
+
+    let docs = [
+        (&doc_1d, &f_1d),
+        (&doc_1536d, &f_1536d),
+        (&doc_special, &f_special),
+    ];
+
+    // Repeated exports produce byte-for-byte identical snapshots and pass write_frame_raw's
+    // `actual_len == payload_len` check.
+    let encoded_a = encode_single_db_bytes(&root, settings, &docs);
+    let encoded_b = encode_single_db_bytes(&root, settings, &docs);
+    assert_eq!(encoded_a, encoded_b);
+
+    // Verify per-document canonical Order-1 framing (`"__type__"` precedes `"value"` and frame
+    // payload length matches DocumentRecord::encoded_len).
+    let mut enc = SnapshotEncoder::new(Timestamp {
+        seconds: 1_700_000_000,
+        nanos:   123_456_789,
+    });
+    enc.start_database(&root, settings).unwrap();
+    for (doc_ref, fields) in docs {
+        let offset = enc.out_buf.len();
+        enc.write_document(doc_ref, fields).unwrap();
+        let frame = &enc.out_buf[offset..];
+        assert_eq!(frame[0], TAG_DOCUMENT_RECORD);
+        let payload_len = u32::from_le_bytes(frame[1..5].try_into().unwrap()) as usize;
+        let payload = &frame[5..];
+        assert_eq!(payload_len, payload.len());
+        let expected_record = DocumentRecord {
+            document_path: format!("vecs/{}", doc_ref.document_id),
+            fields: (*fields).clone(),
+        }
+        .encode_to_vec();
+        assert_eq!(payload, expected_record.as_slice());
+        let type_pos = payload
+            .windows(b"__type__".len())
+            .position(|w| w == b"__type__")
+            .expect("vector __type__ key in Order-1 payload");
+        let val_pos = payload
+            .windows(b"value".len())
+            .position(|w| w == b"value")
+            .expect("vector value key in Order-1 payload");
+        assert!(
+            type_pos < val_pos,
+            "expected Order-1 (__type__ before value)"
+        );
+    }
+
+    for chunk_size in [1, 7, 16 * 1024, 64 * 1024, encoded_a.len()] {
+        let decoded = decode_bytes(&encoded_a, chunk_size).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].document_count, 3);
+        let col = &decoded[0].collections[&DefaultAtom::from("vecs")];
+
+        for (id, expected_fields, expected_coords) in [
+            ("d_1d", &f_1d, &vec_1d),
+            ("d_1536d", &f_1536d, &vec_1536d),
+            ("d_special", &f_special, &vec_special),
+        ] {
+            let (_, got) = &col[&DefaultAtom::from(id)];
+            assert!(Value::fields_storage_eq(got, expected_fields));
+            let got_vec = &got["emb"];
+            assert!(got_vec.is_vector());
+            let coords = got_vec.as_vector_f64().unwrap();
+            assert_eq!(coords.len(), expected_coords.len());
+            for (g, e) in coords.iter().zip(expected_coords.iter()) {
+                assert_eq!(g.to_bits(), e.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_order2_vector_snapshot_frame_decodes_and_compacts() {
+    use prost::encoding::{WireType, encode_key, encode_varint, string};
+
+    fn encode_len_delimited(tag: u32, payload: &[u8], buf: &mut Vec<u8>) {
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(payload.len() as u64, buf);
+        buf.extend_from_slice(payload);
+    }
+
+    fn encode_map_entry_bytes(tag: u32, key: &str, value_bytes: &[u8], buf: &mut Vec<u8>) {
+        let key_str = key.to_string();
+        let entry_len = string::encoded_len(1, &key_str)
+            + prost::encoding::key_len(2)
+            + prost::encoding::encoded_len_varint(value_bytes.len() as u64)
+            + value_bytes.len();
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(entry_len as u64, buf);
+        string::encode(1, &key_str, buf);
+        encode_len_delimited(2, value_bytes, buf);
+    }
+
+    fn encode_legacy_order2_doc(doc_path: &str, field_name: &str, coords: &[f64]) -> Vec<u8> {
+        let mut map_bytes = Vec::new();
+        let arr_val = Value::array(coords.iter().copied().map(Value::double).collect());
+        encode_map_entry_bytes(1, "value", &arr_val.encode_to_vec(), &mut map_bytes);
+        encode_map_entry_bytes(
+            1,
+            "__type__",
+            &Value::string("__vector__").encode_to_vec(),
+            &mut map_bytes,
+        );
+        // Check hand-encoded bytes genuinely put "value" before "__type__".
+        let val_pos = map_bytes
+            .windows(b"value".len())
+            .position(|w| w == b"value")
+            .unwrap();
+        let type_pos = map_bytes
+            .windows(b"__type__".len())
+            .position(|w| w == b"__type__")
+            .unwrap();
+        assert!(val_pos < type_pos);
+
+        let mut val_bytes = Vec::new();
+        encode_len_delimited(6, &map_bytes, &mut val_bytes);
+
+        let mut doc_bytes = Vec::new();
+        string::encode(1, &doc_path.to_string(), &mut doc_bytes);
+        encode_map_entry_bytes(2, field_name, &val_bytes, &mut doc_bytes);
+        doc_bytes
+    }
+
+    let root = RootRef::try_new("proj-legacy", "(default)").unwrap();
+    let special_coords = vec![-0.0_f64, f64::NEG_INFINITY, f64::INFINITY];
+    let large_coords: Vec<f64> = (0..1536)
+        .map(|i| if i == 0 { -0.0 } else { (i as f64) * 0.5 })
+        .collect();
+
+    let header = SnapshotHeader::default().encode_to_vec();
+    let db_start = DatabaseStart {
+        project_id: root.project_id.to_string(),
+        database_id: root.database_id.to_string(),
+        database_edition: DatabaseEditionWire::Standard as i32,
+        concurrency_mode: ConcurrencyModeWire::Pessimistic as i32,
+    }
+    .encode_to_vec();
+    let doc_special = encode_legacy_order2_doc("vecs/legacy_special", "emb", &special_coords);
+    let doc_large = encode_legacy_order2_doc("vecs/legacy_large", "emb", &large_coords);
+    let eos = EndOfSnapshot {
+        total_databases: 1,
+        total_documents: 2,
+    }
+    .encode_to_vec();
+
+    let raw_snapshot = build_with_frames(&[
+        (TAG_SNAPSHOT_HEADER, &header),
+        (TAG_DATABASE_START, &db_start),
+        (TAG_DOCUMENT_RECORD, &doc_special),
+        (TAG_DOCUMENT_RECORD, &doc_large),
+        (TAG_END_OF_SNAPSHOT, &eos),
+    ]);
+
+    let expected_special = HashMap::from([("emb".to_string(), Value::vector(special_coords))]);
+    let expected_large = HashMap::from([("emb".to_string(), Value::vector(large_coords))]);
+
+    for chunk_size in [1, 7, 16 * 1024, raw_snapshot.len()] {
+        let decoded = decode_bytes(&raw_snapshot, chunk_size).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].document_count, 2);
+        let col = &decoded[0].collections[&DefaultAtom::from("vecs")];
+
+        let (_, got_special) = &col[&DefaultAtom::from("legacy_special")];
+        assert!(got_special["emb"].is_vector());
+        assert!(Value::fields_storage_eq(got_special, &expected_special));
+
+        let (_, got_large) = &col[&DefaultAtom::from("legacy_large")];
+        assert!(got_large["emb"].is_vector());
+        assert!(Value::fields_storage_eq(got_large, &expected_large));
+    }
+}
