@@ -5,7 +5,7 @@ use prost::{
     bytes::{Buf, BufMut},
     encoding::{
         DecodeContext, WireType, check_wire_type, encode_key, encode_varint, encoded_len_varint,
-        hash_map, message, skip_field, string,
+        hash_map, key_len, message, skip_field, string,
     },
 };
 
@@ -17,20 +17,21 @@ use crate::{
     },
 };
 
-/// Canonical Order-1 encoded Entry 1: `"__type__"` -> `Value { string_value: "__vector__" }`.
-///
-/// Layout (27 bytes):
-/// - `0x0A, 0x19`: outer `MapValue.fields` (tag 1, length-delimited, 25 bytes)
-/// - `0x0A, 0x08, "__type__"`: `MapEntry.key` (tag 1, 8 bytes)
-/// - `0x12, 0x0D`: `MapEntry.value` (tag 2, 13 bytes)
-/// - `0x8A, 0x01, 0x0A, "__vector__"`: `Value.string_value` (tag 17, 10 bytes)
-const VECTOR_TYPE_ENTRY: [u8; 27] = [
-    0x0A, 0x19, 0x0A, 0x08, b'_', b'_', b't', b'y', b'p', b'e', b'_', b'_', 0x12, 0x0D, 0x8A, 0x01,
-    0x0A, b'_', b'_', b'v', b'e', b'c', b't', b'o', b'r', b'_', b'_',
-];
+// Field numbers from `google/firestore/v1/document.proto`.
+const MAP_VALUE_FIELDS_TAG: u32 = 1;
+const MAP_ENTRY_KEY_TAG: u32 = 1;
+const MAP_ENTRY_VALUE_TAG: u32 = 2;
+const VALUE_DOUBLE_TAG: u32 = 3;
+const VALUE_ARRAY_TAG: u32 = 9;
+const VALUE_STRING_TAG: u32 = 17;
+const ARRAY_VALUE_VALUES_TAG: u32 = 1;
 
-/// Encoded `MapEntry.key` field for `"value"` (7 bytes): tag 1, length 5, `"value"`.
-const VECTOR_VALUE_KEY_FIELD: [u8; 7] = [0x0A, 0x05, b'v', b'a', b'l', b'u', b'e'];
+/// Fixed 3-byte prefix for each `ArrayValue.values` double element (`Value { double_value }`).
+const ARRAY_DOUBLE_ELEMENT_PREFIX: [u8; 3] = [
+    ((ARRAY_VALUE_VALUES_TAG << 3) | WireType::LengthDelimited as u32) as u8,
+    (1 + mem::size_of::<f64>()) as u8,
+    ((VALUE_DOUBLE_TAG << 3) | WireType::SixtyFourBit as u32) as u8,
+];
 
 /// Encapsulated Firestore `google.firestore.v1.MapValue` storing valid `VectorValue`s as a
 /// shared `Arc<[f64]>` while preserving regular and malformed maps inline.
@@ -94,20 +95,17 @@ impl MapValue {
         let map = Self {
             inner: MapValueInner::Fields(Self::build_vector_fields(values)),
         };
-        #[cfg(debug_assertions)]
-        debug_assert!(map.check_invariants());
+        map.debug_assert_invariants();
         map
     }
 
     pub fn is_vector(&self) -> bool {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
         matches!(self.inner, MapValueInner::Vector(_))
     }
 
     pub fn as_fields(&self) -> Option<&HashMap<String, Value>> {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
         match &self.inner {
             MapValueInner::Fields(fields) => Some(fields),
             MapValueInner::Vector(_) => None,
@@ -115,8 +113,7 @@ impl MapValue {
     }
 
     pub fn as_vector_arc(&self) -> Option<&Arc<[f64]>> {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
         match &self.inner {
             MapValueInner::Vector(coords) => Some(coords),
             MapValueInner::Fields(_) => None,
@@ -124,8 +121,7 @@ impl MapValue {
     }
 
     pub fn classify_vector(&self) -> VectorClassification<'_> {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
         match &self.inner {
             MapValueInner::Vector(coords) => VectorClassification::Valid(coords),
             MapValueInner::Fields(fields) => match classify_vector_map(fields) {
@@ -142,8 +138,7 @@ impl MapValue {
         &mut self,
         f: impl FnOnce(&mut HashMap<String, Value>) -> R,
     ) -> Option<R> {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
         match &self.inner {
             MapValueInner::Vector(_) => None,
             MapValueInner::Fields(_) => {
@@ -157,11 +152,8 @@ impl MapValue {
     }
 
     pub(crate) fn storage_eq(&self, other: &Self) -> bool {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.check_invariants());
-            debug_assert!(other.check_invariants());
-        }
+        self.debug_assert_invariants();
+        other.debug_assert_invariants();
         match (&self.inner, &other.inner) {
             (MapValueInner::Vector(a), MapValueInner::Vector(b)) => {
                 Arc::ptr_eq(a, b)
@@ -204,8 +196,7 @@ impl MapValue {
             })
             .collect();
         self.inner = MapValueInner::Vector(coords);
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
     }
 
     fn decompact_to_fields(&mut self) {
@@ -214,6 +205,12 @@ impl MapValue {
         };
         let values = coords.iter().copied().map(Value::double).collect();
         self.inner = MapValueInner::Fields(Self::build_vector_fields(values));
+    }
+
+    #[inline(always)]
+    fn debug_assert_invariants(&self) {
+        #[cfg(debug_assertions)]
+        debug_assert!(self.check_invariants());
     }
 
     #[cfg(debug_assertions)]
@@ -252,8 +249,7 @@ impl MapValue {
                 match entry.into_vector_or_entry() {
                     Ok(coords) => {
                         self.inner = MapValueInner::Vector(Arc::from(coords));
-                        #[cfg(debug_assertions)]
-                        debug_assert!(self.check_invariants());
+                        self.debug_assert_invariants();
                     }
                     Err((key, val)) => {
                         let MapValueInner::Fields(fields) = &mut self.inner else {
@@ -293,11 +289,8 @@ impl fmt::Debug for MapValue {
 
 impl PartialEq for MapValue {
     fn eq(&self, other: &Self) -> bool {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.check_invariants());
-            debug_assert!(other.check_invariants());
-        }
+        self.debug_assert_invariants();
+        other.debug_assert_invariants();
         match (&self.inner, &other.inner) {
             (MapValueInner::Vector(a), MapValueInner::Vector(b)) => {
                 Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
@@ -312,39 +305,74 @@ impl PartialEq for MapValue {
 impl Eq for MapValue {}
 
 #[inline]
-fn vector_wire_lengths(n: usize) -> (usize, usize, usize) {
-    let array_body = 11 * n;
-    let value_len = 1 + encoded_len_varint(array_body as u64) + array_body;
-    let entry_len = 8 + encoded_len_varint(value_len as u64) + value_len;
-    (array_body, value_len, entry_len)
+fn encoded_len_str_field(tag: u32, s: &str) -> usize {
+    key_len(tag) + encoded_len_varint(s.len() as u64) + s.len()
+}
+
+#[inline]
+fn encode_str_field(tag: u32, s: &str, buf: &mut impl BufMut) {
+    encode_key(tag, WireType::LengthDelimited, buf);
+    encode_varint(s.len() as u64, buf);
+    buf.put_slice(s.as_bytes());
+}
+
+#[inline]
+fn encoded_len_len_delimited(tag: u32, body_len: usize) -> usize {
+    key_len(tag) + encoded_len_varint(body_len as u64) + body_len
+}
+
+#[inline]
+fn encode_len_delimited_header(tag: u32, body_len: usize, buf: &mut impl BufMut) {
+    encode_key(tag, WireType::LengthDelimited, buf);
+    encode_varint(body_len as u64, buf);
+}
+
+#[inline]
+fn vector_type_entry_wire_lengths() -> (usize, usize) {
+    let type_value_len = encoded_len_str_field(VALUE_STRING_TAG, VECTOR_MAP_TYPE_SENTINEL);
+    let type_entry_len = encoded_len_str_field(MAP_ENTRY_KEY_TAG, VECTOR_MAP_TYPE_KEY)
+        + encoded_len_len_delimited(MAP_ENTRY_VALUE_TAG, type_value_len);
+    (type_value_len, type_entry_len)
+}
+
+#[inline]
+fn vector_value_entry_wire_lengths(n: usize) -> (usize, usize, usize) {
+    let element_len = ARRAY_DOUBLE_ELEMENT_PREFIX.len() + mem::size_of::<f64>();
+    let array_body = element_len * n;
+    let array_value_len = encoded_len_len_delimited(VALUE_ARRAY_TAG, array_body);
+    let value_entry_len = encoded_len_str_field(MAP_ENTRY_KEY_TAG, VECTOR_MAP_VALUE_KEY)
+        + encoded_len_len_delimited(MAP_ENTRY_VALUE_TAG, array_value_len);
+    (array_body, array_value_len, value_entry_len)
 }
 
 impl Message for MapValue {
     fn encode_raw(&self, buf: &mut impl BufMut) {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
         match &self.inner {
             MapValueInner::Fields(fields) => hash_map::encode(
                 string::encode,
                 string::encoded_len,
                 message::encode,
                 message::encoded_len,
-                1,
+                MAP_VALUE_FIELDS_TAG,
                 fields,
                 buf,
             ),
             MapValueInner::Vector(coords) => {
-                buf.put_slice(&VECTOR_TYPE_ENTRY);
-                let (array_body, value_len, entry_len) = vector_wire_lengths(coords.len());
-                encode_key(1, WireType::LengthDelimited, buf);
-                encode_varint(entry_len as u64, buf);
-                buf.put_slice(&VECTOR_VALUE_KEY_FIELD);
-                encode_key(2, WireType::LengthDelimited, buf);
-                encode_varint(value_len as u64, buf);
-                encode_key(9, WireType::LengthDelimited, buf);
-                encode_varint(array_body as u64, buf);
+                let (type_value_len, type_entry_len) = vector_type_entry_wire_lengths();
+                encode_len_delimited_header(MAP_VALUE_FIELDS_TAG, type_entry_len, buf);
+                encode_str_field(MAP_ENTRY_KEY_TAG, VECTOR_MAP_TYPE_KEY, buf);
+                encode_len_delimited_header(MAP_ENTRY_VALUE_TAG, type_value_len, buf);
+                encode_str_field(VALUE_STRING_TAG, VECTOR_MAP_TYPE_SENTINEL, buf);
+
+                let (array_body, array_value_len, value_entry_len) =
+                    vector_value_entry_wire_lengths(coords.len());
+                encode_len_delimited_header(MAP_VALUE_FIELDS_TAG, value_entry_len, buf);
+                encode_str_field(MAP_ENTRY_KEY_TAG, VECTOR_MAP_VALUE_KEY, buf);
+                encode_len_delimited_header(MAP_ENTRY_VALUE_TAG, array_value_len, buf);
+                encode_len_delimited_header(VALUE_ARRAY_TAG, array_body, buf);
                 for &d in coords.iter() {
-                    buf.put_slice(&[0x0A, 0x09, 0x19]);
+                    buf.put_slice(&ARRAY_DOUBLE_ELEMENT_PREFIX);
                     buf.put_f64_le(d);
                 }
             }
@@ -358,7 +386,7 @@ impl Message for MapValue {
         buf: &mut impl Buf,
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
-        if tag != 1 {
+        if tag != MAP_VALUE_FIELDS_TAG {
             return skip_field(wire_type, tag, buf, ctx);
         }
         self.merge_map_entry(wire_type, buf, ctx)
@@ -370,15 +398,19 @@ impl Message for MapValue {
 
     #[inline]
     fn encoded_len(&self) -> usize {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
         match &self.inner {
-            MapValueInner::Fields(fields) => {
-                hash_map::encoded_len(string::encoded_len, message::encoded_len, 1, fields)
-            }
+            MapValueInner::Fields(fields) => hash_map::encoded_len(
+                string::encoded_len,
+                message::encoded_len,
+                MAP_VALUE_FIELDS_TAG,
+                fields,
+            ),
             MapValueInner::Vector(coords) => {
-                let (_, _, entry_len) = vector_wire_lengths(coords.len());
-                27 + 1 + encoded_len_varint(entry_len as u64) + entry_len
+                let (_, type_entry_len) = vector_type_entry_wire_lengths();
+                let (_, _, value_entry_len) = vector_value_entry_wire_lengths(coords.len());
+                encoded_len_len_delimited(MAP_VALUE_FIELDS_TAG, type_entry_len)
+                    + encoded_len_len_delimited(MAP_VALUE_FIELDS_TAG, value_entry_len)
             }
         }
     }
@@ -390,8 +422,7 @@ impl Message for MapValue {
                 self.inner = MapValueInner::Fields(HashMap::new());
             }
         }
-        #[cfg(debug_assertions)]
-        debug_assert!(self.check_invariants());
+        self.debug_assert_invariants();
     }
 }
 
@@ -452,8 +483,8 @@ impl Message for StreamingMapEntry {
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
         match tag {
-            1 => string::merge(wire_type, &mut self.key, buf, ctx),
-            2 => {
+            MAP_ENTRY_KEY_TAG => string::merge(wire_type, &mut self.key, buf, ctx),
+            MAP_ENTRY_VALUE_TAG => {
                 if self.value_seen {
                     let fb = self.value.ensure_fallback();
                     message::merge(wire_type, fb, buf, ctx)
@@ -521,7 +552,7 @@ impl Message for StreamingValue {
         if let Some(fb) = &mut self.fallback {
             return fb.merge_field(tag, wire_type, buf, ctx);
         }
-        if tag == 9 && !self.array_seen {
+        if tag == VALUE_ARRAY_TAG && !self.array_seen {
             self.array_seen = true;
             return message::merge(wire_type, &mut self.array, buf, ctx).map_err(|mut err| {
                 err.push("Value", "value_type");
@@ -566,7 +597,7 @@ impl Message for StreamingArrayValue {
         buf: &mut impl Buf,
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
-        if tag != 1 {
+        if tag != ARRAY_VALUE_VALUES_TAG {
             return skip_field(wire_type, tag, buf, ctx);
         }
         if let StreamedCoords::Fallback(values) = &mut self.coords {
@@ -658,7 +689,7 @@ impl Message for StreamingDoubleElement {
         if let Some(fb) = &mut self.fallback {
             return fb.merge_field(tag, wire_type, buf, ctx);
         }
-        if tag == 3 {
+        if tag == VALUE_DOUBLE_TAG {
             prost::encoding::double::merge(wire_type, &mut self.value, buf, ctx).map_err(
                 |mut err| {
                     err.push("Value", "value_type");

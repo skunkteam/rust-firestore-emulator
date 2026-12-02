@@ -647,4 +647,4 @@ Create or modify the `28` target files across three buildable, testable phases:
 
 <!-- Provenance: Indicates initial structural drafting via EGM. -->
 
-*Drafted with Evolved Goldfish Method (EGM)*
+*Drafted with EGM*
