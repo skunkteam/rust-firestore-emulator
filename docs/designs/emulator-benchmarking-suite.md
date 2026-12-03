@@ -9,6 +9,9 @@
 > [!NOTE]
 > Superseded in part by [`compact-vector-memory.md`](./compact-vector-memory.md) (PR 1): `MapValue`'s uncompacted `Vec<Value>` vector representation has been replaced by encapsulated `MapValue` storing valid vectors as `Arc<[f64]>`, and Standard Edition Cosine `findNearest` candidate scanning has been fused into a single contiguous `&[f64]` pass.
 
+> [!NOTE]
+> Extended by [`empirical-workload-benchmarks.md`](./empirical-workload-benchmarks.md): expands `crates/emulator-bench` from `21` to `25` canonical scenarios (adding scenarios `22`–`25` for nested-map MVCC updates, single-doc `BatchGetDocuments`, high-collection-cardinality queries, and cross-service listener fan-out) and records updated empirical workload findings and optimization priorities from `GET /emulator/v1/usage-summary`.
+
 ## Overview
 
 `rust-firestore-emulator` is an in-memory Rust alternative to Google's Java-based Firebase Firestore emulator. It comprises the root binary and HTTP/2 request multiplexer ([`src/main.rs`](../../src/main.rs), [`src/multiplex.rs`](../../src/multiplex.rs)) together with workspace crates for database storage, locking, queries, and Enterprise pipelines ([`crates/emulator-database/`](../../crates/emulator-database)), the Tonic gRPC server ([`crates/emulator-grpc/`](../../crates/emulator-grpc)), the Axum HTTP/REST and Web UI server ([`crates/emulator-http/`](../../crates/emulator-http)), dynamic tracing ([`crates/emulator-tracing/`](../../crates/emulator-tracing)), compiled Firestore v1 Protocol Buffers ([`crates/googleapis/`](../../crates/googleapis)), and black-box wire tests ([`crates/emulator-tests/`](../../crates/emulator-tests)).

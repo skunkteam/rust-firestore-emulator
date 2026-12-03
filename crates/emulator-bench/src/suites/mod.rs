@@ -94,7 +94,9 @@ pub async fn seed(
         ScenarioKey::MvccPartialUpdateUntouched
         | ScenarioKey::MvccMutatedBytes950k
         | ScenarioKey::MvccPointGetLatest
-        | ScenarioKey::MvccPointGetReadTime => mvcc::seed(key, mode, &db, &mut state).await?,
+        | ScenarioKey::MvccPointGetReadTime
+        | ScenarioKey::MvccPartialUpdateNestedMaps
+        | ScenarioKey::MvccBatchGetSingle => mvcc::seed(key, mode, &db, &mut state).await?,
         ScenarioKey::VectorsStoragePartialUpdate
         | ScenarioKey::VectorsFindNearestCosineStandard
         | ScenarioKey::VectorsFindNearestCosineEnterprise
@@ -108,12 +110,14 @@ pub async fn seed(
         | ScenarioKey::QueriesAllDescendants
         | ScenarioKey::QueriesAggregationStandard
         | ScenarioKey::QueriesAggregationEnterprise
-        | ScenarioKey::QueriesPipelineFilterSortLimit => {
+        | ScenarioKey::QueriesPipelineFilterSortLimit
+        | ScenarioKey::QueriesHighCollectionCount => {
             queries::seed(key, mode, &db, &mut state).await?;
         }
         ScenarioKey::ListenersManyListenersFewDocs
         | ScenarioKey::ListenersFewListenersManyDocsEnterLeave
-        | ScenarioKey::ListenersFewListenersManyDocsOrderedReset => {
+        | ScenarioKey::ListenersFewListenersManyDocsOrderedReset
+        | ScenarioKey::ListenersCrossServiceFanOut => {
             listeners::seed(key, mode, &db, &mut state).await?;
         }
         ScenarioKey::MultiServiceSimulatedStackStandard
@@ -139,7 +143,9 @@ pub async fn run_measured(
         ScenarioKey::MvccPartialUpdateUntouched
         | ScenarioKey::MvccMutatedBytes950k
         | ScenarioKey::MvccPointGetLatest
-        | ScenarioKey::MvccPointGetReadTime => mvcc::run_measured(key, mode, state).await,
+        | ScenarioKey::MvccPointGetReadTime
+        | ScenarioKey::MvccPartialUpdateNestedMaps
+        | ScenarioKey::MvccBatchGetSingle => mvcc::run_measured(key, mode, state).await,
         ScenarioKey::VectorsStoragePartialUpdate
         | ScenarioKey::VectorsFindNearestCosineStandard
         | ScenarioKey::VectorsFindNearestCosineEnterprise
@@ -151,10 +157,12 @@ pub async fn run_measured(
         | ScenarioKey::QueriesAllDescendants
         | ScenarioKey::QueriesAggregationStandard
         | ScenarioKey::QueriesAggregationEnterprise
-        | ScenarioKey::QueriesPipelineFilterSortLimit => queries::run_measured(state).await,
+        | ScenarioKey::QueriesPipelineFilterSortLimit
+        | ScenarioKey::QueriesHighCollectionCount => queries::run_measured(state).await,
         ScenarioKey::ListenersManyListenersFewDocs
         | ScenarioKey::ListenersFewListenersManyDocsEnterLeave
-        | ScenarioKey::ListenersFewListenersManyDocsOrderedReset => {
+        | ScenarioKey::ListenersFewListenersManyDocsOrderedReset
+        | ScenarioKey::ListenersCrossServiceFanOut => {
             listeners::run_measured(key, mode, state).await
         }
         ScenarioKey::MultiServiceSimulatedStackStandard
@@ -207,7 +215,9 @@ pub async fn verify_smoke_scenario(
         ScenarioKey::MvccPartialUpdateUntouched
         | ScenarioKey::MvccMutatedBytes950k
         | ScenarioKey::MvccPointGetLatest
-        | ScenarioKey::MvccPointGetReadTime => mvcc::verify_smoke(key, mode, &mut state).await,
+        | ScenarioKey::MvccPointGetReadTime
+        | ScenarioKey::MvccPartialUpdateNestedMaps
+        | ScenarioKey::MvccBatchGetSingle => mvcc::verify_smoke(key, mode, &mut state).await,
         ScenarioKey::VectorsStoragePartialUpdate
         | ScenarioKey::VectorsFindNearestCosineStandard
         | ScenarioKey::VectorsFindNearestCosineEnterprise
@@ -221,12 +231,14 @@ pub async fn verify_smoke_scenario(
         | ScenarioKey::QueriesAllDescendants
         | ScenarioKey::QueriesAggregationStandard
         | ScenarioKey::QueriesAggregationEnterprise
-        | ScenarioKey::QueriesPipelineFilterSortLimit => {
+        | ScenarioKey::QueriesPipelineFilterSortLimit
+        | ScenarioKey::QueriesHighCollectionCount => {
             queries::verify_smoke(key, mode, &mut state).await
         }
         ScenarioKey::ListenersManyListenersFewDocs
         | ScenarioKey::ListenersFewListenersManyDocsEnterLeave
-        | ScenarioKey::ListenersFewListenersManyDocsOrderedReset => {
+        | ScenarioKey::ListenersFewListenersManyDocsOrderedReset
+        | ScenarioKey::ListenersCrossServiceFanOut => {
             listeners::verify_smoke(key, mode, &mut state).await
         }
         ScenarioKey::MultiServiceSimulatedStackStandard
@@ -301,13 +313,37 @@ pub(crate) async fn wait_all_read_time(
     min_ts: &Timestamp,
     timeout: Duration,
 ) -> Result<(), String> {
+    wait_read_times_iter(
+        handles,
+        handles.iter().map(|handle| (handle, min_ts)),
+        timeout,
+    )
+    .await
+}
+
+pub(crate) async fn wait_per_handle_read_times(
+    handles: &[RawListenHandle],
+    min_timestamps: &[Timestamp],
+    timeout: Duration,
+) -> Result<(), String> {
+    if handles.len() != min_timestamps.len() {
+        return Err(format!(
+            "mismatched listen handle/timestamp counts ({} vs {})",
+            handles.len(),
+            min_timestamps.len()
+        ));
+    }
+    wait_read_times_iter(handles, handles.iter().zip(min_timestamps), timeout).await
+}
+
+async fn wait_read_times_iter<'a>(
+    handles: &'a [RawListenHandle],
+    pairs: impl Iterator<Item = (&'a RawListenHandle, &'a Timestamp)>,
+    timeout: Duration,
+) -> Result<(), String> {
     tokio::time::timeout(
         timeout,
-        try_join_all(
-            handles
-                .iter()
-                .map(|handle| handle.wait_until_read_time(min_ts)),
-        ),
+        try_join_all(pairs.map(|(handle, min_ts)| handle.wait_until_read_time(min_ts))),
     )
     .await
     .map_err(|_| format_handles_timeout(handles, timeout))?

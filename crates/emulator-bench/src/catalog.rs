@@ -1,6 +1,6 @@
 //! Canonical benchmark scenario catalog, scale specifications, and Criterion path mapping.
 //!
-//! All 21 benchmark scenarios across the five workload suites are registered once in [`SCENARIOS`],
+//! All 25 benchmark scenarios across the five workload suites are registered once in [`SCENARIOS`],
 //! with strongly typed scale geometry provided by [`ScenarioScale`] so workload generators,
 //! suite runners, snapshot provenance, and human-readable denominators share one source of truth.
 
@@ -182,7 +182,7 @@ impl fmt::Display for SuiteFilter {
     }
 }
 
-/// Canonical identifiers for all 21 benchmark scenarios in inventory order.
+/// Canonical identifiers for all 25 benchmark scenarios in inventory order.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScenarioKey {
@@ -194,6 +194,10 @@ pub enum ScenarioKey {
     MvccPointGetLatest,
     /// `mvcc/point_get_read_time/standard`
     MvccPointGetReadTime,
+    /// `mvcc/partial_update_nested_maps/standard`
+    MvccPartialUpdateNestedMaps,
+    /// `mvcc/batch_get_single/standard`
+    MvccBatchGetSingle,
     /// `vectors/storage_partial_update/standard`
     VectorsStoragePartialUpdate,
     /// `vectors/find_nearest_cosine/standard`
@@ -218,12 +222,16 @@ pub enum ScenarioKey {
     QueriesAggregationEnterprise,
     /// `queries/pipeline_filter_sort_limit/enterprise`
     QueriesPipelineFilterSortLimit,
+    /// `queries/high_collection_count/standard`
+    QueriesHighCollectionCount,
     /// `listeners/many_listeners_few_docs/standard`
     ListenersManyListenersFewDocs,
     /// `listeners/few_listeners_many_docs_enter_leave/standard`
     ListenersFewListenersManyDocsEnterLeave,
     /// `listeners/few_listeners_many_docs_ordered_reset/standard`
     ListenersFewListenersManyDocsOrderedReset,
+    /// `listeners/cross_service_fanout/standard`
+    ListenersCrossServiceFanOut,
     /// `multi_service/simulated_stack/standard`
     MultiServiceSimulatedStackStandard,
     /// `multi_service/simulated_stack/enterprise`
@@ -239,23 +247,27 @@ impl ScenarioKey {
             Self::MvccMutatedBytes950k => &SCENARIOS[1],
             Self::MvccPointGetLatest => &SCENARIOS[2],
             Self::MvccPointGetReadTime => &SCENARIOS[3],
-            Self::VectorsStoragePartialUpdate => &SCENARIOS[4],
-            Self::VectorsFindNearestCosineStandard => &SCENARIOS[5],
-            Self::VectorsFindNearestCosineEnterprise => &SCENARIOS[6],
-            Self::VectorsFindNearestEuclideanPrefilter => &SCENARIOS[7],
-            Self::VectorsFindNearestDotProduct => &SCENARIOS[8],
-            Self::VectorsFindNearestPipeline => &SCENARIOS[9],
-            Self::QueriesStructuredFull => &SCENARIOS[10],
-            Self::QueriesStructuredProjected => &SCENARIOS[11],
-            Self::QueriesAllDescendants => &SCENARIOS[12],
-            Self::QueriesAggregationStandard => &SCENARIOS[13],
-            Self::QueriesAggregationEnterprise => &SCENARIOS[14],
-            Self::QueriesPipelineFilterSortLimit => &SCENARIOS[15],
-            Self::ListenersManyListenersFewDocs => &SCENARIOS[16],
-            Self::ListenersFewListenersManyDocsEnterLeave => &SCENARIOS[17],
-            Self::ListenersFewListenersManyDocsOrderedReset => &SCENARIOS[18],
-            Self::MultiServiceSimulatedStackStandard => &SCENARIOS[19],
-            Self::MultiServiceSimulatedStackEnterprise => &SCENARIOS[20],
+            Self::MvccPartialUpdateNestedMaps => &SCENARIOS[4],
+            Self::MvccBatchGetSingle => &SCENARIOS[5],
+            Self::VectorsStoragePartialUpdate => &SCENARIOS[6],
+            Self::VectorsFindNearestCosineStandard => &SCENARIOS[7],
+            Self::VectorsFindNearestCosineEnterprise => &SCENARIOS[8],
+            Self::VectorsFindNearestEuclideanPrefilter => &SCENARIOS[9],
+            Self::VectorsFindNearestDotProduct => &SCENARIOS[10],
+            Self::VectorsFindNearestPipeline => &SCENARIOS[11],
+            Self::QueriesStructuredFull => &SCENARIOS[12],
+            Self::QueriesStructuredProjected => &SCENARIOS[13],
+            Self::QueriesAllDescendants => &SCENARIOS[14],
+            Self::QueriesAggregationStandard => &SCENARIOS[15],
+            Self::QueriesAggregationEnterprise => &SCENARIOS[16],
+            Self::QueriesPipelineFilterSortLimit => &SCENARIOS[17],
+            Self::QueriesHighCollectionCount => &SCENARIOS[18],
+            Self::ListenersManyListenersFewDocs => &SCENARIOS[19],
+            Self::ListenersFewListenersManyDocsEnterLeave => &SCENARIOS[20],
+            Self::ListenersFewListenersManyDocsOrderedReset => &SCENARIOS[21],
+            Self::ListenersCrossServiceFanOut => &SCENARIOS[22],
+            Self::MultiServiceSimulatedStackStandard => &SCENARIOS[23],
+            Self::MultiServiceSimulatedStackEnterprise => &SCENARIOS[24],
         }
     }
 
@@ -334,6 +346,15 @@ pub enum ScenarioScale {
         /// Byte length of each document's `blob_text` field.
         payload_bytes: usize,
     },
+    /// Suite 3 high-collection-cardinality query workload (`queries/high_collection_count`).
+    HighCollectionCountQuery {
+        /// Number of flat target documents seeded in `col_queries_high_target`.
+        target_docs: usize,
+        /// Number of extra 1-doc nested subcollections seeded alongside the target collection.
+        extra_collections: usize,
+        /// Query `limit`.
+        limit: usize,
+    },
     /// Suite 4 fan-out listener workload (`listeners/many_listeners_few_docs`).
     ListenerFanOut {
         /// Total active listen streams (`doc_streams + query_streams`).
@@ -372,6 +393,17 @@ pub enum ScenarioScale {
         rounds: usize,
         /// Query `limit`.
         limit: usize,
+        /// Byte length of each document's `pad` field.
+        payload_bytes: usize,
+    },
+    /// Suite 4 cross-service listener fan-out workload (`listeners/cross_service_fanout`).
+    ListenerCrossServiceFanOut {
+        /// Number of independent service collections and active `QueryTarget` listen streams.
+        services: usize,
+        /// Number of seeded documents per service collection.
+        docs_per_service: usize,
+        /// Number of cross-service commit rounds.
+        rounds: usize,
         /// Byte length of each document's `pad` field.
         payload_bytes: usize,
     },
@@ -498,7 +530,9 @@ impl ScenarioDescriptor {
                     payload_bytes,
                 }
             }
-            ScenarioKey::MvccPointGetLatest | ScenarioKey::MvccPointGetReadTime => {
+            ScenarioKey::MvccPointGetLatest
+            | ScenarioKey::MvccPointGetReadTime
+            | ScenarioKey::MvccBatchGetSingle => {
                 let (docs, revisions) = match mode {
                     ScaleMode::Balanced => (100, 50),
                     ScaleMode::Quick => (20, 10),
@@ -508,6 +542,18 @@ impl ScenarioDescriptor {
                     docs,
                     revisions,
                     pad_bytes: 256,
+                }
+            }
+            ScenarioKey::MvccPartialUpdateNestedMaps => {
+                let (docs, updates) = match mode {
+                    ScaleMode::Balanced => (250, 16),
+                    ScaleMode::Quick => (50, 8),
+                    ScaleMode::Smoke => (2, 2),
+                };
+                ScenarioScale::MvccWrite {
+                    docs,
+                    updates,
+                    payload_bytes: 32,
                 }
             }
             ScenarioKey::VectorsStoragePartialUpdate => {
@@ -604,6 +650,18 @@ impl ScenarioDescriptor {
                     payload_bytes: 2048,
                 }
             }
+            ScenarioKey::QueriesHighCollectionCount => {
+                let (target_docs, extra_collections) = match mode {
+                    ScaleMode::Balanced => (200, 640),
+                    ScaleMode::Quick => (40, 128),
+                    ScaleMode::Smoke => (4, 4),
+                };
+                ScenarioScale::HighCollectionCountQuery {
+                    target_docs,
+                    extra_collections,
+                    limit: 50,
+                }
+            }
             ScenarioKey::ListenersManyListenersFewDocs => {
                 let (streams, docs, rounds) = match mode {
                     ScaleMode::Balanced => (50, 20, 20),
@@ -646,6 +704,19 @@ impl ScenarioDescriptor {
                     rounds,
                     limit: 50,
                     payload_bytes: 1024,
+                }
+            }
+            ScenarioKey::ListenersCrossServiceFanOut => {
+                let (services, docs_per_service, rounds) = match mode {
+                    ScaleMode::Balanced => (36, 10, 5),
+                    ScaleMode::Quick => (12, 5, 3),
+                    ScaleMode::Smoke => (4, 2, 2),
+                };
+                ScenarioScale::ListenerCrossServiceFanOut {
+                    services,
+                    docs_per_service,
+                    rounds,
+                    payload_bytes: 512,
                 }
             }
             ScenarioKey::MultiServiceSimulatedStackStandard
@@ -731,6 +802,15 @@ impl ScenarioDescriptor {
             ScenarioScale::Aggregation { docs, .. } => {
                 params.docs = Some(docs);
             }
+            ScenarioScale::HighCollectionCountQuery {
+                target_docs,
+                extra_collections,
+                limit,
+            } => {
+                params.docs = Some(target_docs + extra_collections);
+                params.updates_or_rounds = Some(extra_collections + 1);
+                params.limit = Some(limit);
+            }
             ScenarioScale::ListenerFanOut {
                 streams,
                 docs,
@@ -745,6 +825,16 @@ impl ScenarioDescriptor {
             } => {
                 params.streams = Some(streams);
                 params.docs = Some(docs);
+                params.updates_or_rounds = Some(rounds);
+            }
+            ScenarioScale::ListenerCrossServiceFanOut {
+                services,
+                docs_per_service,
+                rounds,
+                ..
+            } => {
+                params.streams = Some(services);
+                params.docs = Some(services * docs_per_service);
                 params.updates_or_rounds = Some(rounds);
             }
             ScenarioScale::ListenerOrderedReset {
@@ -796,8 +886,10 @@ impl ScenarioDescriptor {
             ScenarioScale::VectorSearch { .. }
             | ScenarioScale::FlatQuery { .. }
             | ScenarioScale::AllDescendantsQuery { .. }
-            | ScenarioScale::Aggregation { .. } => "per query".to_owned(),
-            ScenarioScale::ListenerFanOut { rounds, .. } => {
+            | ScenarioScale::Aggregation { .. }
+            | ScenarioScale::HighCollectionCountQuery { .. } => "per query".to_owned(),
+            ScenarioScale::ListenerFanOut { rounds, .. }
+            | ScenarioScale::ListenerCrossServiceFanOut { rounds, .. } => {
                 format!("per {rounds}-round fan-out")
             }
             ScenarioScale::ListenerEnterLeave { rounds, .. }
@@ -816,8 +908,8 @@ impl ScenarioDescriptor {
     }
 }
 
-/// Canonical registry of all 21 scenarios in inventory order.
-pub const SCENARIOS: [ScenarioDescriptor; 21] = [
+/// Canonical registry of all 25 scenarios in inventory order.
+pub const SCENARIOS: [ScenarioDescriptor; 25] = [
     ScenarioDescriptor {
         key: ScenarioKey::MvccPartialUpdateUntouched,
         canonical_id: "mvcc/partial_update_untouched/standard",
@@ -850,6 +942,24 @@ pub const SCENARIOS: [ScenarioDescriptor; 21] = [
         canonical_id: "mvcc/point_get_read_time/standard",
         suite: SuiteFilter::Mvcc,
         scenario_name: "point_get_read_time",
+        edition: Edition::Standard,
+        dhat_scope: DhatScope::Peak,
+        sampling: SamplingStrategy::Iter,
+    },
+    ScenarioDescriptor {
+        key: ScenarioKey::MvccPartialUpdateNestedMaps,
+        canonical_id: "mvcc/partial_update_nested_maps/standard",
+        suite: SuiteFilter::Mvcc,
+        scenario_name: "partial_update_nested_maps",
+        edition: Edition::Standard,
+        dhat_scope: DhatScope::Retention,
+        sampling: SamplingStrategy::IterCustomFlat,
+    },
+    ScenarioDescriptor {
+        key: ScenarioKey::MvccBatchGetSingle,
+        canonical_id: "mvcc/batch_get_single/standard",
+        suite: SuiteFilter::Mvcc,
+        scenario_name: "batch_get_single",
         edition: Edition::Standard,
         dhat_scope: DhatScope::Peak,
         sampling: SamplingStrategy::Iter,
@@ -963,6 +1073,15 @@ pub const SCENARIOS: [ScenarioDescriptor; 21] = [
         sampling: SamplingStrategy::Iter,
     },
     ScenarioDescriptor {
+        key: ScenarioKey::QueriesHighCollectionCount,
+        canonical_id: "queries/high_collection_count/standard",
+        suite: SuiteFilter::Queries,
+        scenario_name: "high_collection_count",
+        edition: Edition::Standard,
+        dhat_scope: DhatScope::Peak,
+        sampling: SamplingStrategy::Iter,
+    },
+    ScenarioDescriptor {
         key: ScenarioKey::ListenersManyListenersFewDocs,
         canonical_id: "listeners/many_listeners_few_docs/standard",
         suite: SuiteFilter::Listeners,
@@ -985,6 +1104,15 @@ pub const SCENARIOS: [ScenarioDescriptor; 21] = [
         canonical_id: "listeners/few_listeners_many_docs_ordered_reset/standard",
         suite: SuiteFilter::Listeners,
         scenario_name: "few_listeners_many_docs_ordered_reset",
+        edition: Edition::Standard,
+        dhat_scope: DhatScope::Peak,
+        sampling: SamplingStrategy::IterCustomFlat,
+    },
+    ScenarioDescriptor {
+        key: ScenarioKey::ListenersCrossServiceFanOut,
+        canonical_id: "listeners/cross_service_fanout/standard",
+        suite: SuiteFilter::Listeners,
+        scenario_name: "cross_service_fanout",
         edition: Edition::Standard,
         dhat_scope: DhatScope::Peak,
         sampling: SamplingStrategy::IterCustomFlat,

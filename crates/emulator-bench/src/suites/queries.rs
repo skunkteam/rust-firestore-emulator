@@ -10,8 +10,9 @@ use super::{
 use crate::{
     catalog::{ScaleMode, ScenarioKey, ScenarioScale},
     fixtures::{
-        BENCH_SEED, SMOKE_QUERY_BASE_SCORE, SplitMix64, build_aggregation_query_request,
-        build_all_descendants_query_request, build_queries_flat_seed_writes,
+        BENCH_SEED, COL_QUERIES_FLAT, COL_QUERIES_HIGH_TARGET, SMOKE_QUERY_BASE_SCORE, SplitMix64,
+        build_aggregation_query_request, build_all_descendants_query_request,
+        build_high_collection_count_seed_writes, build_queries_flat_seed_writes,
         build_queries_pipeline_request, build_queries_subcollection_seed_writes,
         build_structured_flat_query_request,
     },
@@ -30,17 +31,25 @@ pub(crate) async fn seed(
             payload_bytes,
         } => {
             let mut rng = SplitMix64::new(BENCH_SEED ^ 0x0311);
-            let writes =
-                build_queries_flat_seed_writes(&state.root, docs, payload_bytes, mode, &mut rng);
+            let writes = build_queries_flat_seed_writes(
+                &state.root,
+                COL_QUERIES_FLAT,
+                docs,
+                payload_bytes,
+                mode,
+                &mut rng,
+            );
             send_batched_commits(&state.client, db, writes, 100).await?;
             let req = match key {
                 ScenarioKey::QueriesStructuredFull => build_structured_flat_query_request(
                     &state.root,
+                    COL_QUERIES_FLAT,
                     scale_to_i32(limit, "limit")?,
                     false,
                 ),
                 ScenarioKey::QueriesStructuredProjected => build_structured_flat_query_request(
                     &state.root,
+                    COL_QUERIES_FLAT,
                     scale_to_i32(limit, "limit")?,
                     true,
                 ),
@@ -56,8 +65,14 @@ pub(crate) async fn seed(
             payload_bytes,
         } => {
             let mut rng = SplitMix64::new(BENCH_SEED ^ 0x0311);
-            let writes =
-                build_queries_flat_seed_writes(&state.root, docs, payload_bytes, mode, &mut rng);
+            let writes = build_queries_flat_seed_writes(
+                &state.root,
+                COL_QUERIES_FLAT,
+                docs,
+                payload_bytes,
+                mode,
+                &mut rng,
+            );
             send_batched_commits(&state.client, db, writes, 100).await?;
             state
                 .requests
@@ -78,6 +93,28 @@ pub(crate) async fn seed(
             state.requests.push(build_all_descendants_query_request(
                 &state.root,
                 scale_to_i32(limit, "limit")?,
+            ));
+        }
+        ScenarioScale::HighCollectionCountQuery {
+            target_docs,
+            extra_collections,
+            limit,
+        } => {
+            let mut rng = SplitMix64::new(BENCH_SEED ^ 0x0324);
+            let writes = build_high_collection_count_seed_writes(
+                &state.root,
+                target_docs,
+                extra_collections,
+                512,
+                mode,
+                &mut rng,
+            );
+            send_batched_commits(&state.client, db, writes, 100).await?;
+            state.requests.push(build_structured_flat_query_request(
+                &state.root,
+                COL_QUERIES_HIGH_TARGET,
+                scale_to_i32(limit, "limit")?,
+                false,
             ));
         }
         other => unreachable!("unexpected scale {other:?} for queries scenario {key:?}"),
@@ -184,6 +221,27 @@ pub(crate) async fn verify_smoke(
             let found = decode_pipeline_docs(&state.client, req).await?;
             assert_doc_count(&found, docs.min(limit), canonical_id)?;
             assert_descending_scores(&found)
+        }
+        (
+            ScenarioKey::QueriesHighCollectionCount,
+            ScenarioScale::HighCollectionCountQuery {
+                target_docs, limit, ..
+            },
+        ) => {
+            let found = decode_query_docs(&state.client, req).await?;
+            assert_doc_count(&found, target_docs.min(limit), canonical_id)?;
+            assert_descending_scores(&found)?;
+            let expected_prefix = format!("{}/{COL_QUERIES_HIGH_TARGET}/", state.root);
+            for doc in &found {
+                if !doc.name.starts_with(&expected_prefix) {
+                    return Err(format!(
+                        "{canonical_id}: unexpected doc path '{}' (expected prefix \
+                         '{expected_prefix}')",
+                        doc.name
+                    ));
+                }
+            }
+            Ok(())
         }
         _ => unreachable!("unexpected scale for queries::verify_smoke: {key:?}"),
     }

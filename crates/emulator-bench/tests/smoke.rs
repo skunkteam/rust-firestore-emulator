@@ -1,4 +1,4 @@
-//! Smoke integration tests verifying all 21 scenarios, catalog invariants, `wire` gRPC
+//! Smoke integration tests verifying all 25 scenarios, catalog invariants, `wire` gRPC
 //! framing/stream handling, `report` safety/rendering, CLI parsing, and transaction retry recovery.
 
 #![allow(unused_crate_dependencies)]
@@ -213,10 +213,30 @@ async fn smoke_21_multi_service_simulated_stack_enterprise() {
     run_smoke(ScenarioKey::MultiServiceSimulatedStackEnterprise).await;
 }
 
+#[tokio::test]
+async fn smoke_22_mvcc_partial_update_nested_maps() {
+    run_smoke(ScenarioKey::MvccPartialUpdateNestedMaps).await;
+}
+
+#[tokio::test]
+async fn smoke_23_mvcc_batch_get_single() {
+    run_smoke(ScenarioKey::MvccBatchGetSingle).await;
+}
+
+#[tokio::test]
+async fn smoke_24_queries_high_collection_count() {
+    run_smoke(ScenarioKey::QueriesHighCollectionCount).await;
+}
+
+#[tokio::test]
+async fn smoke_25_listeners_cross_service_fanout() {
+    run_smoke(ScenarioKey::ListenersCrossServiceFanOut).await;
+}
+
 #[test]
 fn catalog_invariants_and_mappings() {
     let scenarios = all_scenarios();
-    assert_eq!(scenarios.len(), 21);
+    assert_eq!(scenarios.len(), 25);
 
     let mut canonical_ids = HashSet::new();
     let mut criterion_pairs = HashSet::new();
@@ -240,13 +260,13 @@ fn catalog_invariants_and_mappings() {
     }
     assert!(find_scenario("nonexistent/scenario/standard").is_none());
     let req_err = require_scenario("nonexistent/scenario/standard").unwrap_err();
-    assert!(req_err.contains("21 canonical IDs"));
+    assert!(req_err.contains("25 canonical IDs"));
 
-    assert_eq!(scenarios_for_suite(None).len(), 21);
-    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Mvcc)).len(), 4);
+    assert_eq!(scenarios_for_suite(None).len(), 25);
+    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Mvcc)).len(), 6);
     assert_eq!(scenarios_for_suite(Some(SuiteFilter::Vectors)).len(), 6);
-    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Queries)).len(), 6);
-    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Listeners)).len(), 3);
+    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Queries)).len(), 7);
+    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Listeners)).len(), 4);
     assert_eq!(
         scenarios_for_suite(Some(SuiteFilter::MultiService)).len(),
         2
@@ -265,6 +285,47 @@ fn catalog_invariants_and_mappings() {
         mvcc_untouched.params(ScaleMode::Balanced),
         mvcc_untouched.params(ScaleMode::Quick)
     );
+
+    let mvcc_nested = ScenarioKey::MvccPartialUpdateNestedMaps.descriptor();
+    assert_eq!(
+        mvcc_nested.denominator(ScaleMode::Balanced),
+        "per 250×16 run"
+    );
+    assert_eq!(mvcc_nested.denominator(ScaleMode::Quick), "per 50×8 run");
+    assert_eq!(
+        mvcc_nested.params(ScaleMode::Balanced).dims_or_bytes,
+        Some(32)
+    );
+
+    let mvcc_batch_get = ScenarioKey::MvccBatchGetSingle.descriptor();
+    assert_eq!(mvcc_batch_get.denominator(ScaleMode::Balanced), "per RPC");
+    assert_eq!(
+        mvcc_batch_get.params(ScaleMode::Balanced),
+        ScenarioKey::MvccPointGetLatest
+            .descriptor()
+            .params(ScaleMode::Balanced)
+    );
+
+    let high_cols = ScenarioKey::QueriesHighCollectionCount.descriptor();
+    assert_eq!(high_cols.denominator(ScaleMode::Balanced), "per query");
+    let high_cols_params = high_cols.params(ScaleMode::Balanced);
+    assert_eq!(high_cols_params.docs, Some(840));
+    assert_eq!(high_cols_params.updates_or_rounds, Some(641));
+    assert_eq!(high_cols_params.limit, Some(50));
+
+    let cross_svc = ScenarioKey::ListenersCrossServiceFanOut.descriptor();
+    assert_eq!(
+        cross_svc.denominator(ScaleMode::Balanced),
+        "per 5-round fan-out"
+    );
+    assert_eq!(
+        cross_svc.denominator(ScaleMode::Quick),
+        "per 3-round fan-out"
+    );
+    let cross_svc_params = cross_svc.params(ScaleMode::Balanced);
+    assert_eq!(cross_svc_params.streams, Some(36));
+    assert_eq!(cross_svc_params.docs, Some(360));
+    assert_eq!(cross_svc_params.updates_or_rounds, Some(5));
 
     assert_eq!(
         expected_min_retained_blob_bytes(ScenarioKey::MvccMutatedBytes950k, ScaleMode::Balanced),
@@ -289,13 +350,13 @@ fn pre_intern_ids_covers_all_scenarios_and_modes() {
     let root = bench_root_ref();
     let interned = pre_intern_ids(&root);
     assert_eq!(interned.root(), &root);
-    assert_eq!(interned.collections().len(), 39);
-    assert_eq!(interned.documents().len(), 8_566);
+    assert_eq!(interned.collections().len(), 717);
+    assert_eq!(interned.documents().len(), 10_016);
 
     let col_set: HashSet<&CollectionRef> = interned.collections().iter().collect();
     let doc_set: HashSet<&DocumentRef> = interned.documents().iter().collect();
-    assert_eq!(col_set.len(), 39);
-    assert_eq!(doc_set.len(), 8_566);
+    assert_eq!(col_set.len(), 717);
+    assert_eq!(doc_set.len(), 10_016);
 
     let assert_col_and_docs = |col: &str, count: usize, counter: bool| {
         let col_ref: CollectionRef = format!("{root}/{col}").parse().unwrap();
@@ -318,6 +379,10 @@ fn pre_intern_ids_covers_all_scenarios_and_modes() {
                     ScenarioKey::MvccPartialUpdateUntouched,
                     ScenarioScale::MvccWrite { docs, .. },
                 ) => assert_col_and_docs("col_mvcc_untouched", docs, false),
+                (
+                    ScenarioKey::MvccPartialUpdateNestedMaps,
+                    ScenarioScale::MvccWrite { docs, .. },
+                ) => assert_col_and_docs("col_mvcc_nested_maps", docs, false),
                 (ScenarioKey::MvccMutatedBytes950k, ScenarioScale::MvccWrite { docs, .. }) => {
                     assert_col_and_docs("col_mvcc_blobs", docs, false);
                 }
@@ -357,6 +422,23 @@ fn pre_intern_ids_covers_all_scenarios_and_modes() {
                         );
                     }
                 }
+                (
+                    _,
+                    ScenarioScale::HighCollectionCountQuery {
+                        target_docs,
+                        extra_collections,
+                        ..
+                    },
+                ) => {
+                    assert_col_and_docs("col_queries_high_target", target_docs, false);
+                    for i in 0..extra_collections {
+                        assert_col_and_docs(
+                            &format!("inboxes/doc_{i:04}/subscribers/doc_0000/documents"),
+                            1,
+                            false,
+                        );
+                    }
+                }
                 (_, ScenarioScale::ListenerFanOut { docs, .. }) => {
                     assert_col_and_docs("col_listen_few", docs, false);
                 }
@@ -365,6 +447,22 @@ fn pre_intern_ids_covers_all_scenarios_and_modes() {
                     ScenarioScale::ListenerEnterLeave { docs, .. }
                     | ScenarioScale::ListenerOrderedReset { docs, .. },
                 ) => assert_col_and_docs("col_listen_many", docs, false),
+                (
+                    _,
+                    ScenarioScale::ListenerCrossServiceFanOut {
+                        services,
+                        docs_per_service,
+                        ..
+                    },
+                ) => {
+                    for svc in 0..services {
+                        assert_col_and_docs(
+                            &format!("col_listen_svc_{svc:02}"),
+                            docs_per_service,
+                            false,
+                        );
+                    }
+                }
                 (
                     _,
                     ScenarioScale::MultiService {

@@ -1,14 +1,14 @@
 # emulator-bench
 
 ## Overview
-Workspace-only, non-published (`publish = false`), zero-`unsafe` benchmarking crate for measuring logical heap usage ([`dhat` 0.3](https://docs.rs/dhat/0.3)) and wall-clock latency ([`criterion` 0.8](https://docs.rs/criterion/0.8)) across **21 scenarios in five workload suites** (`mvcc`, `vectors`, `queries`, `listeners`, `multi_service`) spanning Standard and Enterprise editions (Standard-only for edition-invariant paths, plus Standard and Enterprise pairs where behavior diverges).
+Workspace-only, non-published (`publish = false`), zero-`unsafe` benchmarking crate for measuring logical heap usage ([`dhat` 0.3](https://docs.rs/dhat/0.3)) and wall-clock latency ([`criterion` 0.8](https://docs.rs/criterion/0.8)) across **25 scenarios in five workload suites** (`mvcc`, `vectors`, `queries`, `listeners`, `multi_service`) spanning Standard and Enterprise editions (Standard-only for edition-invariant paths, plus Standard and Enterprise pairs where behavior diverges).
 
 | Suite | Scenarios | Editions | DHAT Scope | What It Measures |
 | --- | --- | --- | --- | --- |
-| `mvcc` | 4 | Standard | `Retention` (`total`), `Peak` (`delta`) | Partial-update copy amplification, unshared 950 KiB blob updates, and latest/`read_time` point gets |
+| `mvcc` | 6 | Standard | `Retention` (`total`), `Peak` (`delta`) | Partial-update copy amplification (16 KiB flat docs & small nested-map docs), unshared 950 KiB blob updates, and latest/`read_time` point gets (`GetDocument` & single-doc `BatchGetDocuments`) |
 | `vectors` | 6 | Standard, Enterprise | `Retention` (`total`), `Peak` (`delta`) | `VectorValue` partial updates, Cosine/Euclidean/DotProduct `findNearest`, and `> 1 MiB` vector pipelines |
-| `queries` | 6 | Standard, Enterprise | `Peak` (`delta`) | Full/projected structured queries, `all_descendants` scans, unordered `COUNT`/`SUM`/`AVG`, and Enterprise pipelines |
-| `listeners` | 3 | Standard | `Peak` (`delta`) | 50-stream fan-out (`NoChange`) and 2,000-doc `QueryTarget::reset()` triggers (enter/leave and `order_by` updates) |
+| `queries` | 7 | Standard, Enterprise | `Peak` (`delta`) | Full/projected structured queries, `all_descendants` scans, high-collection-cardinality scans, unordered `COUNT`/`SUM`/`AVG`, and Enterprise pipelines |
+| `listeners` | 4 | Standard | `Peak` (`delta`) | 50-stream fan-out (`NoChange`), 2,000-doc `QueryTarget::reset()` triggers (enter/leave and `order_by` updates), and 36-service cross-service event fan-out |
 | `multi_service` | 2 | Standard, Enterprise | `Retention` (`total`) | Concurrent `onSnapshot` listeners, Wound-Wait vs. optimistic RMW transactions, atomic 5-doc commits, and reads |
 
 All workloads drive [`emulator_grpc::service`](../emulator-grpc/src/lib.rs) over one uncompressed, in-process `tower::Service` wire boundary—without Axum, Hyper HTTP/2 framing, HPACK/Gzip compression, or `DefaultTracing` (and with `RUST_LOG` unset). Supported platforms are **macOS** (`aarch64`/`x86_64`) and **Linux** (`x86_64`/`aarch64`); Windows is not supported.
@@ -22,7 +22,7 @@ All workloads drive [`emulator_grpc::service`](../emulator-grpc/src/lib.rs) over
 
 ## Local PR Comparison Workflow
 
-1. **Inspect available scenarios** (prints all 21 canonical `<suite>/<scenario>/<edition>` IDs):
+1. **Inspect available scenarios** (prints all 25 canonical `<suite>/<scenario>/<edition>` IDs):
    ```shell
    just bench-list
    ```
@@ -54,7 +54,7 @@ All workloads drive [`emulator_grpc::service`](../emulator-grpc/src/lib.rs) over
 
 | Metric / Field | Meaning |
 | --- | --- |
-| **Retained RAM** | Present for `Scope: total` (`Retention` mode: `mvcc/partial_update_untouched/standard`, `mvcc/mutated_bytes_950k/standard`, `vectors/storage_partial_update/standard`, `multi_service/simulated_stack/{standard,enterprise}`). Computed as `live.curr_bytes - post_clear.curr_bytes` across seeding + workload minus post-`clear_database` teardown. Shown as `—` for `Scope: delta` (`Peak` mode), where the database is seeded before DHAT starts. |
+| **Retained RAM** | Present for `Scope: total` (`Retention` mode: `mvcc/partial_update_untouched/standard`, `mvcc/partial_update_nested_maps/standard`, `mvcc/mutated_bytes_950k/standard`, `vectors/storage_partial_update/standard`, `multi_service/simulated_stack/{standard,enterprise}`). Computed as `live.curr_bytes - post_clear.curr_bytes` across seeding + workload minus post-`clear_database` teardown. Shown as `—` for `Scope: delta` (`Peak` mode), where the database is seeded before DHAT starts. |
 | **Peak RAM** | `live.max_bytes` observed during the DHAT window. Under **`Scope: total`**, it includes database seeding, retained state, and transient workload peak combined. Under **`Scope: delta`**, it measures only the **incremental workload peak** above the pre-seeded baseline (DHAT ignores pre-profiler allocations and frees). |
 | **Alloc Churn** | Formatted as `<bytes> (<blocks> allocs)` (`live.total_bytes` and `live.total_blocks` in binary `B`/`KiB`/`MiB`/`GiB`). Cumulative heap requested over the profiled window—not live RAM at any instant. |
 | **`residual_bytes`** | `post_clear.curr_bytes` remaining after `FirestoreProject::clear_database` (and listener stream EOF shutdown). `just bench-compare` emits a `> [!WARNING]` banner if `residual_bytes > 4,096 bytes` or increases by `> 4,096 bytes`. |
@@ -108,4 +108,4 @@ To add a scenario:
 
 `tests/smoke.rs` runs automatically under `just test` in `< 1s` (and compiles under `just clippy` with `-D warnings`), verifying every scenario at `Smoke` scale—including `update_time` advancement (catching `fields_storage_eq` no-op elision), query/vector counts, `> 1 MiB` multi-frame pipeline chunking, zero `Lagged` listener resets, and Suite 5 `aborted_retries.is_some()` telemetry (plus dedicated contention tests exercising `Code::Aborted` + `retry_transaction` recovery on Standard and Enterprise)—while `emulator-bench` stays excluded from `--no-default-features` tests, `just cov`, and `cargo mutants` ([`justfile`](../../justfile), [`.cargo/mutants.toml`](../../.cargo/mutants.toml)).
 
-For full architecture and per-suite contracts, see [`docs/designs/emulator-benchmarking-suite.md`](../../docs/designs/emulator-benchmarking-suite.md).
+For full architecture and per-suite contracts, see [`docs/designs/emulator-benchmarking-suite.md`](../../docs/designs/emulator-benchmarking-suite.md) and [`docs/designs/empirical-workload-benchmarks.md`](../../docs/designs/empirical-workload-benchmarks.md) (empirical workload findings, optimization priorities, and scenarios 22–25).
