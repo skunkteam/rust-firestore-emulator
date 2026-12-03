@@ -279,7 +279,8 @@ impl ScenarioKey {
 /// Strongly typed active-scale workload parameters for a benchmark scenario.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ScenarioScale {
-    /// Suite 1 write/update workloads (`mvcc/partial_update_untouched`, `mvcc/mutated_bytes_950k`).
+    /// Suite 1 write/update workloads (`mvcc/partial_update_untouched`, `mvcc/mutated_bytes_950k`,
+    /// `mvcc/partial_update_nested_maps`).
     MvccWrite {
         /// Number of documents seeded and updated.
         docs: usize,
@@ -288,7 +289,8 @@ pub enum ScenarioScale {
         /// Payload string or blob byte length per document.
         payload_bytes: usize,
     },
-    /// Suite 1 versioned point-get workloads (`mvcc/point_get_latest`, `mvcc/point_get_read_time`).
+    /// Suite 1 versioned point-get workloads (`mvcc/point_get_latest`, `mvcc/point_get_read_time`,
+    /// `mvcc/batch_get_single`).
     MvccPointGet {
         /// Number of seeded documents.
         docs:      usize,
@@ -354,6 +356,8 @@ pub enum ScenarioScale {
         extra_collections: usize,
         /// Query `limit`.
         limit: usize,
+        /// Byte length of each target document's `blob_text` field.
+        payload_bytes: usize,
     },
     /// Suite 4 fan-out listener workload (`listeners/many_listeners_few_docs`).
     ListenerFanOut {
@@ -434,7 +438,8 @@ pub struct ScenarioParams {
     /// Active document count for the scenario, if applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docs: Option<usize>,
-    /// Active update rounds, MVCC revisions, parent collections, or listener rounds, if
+    /// Active update rounds, MVCC revisions, parent collections, listener rounds, or total
+    /// collection count (target + extra collections for `queries/high_collection_count`), if
     /// applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updates_or_rounds: Option<usize>,
@@ -660,6 +665,7 @@ impl ScenarioDescriptor {
                     target_docs,
                     extra_collections,
                     limit: 50,
+                    payload_bytes: 512,
                 }
             }
             ScenarioKey::ListenersManyListenersFewDocs => {
@@ -806,6 +812,7 @@ impl ScenarioDescriptor {
                 target_docs,
                 extra_collections,
                 limit,
+                ..
             } => {
                 params.docs = Some(target_docs + extra_collections);
                 params.updates_or_rounds = Some(extra_collections + 1);

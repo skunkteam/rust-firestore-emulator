@@ -1150,6 +1150,68 @@ fn report_markdown_warnings_modes_and_formatting() {
     assert!(md_du.contains("Duplicate scenario record"));
 }
 
+#[test]
+fn report_markdown_21_scenario_base_vs_25_scenario_head() {
+    let new_keys = [
+        ScenarioKey::MvccPartialUpdateNestedMaps,
+        ScenarioKey::MvccBatchGetSingle,
+        ScenarioKey::QueriesHighCollectionCount,
+        ScenarioKey::ListenersCrossServiceFanOut,
+    ];
+    let mode = ScaleMode::Balanced;
+    let full = full_catalog_snapshot("head25", mode);
+    assert_eq!(full.scenarios.len(), 25);
+    let mut base = full.clone();
+    base.provenance.name = "base21".to_owned();
+    base.scenarios.retain(|rec| {
+        !new_keys
+            .iter()
+            .any(|k| k.descriptor().canonical_id == rec.canonical_id)
+    });
+    assert_eq!(base.scenarios.len(), 21);
+
+    let md = render_comparison_markdown(&base, &full, None);
+    assert!(
+        !md.contains("> [!WARNING]"),
+        "unexpected warnings in 21-vs-25 comparison:\n{md}"
+    );
+    assert!(!md.contains("Provenance mismatch"));
+    assert!(!md.contains("Scenario parameters mismatch"));
+    assert!(!md.contains("Unknown scenario"));
+
+    for key in new_keys {
+        let desc = key.descriptor();
+        let id = desc.canonical_id;
+        let denom = desc.denominator(mode);
+        let retained = match desc.dhat_scope {
+            DhatScope::Retention => "— → 1.0 KiB",
+            DhatScope::Peak => "—",
+        };
+        let mem_row = format!(
+            "| `{id}` | {} | {denom} | {retained} | — → 2.0 KiB | — → 0 B (0 allocs) |",
+            desc.dhat_scope.table_label()
+        );
+        assert!(
+            md.contains(&mem_row),
+            "missing memory row `{mem_row}`:\n{md}"
+        );
+        let lat_row = format!("| `{id}` | {denom} | — → 100 ns | — |");
+        assert!(
+            md.contains(&lat_row),
+            "missing latency row `{lat_row}`:\n{md}"
+        );
+        assert!(md.contains(&format!("- `{id}`: `")));
+    }
+
+    // Pre-existing scenarios still compare `Some -> Some` cleanly.
+    let unchanged = ScenarioKey::MvccPointGetLatest.descriptor();
+    assert!(md.contains(&format!(
+        "| `{}` | {} | 100 ns → 100 ns (0.0%) | ~noise |",
+        unchanged.canonical_id,
+        unchanged.denominator(mode)
+    )));
+}
+
 #[tokio::test]
 async fn wire_unary_chunk_splitting_zero_len_and_errors() {
     let doc = Document {
@@ -1645,6 +1707,35 @@ async fn verify_retry_transaction_recovery(edition: Edition) {
     assert_eq!(final_doc.fields.get("count"), Some(&Value::integer(11)));
 
     project.clear_database(&root).await;
+}
+
+fn full_catalog_snapshot(name: &str, mode: ScaleMode) -> BaselineSnapshot {
+    let mut snapshot = sample_snapshot(name, SuiteFilter::ALL.to_vec(), mode.is_quick(), 0, 100.0);
+    snapshot.scenarios = all_scenarios()
+        .iter()
+        .map(|desc| ScenarioRecord {
+            canonical_id: desc.canonical_id.to_owned(),
+            dhat_scope: desc.dhat_scope,
+            denominator: desc.denominator(mode),
+            params: desc.params(mode),
+            latency: Some(LatencyMetrics {
+                median_ns: 100.0,
+                ci_low_ns: 99.0,
+                ci_high_ns: 101.0,
+                mean_ns: 100.0,
+                aborted_retries: None,
+            }),
+            memory: Some(MemoryMetrics {
+                retained_bytes:  matches!(desc.dhat_scope, DhatScope::Retention).then_some(1024),
+                residual_bytes:  0,
+                peak_bytes:      2048,
+                alloc_bytes:     0,
+                alloc_blocks:    0,
+                aborted_retries: None,
+            }),
+        })
+        .collect();
+    snapshot
 }
 
 fn sample_snapshot(

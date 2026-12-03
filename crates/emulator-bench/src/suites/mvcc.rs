@@ -188,13 +188,42 @@ pub(crate) async fn verify_smoke(
             )
         }
         (ScenarioKey::MvccPartialUpdateNestedMaps, ScenarioScale::MvccWrite { updates, .. }) => {
+            const UNTOUCHED_FIELDS: [&str; 8] = [
+                "task_id",
+                "correlation_id",
+                "error",
+                "created_at",
+                "routing",
+                "trace",
+                "payload",
+                "labels",
+            ];
             let doc_name = doc_path(&state.root, COL_MVCC_NESTED_MAPS, &doc_id(0));
             let before = fetch_doc(&state.client, &doc_name).await?;
+            if before.fields.len() != 10 {
+                return Err(format!(
+                    "{canonical_id}: expected 10 seeded top-level fields, got {:?}",
+                    before.fields.keys().collect::<Vec<_>>()
+                ));
+            }
             assert_field_eq(&before, "rev", &Value::integer(0))?;
             assert_field_eq(&before, "status", &Value::string("pending"))?;
+            for field in UNTOUCHED_FIELDS {
+                if !before.fields.contains_key(field) {
+                    return Err(format!(
+                        "{canonical_id}: seeded doc missing untouched field '{field}'"
+                    ));
+                }
+            }
             let _stats = run_measured(key, mode, state).await?;
             let after = fetch_doc(&state.client, &doc_name).await?;
             assert_update_time_advanced(&before, &after, canonical_id)?;
+            if after.fields.len() != 10 {
+                return Err(format!(
+                    "{canonical_id}: expected 10 top-level fields after updates, got {:?}",
+                    after.fields.keys().collect::<Vec<_>>()
+                ));
+            }
             assert_field_eq(
                 &after,
                 "rev",
@@ -205,16 +234,7 @@ pub(crate) async fn verify_smoke(
                 "status",
                 &Value::string(format!("step_{}", updates % 4)),
             )?;
-            for field in [
-                "task_id",
-                "correlation_id",
-                "error",
-                "created_at",
-                "routing",
-                "trace",
-                "payload",
-                "labels",
-            ] {
+            for field in UNTOUCHED_FIELDS {
                 assert_eq_val(
                     before.fields.get(field),
                     after.fields.get(field),

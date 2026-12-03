@@ -305,7 +305,7 @@ pub(crate) async fn wait_all_initial(
         })),
     )
     .await
-    .map_err(|_| format_handles_timeout(handles, timeout))?
+    .map_err(|_| format_initial_handles_timeout(handles, timeout))?
 }
 
 pub(crate) async fn wait_all_read_time(
@@ -313,12 +313,7 @@ pub(crate) async fn wait_all_read_time(
     min_ts: &Timestamp,
     timeout: Duration,
 ) -> Result<(), String> {
-    wait_read_times_iter(
-        handles,
-        handles.iter().map(|handle| (handle, min_ts)),
-        timeout,
-    )
-    .await
+    wait_read_times_iter(handles.iter().map(|handle| (handle, min_ts)), timeout).await
 }
 
 pub(crate) async fn wait_per_handle_read_times(
@@ -333,26 +328,63 @@ pub(crate) async fn wait_per_handle_read_times(
             min_timestamps.len()
         ));
     }
-    wait_read_times_iter(handles, handles.iter().zip(min_timestamps), timeout).await
+    wait_read_times_iter(handles.iter().zip(min_timestamps), timeout).await
 }
 
-async fn wait_read_times_iter<'a>(
-    handles: &'a [RawListenHandle],
-    pairs: impl Iterator<Item = (&'a RawListenHandle, &'a Timestamp)>,
-    timeout: Duration,
-) -> Result<(), String> {
+async fn wait_read_times_iter<'a, I>(pairs: I, timeout: Duration) -> Result<(), String>
+where
+    I: Iterator<Item = (&'a RawListenHandle, &'a Timestamp)> + Clone,
+{
     tokio::time::timeout(
         timeout,
-        try_join_all(pairs.map(|(handle, min_ts)| handle.wait_until_read_time(min_ts))),
+        try_join_all(
+            pairs
+                .clone()
+                .map(|(handle, min_ts)| handle.wait_until_read_time(min_ts)),
+        ),
     )
     .await
-    .map_err(|_| format_handles_timeout(handles, timeout))?
+    .map_err(|_| format_read_time_timeout(pairs, timeout))?
 }
 
-fn format_handles_timeout(handles: &[RawListenHandle], timeout: Duration) -> String {
+fn format_initial_handles_timeout(handles: &[RawListenHandle], timeout: Duration) -> String {
+    if let Some((idx, handle)) = handles
+        .iter()
+        .enumerate()
+        .find(|(_, handle)| handle.latest_read_time().is_none())
+    {
+        return format!("stream {idx}: {}", handle.format_timeout_error(timeout));
+    }
     handles.first().map_or_else(
         || format!("timed out after {timeout:?} waiting on listen streams"),
         |handle| handle.format_timeout_error(timeout),
+    )
+}
+
+fn format_read_time_timeout<'a>(
+    pairs: impl Iterator<Item = (&'a RawListenHandle, &'a Timestamp)>,
+    timeout: Duration,
+) -> String {
+    let mut first: Option<(usize, &RawListenHandle, &Timestamp)> = None;
+    for (idx, (handle, min_ts)) in pairs.enumerate() {
+        if first.is_none() {
+            first = Some((idx, handle, min_ts));
+        }
+        if handle.latest_read_time().as_ref() < Some(min_ts) {
+            return format!(
+                "stream {idx} (expected read_time >= {min_ts:?}): {}",
+                handle.format_timeout_error(timeout)
+            );
+        }
+    }
+    first.map_or_else(
+        || format!("timed out after {timeout:?} waiting on listen streams"),
+        |(idx, handle, min_ts)| {
+            format!(
+                "stream {idx} (expected read_time >= {min_ts:?}): {}",
+                handle.format_timeout_error(timeout)
+            )
+        },
     )
 }
 

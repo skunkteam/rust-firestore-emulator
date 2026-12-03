@@ -755,7 +755,7 @@ pub(crate) fn build_mvcc_blob_seed_writes(
 }
 
 /// Builds sequential `CommitRequest` batches seeding `revisions` (`1..=revisions`) across `docs`
-/// documents in `col_mvcc_versions` for Suite 1 #3/#4.
+/// documents in `col_mvcc_versions` for Suite 1 #3/#4/#23.
 #[must_use]
 pub(crate) fn build_mvcc_versions_seed_batches(
     root: &RootRef,
@@ -787,7 +787,8 @@ pub(crate) fn build_mvcc_versions_seed_batches(
 }
 
 /// Builds seed `Write` operations for Suite 1 `mvcc/partial_update_nested_maps`
-/// (`col_mvcc_nested_maps`), modeling short-string nested-map task documents (~1 KiB logical).
+/// (`col_mvcc_nested_maps`), modeling short-string nested-map task documents (~636 B logical:
+/// 10 top-level fields containing 5 nested maps across 2 levels).
 #[must_use]
 pub(crate) fn build_mvcc_nested_maps_seed_writes(
     root: &RootRef,
@@ -1489,6 +1490,27 @@ pub(crate) fn build_listeners_cross_service_round_commits(
         }
     }
     requests
+}
+
+/// Builds one atomic multi-service barrier `CommitRequest` updating
+/// `col_listen_svc_{s:02}/doc_0000` `epoch` to `epoch` across `0..services` with
+/// `update_mask: ["epoch"]` so all service listeners drain the final round's cross-service
+/// broadcast tail before timing or DHAT capture ends.
+#[must_use]
+pub(crate) fn build_listeners_cross_service_barrier_commit(
+    root: &RootRef,
+    services: usize,
+    epoch: usize,
+) -> RawRequest {
+    let db = database_name(root);
+    let epoch_val = to_i64(epoch);
+    let writes = (0..services)
+        .map(|svc_idx| {
+            let name = doc_path(root, &listen_service_collection(svc_idx), &doc_id(0));
+            update_write(name, fields!({ "epoch": epoch_val }), Some(vec!["epoch"]))
+        })
+        .collect();
+    commit_request(db, writes, Vec::new())
 }
 
 /// Builds Suite 5 seed `CommitRequest` batches (`tasks_svc_0..services`, guaranteeing

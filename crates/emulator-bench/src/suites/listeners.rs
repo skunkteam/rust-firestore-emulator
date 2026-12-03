@@ -15,10 +15,10 @@ use crate::{
     catalog::{ScaleMode, ScenarioKey, ScenarioScale},
     fixtures::{
         BENCH_SEED, COL_LISTEN_FEW, COL_LISTEN_MANY, SplitMix64, build_listen_doc_frame,
-        build_listen_query_frame, build_listeners_cross_service_round_commits,
-        build_listeners_enter_leave_round_commits, build_listeners_few_round_commits,
-        build_listeners_ordered_reset_round_commits, build_listeners_seed_writes, doc_id, doc_path,
-        field_filter, listen_service_collection,
+        build_listen_query_frame, build_listeners_cross_service_barrier_commit,
+        build_listeners_cross_service_round_commits, build_listeners_enter_leave_round_commits,
+        build_listeners_few_round_commits, build_listeners_ordered_reset_round_commits,
+        build_listeners_seed_writes, doc_id, doc_path, field_filter, listen_service_collection,
     },
     wire::{BenchClient, RawListenHandle},
 };
@@ -164,8 +164,14 @@ pub(crate) async fn seed(
             }
             wait_all_initial(&handles, LISTEN_TIMEOUT).await?;
             state.handles = handles;
-            state.requests =
+            let mut requests =
                 build_listeners_cross_service_round_commits(&state.root, services, rounds);
+            requests.push(build_listeners_cross_service_barrier_commit(
+                &state.root,
+                services,
+                rounds + 1,
+            ));
+            state.requests = requests;
         }
         other => unreachable!("unexpected scale {other:?} for listeners scenario {key:?}"),
     }
@@ -198,15 +204,21 @@ pub(crate) async fn run_measured(
                     state.handles.len()
                 ));
             }
-            let expected_requests = rounds * services;
+            let expected_requests = rounds * services + 1;
             if state.requests.len() != expected_requests {
                 return Err(format!(
                     "{canonical_id}: expected {expected_requests} commit requests, got {}",
                     state.requests.len()
                 ));
             }
-            for (round_idx, round_reqs) in state.requests.chunks_exact(services).enumerate() {
-                let mut round_ts = Vec::with_capacity(services);
+            let Some((barrier_req, round_requests)) = state.requests.split_last() else {
+                return Err(format!(
+                    "{canonical_id}: missing final cross-service barrier commit request"
+                ));
+            };
+            let mut round_ts = Vec::with_capacity(services);
+            for (round_idx, round_reqs) in round_requests.chunks_exact(services).enumerate() {
+                round_ts.clear();
                 for (svc_idx, req) in round_reqs.iter().enumerate() {
                     let resp: CommitResponse =
                         state.client.invoke_raw_decode(req).await.map_err(|s| {
@@ -225,6 +237,15 @@ pub(crate) async fn run_measured(
                 }
                 wait_per_handle_read_times(&state.handles, &round_ts, LISTEN_TIMEOUT).await?;
             }
+            let barrier_resp: CommitResponse = state
+                .client
+                .invoke_raw_decode(barrier_req)
+                .await
+                .map_err(|s| format!("cross-service barrier Commit failed: {s}"))?;
+            let barrier_ts = barrier_resp
+                .commit_time
+                .ok_or_else(|| "cross-service barrier Commit returned no commit_time".to_owned())?;
+            wait_all_read_time(&state.handles, &barrier_ts, LISTEN_TIMEOUT).await?;
             0
         }
         other => unreachable!("unexpected scale {other:?} for listeners::run_measured"),
@@ -322,26 +343,35 @@ pub(crate) async fn verify_smoke(
         ScenarioScale::ListenerCrossServiceFanOut {
             services, rounds, ..
         } => {
-            let last_svc = services
-                .checked_sub(1)
-                .ok_or_else(|| format!("{canonical_id}: services must be > 0"))?;
-            let first_col = listen_service_collection(0);
-            let last_col = listen_service_collection(last_svc);
-            let first_doc = doc_path(&state.root, &first_col, &doc_id(0));
-            let last_doc = doc_path(&state.root, &last_col, &doc_id(0));
-            let before_first = fetch_doc(&state.client, &first_doc).await?;
-            let before_last = fetch_doc(&state.client, &last_doc).await?;
+            if services == 0 {
+                return Err(format!("{canonical_id}: services must be > 0"));
+            }
+            let doc_names: Vec<String> = (0..services)
+                .map(|svc_idx| {
+                    let col = listen_service_collection(svc_idx);
+                    doc_path(&state.root, &col, &doc_id(0))
+                })
+                .collect();
+            let mut before_docs = Vec::with_capacity(services);
+            for doc_name in &doc_names {
+                let before = fetch_doc(&state.client, doc_name).await?;
+                assert_field_eq(&before, "epoch", &Value::integer(0))?;
+                before_docs.push(before);
+            }
 
             let _stats = run_measured(key, mode, state).await?;
             assert_all_init_resets(&state.handles, 1, canonical_id)?;
 
-            let expected_epoch = Value::integer(scale_to_i64(rounds, "rounds")?);
-            let after_first = fetch_doc(&state.client, &first_doc).await?;
-            let after_last = fetch_doc(&state.client, &last_doc).await?;
-            assert_update_time_advanced(&before_first, &after_first, canonical_id)?;
-            assert_update_time_advanced(&before_last, &after_last, canonical_id)?;
-            assert_field_eq(&after_first, "epoch", &expected_epoch)?;
-            assert_field_eq(&after_last, "epoch", &expected_epoch)
+            let barrier_epoch = rounds
+                .checked_add(1)
+                .ok_or_else(|| format!("{canonical_id}: rounds overflow"))?;
+            let expected_epoch = Value::integer(scale_to_i64(barrier_epoch, "barrier_epoch")?);
+            for (doc_name, before) in doc_names.iter().zip(&before_docs) {
+                let after = fetch_doc(&state.client, doc_name).await?;
+                assert_update_time_advanced(before, &after, canonical_id)?;
+                assert_field_eq(&after, "epoch", &expected_epoch)?;
+            }
+            Ok(())
         }
         other => unreachable!("unexpected scale {other:?} for listeners::verify_smoke"),
     }
