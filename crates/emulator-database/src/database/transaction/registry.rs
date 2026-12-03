@@ -714,7 +714,7 @@ impl RunningTransactions {
         telemetry: Option<Arc<ProjectTelemetry>>,
     ) -> Self {
         let instance_id = NEXT_INSTANCE_ID
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 cur.checked_add(1)
             })
             .expect("transaction registry instance_id exhausted");

@@ -12,6 +12,9 @@ on:
     types: [checks_requested]
     branches: ["master"]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -23,21 +26,17 @@ jobs:
       NEXTEST_PROFILE: ci
       PROPTEST_CASES: "128"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: "true"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
-      - name: Install Protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install cargo-nextest and just
+      - name: Install protoc, cargo-nextest, and just
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest,just
+          tool: protoc,cargo-nextest,just
       - name: Run Rust test suite
         run: just test
 
@@ -45,7 +44,7 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt
@@ -60,22 +59,18 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: "true"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install Protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install just
+      - name: Install protoc and just
         uses: taiki-e/install-action@v2
         with:
-          tool: just
+          tool: protoc,just
       - name: Linting
         run: just clippy
 
@@ -83,24 +78,20 @@ jobs:
     name: Compatibility test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: "true"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
-      - name: Install Protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install just
+      - name: Install protoc and just
         uses: taiki-e/install-action@v2
         with:
-          tool: just
-      - uses: actions/setup-node@v6
+          tool: protoc,just
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: test-suite/package-lock.json
       - name: Install test-suite dependencies
@@ -128,17 +119,17 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: "true"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
-      - name: Install Protoc
-        uses: arduino/setup-protoc@v3
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          tool: protoc
       - name: Verify tag matches Cargo.toml version
         shell: bash
         run: |
@@ -161,7 +152,7 @@ jobs:
           cd -
       - name: Publish
         # More info at: https://github.com/softprops/action-gh-release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           # Will be accessible at:
           # - https://github.com/skunkteam/rust-firestore-emulator/releases/latest/download/firestore-emulator.tar.gz
@@ -182,15 +173,17 @@ jobs:
   #     contents: write
   #   steps:
   #     - name: Checkout
-  #       uses: actions/checkout@v6
+  #       uses: actions/checkout@v7
   #       with:
   #         submodules: "true"
   #     - uses: dtolnay/rust-toolchain@master
   #       with:
-  #         toolchain: "1.90.0"
+  #         toolchain: "1.100.1"
   #     - uses: Swatinem/rust-cache@v2
-  #     - name: Install Protoc
-  #       uses: arduino/setup-protoc@v3
+  #     - name: Install protoc
+  #       uses: taiki-e/install-action@v2
+  #       with:
+  #         tool: protoc
   #     - name: Build
   #       run: cargo build --release --no-default-features
   #     - name: Package
@@ -201,7 +194,7 @@ jobs:
   #         cd -
   #     - name: Publish
   #       # More info at: https://github.com/softprops/action-gh-release
-  #       uses: softprops/action-gh-release@v2
+  #       uses: softprops/action-gh-release@v3
   #       with:
   #         # Will be accessible at:
   #         # - https://github.com/skunkteam/rust-firestore-emulator/releases/latest/download/firestore-emulator-arm64.tar.gz
@@ -212,19 +205,17 @@ jobs:
   #   name: Code coverage
   #   runs-on: ubuntu-latest
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@v7
   #       with:
   #         submodules: "true"
   #     - uses: dtolnay/rust-toolchain@master
   #       with:
-  #         toolchain: "1.90.0"
+  #         toolchain: "1.100.1"
   #         components: llvm-tools-preview
   #     - uses: Swatinem/rust-cache@v2
-  #     - name: Install Protoc
-  #       uses: arduino/setup-protoc@v3
-  #     - name: Install cargo-llvm-cov and cargo-nextest
+  #     - name: Install protoc, cargo-llvm-cov, and cargo-nextest
   #       uses: taiki-e/install-action@v2
   #       with:
-  #         tool: cargo-llvm-cov,cargo-nextest
+  #         tool: protoc,cargo-llvm-cov,cargo-nextest
   #     - name: Generate code coverage
   #       run: cargo llvm-cov nextest --workspace --ignore-filename-regex '(OUT_DIR|google\.firestore\.v1\.rs|ui_assets\.rs|crates[\\/]emulator-tests[\\/])'

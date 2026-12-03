@@ -200,7 +200,7 @@ impl<'a, T> OrderedUpdates<'a, T> {
             Self::Empty => Vec::new(),
             Self::One(_, item) => vec![map(item)],
             Self::Many(mut items) => {
-                items.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                items.sort_unstable_by_key(|(a, _)| *a);
                 items.into_iter().map(|(_, item)| map(item)).collect()
             }
         }

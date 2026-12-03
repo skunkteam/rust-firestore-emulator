@@ -54,7 +54,7 @@
           packages = with pkgs; [
             # Nix language server and formatter.
             nixd
-            nixfmt-rfc-style
+            nixfmt
             # Additional project dependencies.
             just
             nodejs

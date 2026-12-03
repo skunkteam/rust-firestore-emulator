@@ -13,7 +13,7 @@ use crate::error::Result;
 pub(super) fn execute(stage: Stage, docs: Vec<Document>) -> Result<Vec<Document>> {
     let distinct_map = single_map_stage(&stage, "distinct")?;
     let mut entries: Vec<(&String, &Value)> = distinct_map.iter().collect();
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    entries.sort_by_key(|(a, _)| *a);
 
     let mut seen = BTreeSet::new();
     let mut distinct_docs = Vec::new();
