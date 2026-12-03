@@ -21,9 +21,14 @@ export function svg(
   ...values: unknown[]
 ): TemplateResult;
 
+export function mathml(
+  strings: TemplateStringsArray,
+  ...values: unknown[]
+): TemplateResult;
+
 export function render(
   value: unknown,
-  container: HTMLElement | DocumentFragment,
+  container: HTMLElement | SVGElement | DocumentFragment,
   options?: RenderOptions
 ): unknown;
 
