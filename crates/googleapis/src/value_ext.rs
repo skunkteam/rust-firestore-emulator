@@ -209,7 +209,85 @@ impl Value {
     }
 
     pub fn storage_eq(&self, other: &Self) -> bool {
-        match (self.value_type.as_ref(), other.value_type.as_ref()) {
+        if let (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) =
+            (self.value_type.as_ref(), other.value_type.as_ref())
+        {
+            return a.storage_eq(b);
+        }
+        let mut stack = Vec::new();
+        Self::storage_eq_step(self, other, &mut stack) && Self::drain_storage_eq(&mut stack)
+    }
+
+    pub fn storage_eq_with_stack<'a>(
+        &'a self,
+        other: &'a Self,
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        stack.clear();
+        Self::storage_eq_step(self, other, stack) && Self::drain_storage_eq(stack)
+    }
+
+    pub fn fields_storage_eq(a: &HashMap<String, Self>, b: &HashMap<String, Self>) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        if a.is_empty() {
+            return true;
+        }
+        let mut stack = Vec::new();
+        for (k, v) in a {
+            let Some(ov) = b.get(k) else {
+                return false;
+            };
+            if !Self::storage_eq_step(v, ov, &mut stack) {
+                return false;
+            }
+        }
+        Self::drain_storage_eq(&mut stack)
+    }
+
+    pub(crate) fn push_fields_storage_eq<'a>(
+        a: &'a HashMap<String, Self>,
+        b: &'a HashMap<String, Self>,
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for (k, v) in a {
+            let Some(ov) = b.get(k) else {
+                return false;
+            };
+            stack.push((v, ov));
+        }
+        true
+    }
+
+    fn push_named_args_options<'a>(
+        name_a: &str,
+        args_a: &'a [Self],
+        options_a: &'a HashMap<String, Self>,
+        name_b: &str,
+        args_b: &'a [Self],
+        options_b: &'a HashMap<String, Self>,
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        if name_a != name_b || args_a.len() != args_b.len() {
+            return false;
+        }
+        if !Self::push_fields_storage_eq(options_a, options_b, stack) {
+            return false;
+        }
+        stack.extend(args_a.iter().zip(args_b));
+        true
+    }
+
+    fn storage_eq_step<'a>(
+        lhs: &'a Self,
+        rhs: &'a Self,
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        match (lhs.value_type.as_ref(), rhs.value_type.as_ref()) {
             (None, None) => true,
             (Some(ValueType::NullValue(a)), Some(ValueType::NullValue(b))) => a == b,
             (Some(ValueType::BooleanValue(a)), Some(ValueType::BooleanValue(b))) => a == b,
@@ -219,17 +297,24 @@ impl Value {
             }
             (Some(ValueType::TimestampValue(a)), Some(ValueType::TimestampValue(b))) => a == b,
             (Some(ValueType::StringValue(a)), Some(ValueType::StringValue(b))) => a == b,
-            (Some(ValueType::BytesValue(a)), Some(ValueType::BytesValue(b))) => a == b,
+            (Some(ValueType::BytesValue(a)), Some(ValueType::BytesValue(b))) => {
+                (a.as_ptr() == b.as_ptr() && a.len() == b.len()) || a == b
+            }
             (Some(ValueType::ReferenceValue(a)), Some(ValueType::ReferenceValue(b))) => a == b,
             (Some(ValueType::GeoPointValue(a)), Some(ValueType::GeoPointValue(b))) => {
                 a.latitude.to_bits() == b.latitude.to_bits()
                     && a.longitude.to_bits() == b.longitude.to_bits()
             }
             (Some(ValueType::ArrayValue(a)), Some(ValueType::ArrayValue(b))) => {
-                a.values.len() == b.values.len()
-                    && a.values.iter().zip(&b.values).all(|(x, y)| x.storage_eq(y))
+                if a.values.len() != b.values.len() {
+                    return false;
+                }
+                stack.extend(a.values.iter().zip(&b.values));
+                true
             }
-            (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) => a.storage_eq(b),
+            (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) => {
+                a.storage_eq_with_stack(b, stack)
+            }
             (Some(ValueType::FieldReferenceValue(a)), Some(ValueType::FieldReferenceValue(b))) => {
                 a == b
             }
@@ -238,28 +323,39 @@ impl Value {
                 Some(ValueType::VariableReferenceValue(b)),
             ) => a == b,
             (Some(ValueType::FunctionValue(a)), Some(ValueType::FunctionValue(b))) => {
-                a.name == b.name
-                    && a.args.len() == b.args.len()
-                    && a.args.iter().zip(&b.args).all(|(x, y)| x.storage_eq(y))
-                    && Self::fields_storage_eq(&a.options, &b.options)
+                Self::push_named_args_options(
+                    &a.name, &a.args, &a.options, &b.name, &b.args, &b.options, stack,
+                )
             }
             (Some(ValueType::PipelineValue(a)), Some(ValueType::PipelineValue(b))) => {
-                a.stages.len() == b.stages.len()
-                    && a.stages.iter().zip(&b.stages).all(|(x, y)| {
+                if a.stages.len() != b.stages.len()
+                    || !a.stages.iter().zip(&b.stages).all(|(x, y)| {
                         x.name == y.name
                             && x.args.len() == y.args.len()
-                            && x.args.iter().zip(&y.args).all(|(xa, ya)| xa.storage_eq(ya))
-                            && Self::fields_storage_eq(&x.options, &y.options)
+                            && x.options.len() == y.options.len()
                     })
+                {
+                    return false;
+                }
+                for (x, y) in a.stages.iter().zip(&b.stages) {
+                    if !Self::push_fields_storage_eq(&x.options, &y.options, stack) {
+                        return false;
+                    }
+                    stack.extend(x.args.iter().zip(&y.args));
+                }
+                true
             }
             _ => false,
         }
     }
 
-    pub fn fields_storage_eq(a: &HashMap<String, Self>, b: &HashMap<String, Self>) -> bool {
-        a.len() == b.len()
-            && a.iter()
-                .all(|(k, v)| b.get(k).is_some_and(|ov| v.storage_eq(ov)))
+    fn drain_storage_eq<'a>(stack: &mut Vec<(&'a Value, &'a Value)>) -> bool {
+        while let Some((lhs, rhs)) = stack.pop() {
+            if !Self::storage_eq_step(lhs, rhs, stack) {
+                return false;
+            }
+        }
+        true
     }
 
     fn value_type_order(&self) -> u8 {
@@ -749,6 +845,7 @@ impl<T: Into<Value>> From<Option<T>> for Value {
 mod tests {
     use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
+    use bytes::Bytes;
     use googletest::prelude::*;
     use itertools::Itertools;
 
@@ -1023,6 +1120,283 @@ mod tests {
         };
         expect_that!(var_a1.storage_eq(&var_a2), eq(true));
         expect_that!(var_a1.storage_eq(&var_b), eq(false));
+    }
+
+    #[gtest]
+    fn storage_eq_bytes_fast_path_and_distinct_allocations() {
+        let shared = Bytes::from(vec![1_u8, 2, 3, 4, 5]);
+        let cloned = shared.clone();
+        expect_eq!(shared.as_ptr(), cloned.as_ptr());
+        expect_eq!(shared.len(), cloned.len());
+
+        let v_shared = Value::bytes(shared.clone());
+        let v_cloned = Value::bytes(cloned);
+        let mut stack = Vec::new();
+        expect_true!(v_shared.storage_eq(&v_cloned));
+        expect_true!(v_shared.storage_eq_with_stack(&v_cloned, &mut stack));
+        expect_true!(stack.is_empty());
+
+        // Same starting pointer, different slice lengths must not match.
+        let short = Value::bytes(shared.slice(0..2));
+        let long = Value::bytes(shared.slice(0..4));
+        expect_false!(short.storage_eq(&long));
+        expect_false!(short.storage_eq_with_stack(&long, &mut stack));
+
+        // Empty slices with distinct pointers compare equal.
+        let empty_a = Value::bytes(Bytes::new());
+        let empty_b = Value::bytes(shared.slice(5..5));
+        expect_true!(empty_a.storage_eq(&empty_b));
+        expect_true!(empty_a.storage_eq_with_stack(&empty_b, &mut stack));
+
+        // Distinct allocations with equal vs unequal bytes.
+        let distinct_eq_a = Value::bytes(Bytes::from(vec![9_u8, 8, 7, 6]));
+        let distinct_eq_b = Value::bytes(Bytes::from(vec![9_u8, 8, 7, 6]));
+        let distinct_ne = Value::bytes(Bytes::from(vec![9_u8, 8, 7, 5]));
+        if let (Some(ValueType::BytesValue(ba)), Some(ValueType::BytesValue(bb))) = (
+            distinct_eq_a.value_type.as_ref(),
+            distinct_eq_b.value_type.as_ref(),
+        ) {
+            expect_ne!(ba.as_ptr(), bb.as_ptr());
+        } else {
+            panic!("expected BytesValue");
+        }
+        expect_true!(distinct_eq_a.storage_eq(&distinct_eq_b));
+        expect_true!(distinct_eq_a.storage_eq_with_stack(&distinct_eq_b, &mut stack));
+        expect_false!(distinct_eq_a.storage_eq(&distinct_ne));
+        expect_false!(distinct_eq_a.storage_eq_with_stack(&distinct_ne, &mut stack));
+    }
+
+    #[gtest]
+    fn storage_eq_deeply_nested_containers_do_not_overflow_stack() {
+        const DEPTH: usize = 600;
+
+        fn build_deep_array_map(depth: usize, leaf: Value) -> Value {
+            let mut current = leaf;
+            for level in 0..depth {
+                current = if level % 2 == 0 {
+                    Value::array(vec![current])
+                } else {
+                    Value::map(HashMap::from([("child".to_string(), current)]))
+                };
+            }
+            current
+        }
+
+        let deep_a = build_deep_array_map(DEPTH, Value::integer(42));
+        let deep_a_copy = build_deep_array_map(DEPTH, Value::integer(42));
+        let deep_b_diff_type = build_deep_array_map(DEPTH, Value::double(42.0));
+
+        {
+            let mut stack = Vec::new();
+            expect_true!(deep_a.storage_eq(&deep_a_copy));
+            expect_true!(deep_a.storage_eq_with_stack(&deep_a_copy, &mut stack));
+            expect_true!(stack.is_empty());
+
+            expect_false!(deep_a.storage_eq(&deep_b_diff_type));
+            expect_false!(deep_a.storage_eq_with_stack(&deep_b_diff_type, &mut stack));
+            expect_true!(stack.is_empty());
+        }
+
+        let fields_a = HashMap::from([("root".to_string(), deep_a)]);
+        let fields_a_copy = HashMap::from([("root".to_string(), deep_a_copy)]);
+        let fields_b_diff = HashMap::from([("root".to_string(), deep_b_diff_type)]);
+        expect_true!(Value::fields_storage_eq(&fields_a, &fields_a_copy));
+        expect_false!(Value::fields_storage_eq(&fields_a, &fields_b_diff));
+        expect_true!(Value::fields_storage_eq(&HashMap::new(), &HashMap::new()));
+
+        // Deeply nested FunctionValue / PipelineValue chains also run iteratively.
+        let mut stack = Vec::new();
+        let mut func_a = Value::integer(1);
+        let mut func_b = Value::integer(1);
+        for level in 0..DEPTH {
+            func_a = Value {
+                value_type: Some(ValueType::FunctionValue(Function {
+                    name:    "wrap".to_string(),
+                    args:    vec![func_a],
+                    options: HashMap::from([("k".to_string(), Value::integer(level as i64))]),
+                })),
+            };
+            func_b = Value {
+                value_type: Some(ValueType::FunctionValue(Function {
+                    name:    "wrap".to_string(),
+                    args:    vec![func_b],
+                    options: HashMap::from([("k".to_string(), Value::integer(level as i64))]),
+                })),
+            };
+        }
+        expect_true!(func_a.storage_eq(&func_b));
+        expect_true!(func_a.storage_eq_with_stack(&func_b, &mut stack));
+
+        let mut pipe_a = Value::integer(1);
+        let mut pipe_b = Value::integer(1);
+        for level in 0..DEPTH {
+            pipe_a = Value {
+                value_type: Some(ValueType::PipelineValue(Pipeline {
+                    stages: vec![Stage {
+                        name:    "stage".to_string(),
+                        args:    vec![pipe_a],
+                        options: HashMap::from([("k".to_string(), Value::integer(level as i64))]),
+                    }],
+                })),
+            };
+            pipe_b = Value {
+                value_type: Some(ValueType::PipelineValue(Pipeline {
+                    stages: vec![Stage {
+                        name:    "stage".to_string(),
+                        args:    vec![pipe_b],
+                        options: HashMap::from([("k".to_string(), Value::integer(level as i64))]),
+                    }],
+                })),
+            };
+        }
+        expect_true!(pipe_a.storage_eq(&pipe_b));
+        expect_true!(pipe_a.storage_eq_with_stack(&pipe_b, &mut stack));
+    }
+
+    #[gtest]
+    fn storage_eq_with_stack_clears_leftover_pairs_after_early_mismatch() {
+        let mismatch_lhs = Value::array(vec![
+            Value::array(vec![Value::integer(1), Value::integer(2)]),
+            Value::array(vec![Value::integer(3), Value::integer(4)]),
+        ]);
+        let mismatch_rhs = Value::array(vec![
+            Value::array(vec![Value::integer(1), Value::integer(2)]),
+            Value::array(vec![Value::integer(99), Value::integer(4)]),
+        ]);
+
+        let mut stack = Vec::new();
+        expect_false!(mismatch_lhs.storage_eq_with_stack(&mismatch_rhs, &mut stack));
+        expect_false!(stack.is_empty());
+
+        let equal_lhs = Value::map(HashMap::from([
+            ("a".to_string(), Value::string("ok")),
+            ("b".to_string(), Value::array(vec![Value::boolean(true)])),
+        ]));
+        let equal_rhs = equal_lhs.clone();
+        expect_true!(equal_lhs.storage_eq_with_stack(&equal_rhs, &mut stack));
+        expect_true!(stack.is_empty());
+
+        // FunctionValue and PipelineValue metadata/options validation.
+        let fn_base = Value {
+            value_type: Some(ValueType::FunctionValue(Function {
+                name:    "add".to_string(),
+                args:    vec![Value::integer(1), Value::integer(2)],
+                options: HashMap::from([("mode".to_string(), Value::string("strict"))]),
+            })),
+        };
+        let fn_diff_name = Value {
+            value_type: Some(ValueType::FunctionValue(Function {
+                name:    "sub".to_string(),
+                args:    vec![Value::integer(1), Value::integer(2)],
+                options: HashMap::from([("mode".to_string(), Value::string("strict"))]),
+            })),
+        };
+        let fn_diff_args_len = Value {
+            value_type: Some(ValueType::FunctionValue(Function {
+                name:    "add".to_string(),
+                args:    vec![Value::integer(1)],
+                options: HashMap::from([("mode".to_string(), Value::string("strict"))]),
+            })),
+        };
+        let fn_diff_opt_len = Value {
+            value_type: Some(ValueType::FunctionValue(Function {
+                name:    "add".to_string(),
+                args:    vec![Value::integer(1), Value::integer(2)],
+                options: HashMap::new(),
+            })),
+        };
+        let fn_diff_opt_key = Value {
+            value_type: Some(ValueType::FunctionValue(Function {
+                name:    "add".to_string(),
+                args:    vec![Value::integer(1), Value::integer(2)],
+                options: HashMap::from([("other".to_string(), Value::string("strict"))]),
+            })),
+        };
+        let fn_clone = fn_base.clone();
+        expect_false!(fn_base.storage_eq_with_stack(&fn_diff_name, &mut stack));
+        expect_false!(fn_base.storage_eq_with_stack(&fn_diff_args_len, &mut stack));
+        expect_false!(fn_base.storage_eq_with_stack(&fn_diff_opt_len, &mut stack));
+        expect_false!(fn_base.storage_eq_with_stack(&fn_diff_opt_key, &mut stack));
+        expect_true!(fn_base.storage_eq_with_stack(&fn_clone, &mut stack));
+        expect_true!(stack.is_empty());
+
+        let pipe_base = Value {
+            value_type: Some(ValueType::PipelineValue(Pipeline {
+                stages: vec![
+                    Stage {
+                        name:    "where".to_string(),
+                        args:    vec![Value::boolean(true)],
+                        options: HashMap::from([("opt".to_string(), Value::integer(1))]),
+                    },
+                    Stage {
+                        name:    "limit".to_string(),
+                        args:    vec![Value::integer(10)],
+                        options: HashMap::new(),
+                    },
+                ],
+            })),
+        };
+        let pipe_diff_stages_len = Value {
+            value_type: Some(ValueType::PipelineValue(Pipeline {
+                stages: vec![Stage {
+                    name:    "where".to_string(),
+                    args:    vec![Value::boolean(true)],
+                    options: HashMap::from([("opt".to_string(), Value::integer(1))]),
+                }],
+            })),
+        };
+        let pipe_diff_stage_name = Value {
+            value_type: Some(ValueType::PipelineValue(Pipeline {
+                stages: vec![
+                    Stage {
+                        name:    "where".to_string(),
+                        args:    vec![Value::boolean(true)],
+                        options: HashMap::from([("opt".to_string(), Value::integer(1))]),
+                    },
+                    Stage {
+                        name:    "offset".to_string(),
+                        args:    vec![Value::integer(10)],
+                        options: HashMap::new(),
+                    },
+                ],
+            })),
+        };
+        let pipe_diff_opt_key = Value {
+            value_type: Some(ValueType::PipelineValue(Pipeline {
+                stages: vec![
+                    Stage {
+                        name:    "where".to_string(),
+                        args:    vec![Value::boolean(true)],
+                        options: HashMap::from([("wrong".to_string(), Value::integer(1))]),
+                    },
+                    Stage {
+                        name:    "limit".to_string(),
+                        args:    vec![Value::integer(10)],
+                        options: HashMap::new(),
+                    },
+                ],
+            })),
+        };
+        let pipe_clone = pipe_base.clone();
+        expect_false!(pipe_base.storage_eq_with_stack(&pipe_diff_stages_len, &mut stack));
+        expect_false!(pipe_base.storage_eq_with_stack(&pipe_diff_stage_name, &mut stack));
+        expect_false!(pipe_base.storage_eq_with_stack(&pipe_diff_opt_key, &mut stack));
+        expect_true!(pipe_base.storage_eq_with_stack(&pipe_clone, &mut stack));
+        expect_true!(stack.is_empty());
+    }
+
+    #[gtest]
+    fn storage_eq_with_stack_scalar_fast_path_does_not_allocate() {
+        let int_a = Value::integer(7);
+        let int_b = Value::integer(7);
+        let dbl = Value::double(7.0);
+        let str_a = Value::string("abc");
+        let str_b = Value::string("abc");
+        let mut stack = Vec::new();
+        expect_true!(int_a.storage_eq_with_stack(&int_b, &mut stack));
+        expect_false!(int_a.storage_eq_with_stack(&dbl, &mut stack));
+        expect_true!(str_a.storage_eq_with_stack(&str_b, &mut stack));
+        expect_eq!(stack.capacity(), 0);
     }
 
     #[gtest]

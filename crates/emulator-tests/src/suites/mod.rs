@@ -10,4 +10,5 @@ mod snapshot;
 mod structured_query;
 mod transactions_mvcc;
 mod transforms_preconditions;
+mod usage_summary;
 mod vector_search;

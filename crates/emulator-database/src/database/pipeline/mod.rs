@@ -262,7 +262,7 @@ mod tests {
         .await
         .unwrap();
 
-        let collections_guard = db.collections.write().await;
+        let collections_guard = db.collections.write_guard_for_test().await;
         let mut fut = Box::pin(execute(
             &db,
             &root,
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(docs[0].fields.get("v"), Some(&Value::integer(1)));
         assert!(docs[0].update_time.unwrap() <= read_time);
 
-        let collections_guard = db.collections.write().await;
+        let collections_guard = db.collections.write_guard_for_test().await;
         let mut filtered_empty_fut = Box::pin(execute(
             &db,
             &root,

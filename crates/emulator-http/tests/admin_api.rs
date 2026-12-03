@@ -5066,3 +5066,681 @@ async fn test_emulator_no_cors_headers_and_options_preflight_rejection() -> Resu
 
     Ok(())
 }
+
+fn assert_compact_utc_stamp(utc: &str) {
+    assert_eq!(utc.len(), 16, "utc={utc}");
+    assert_eq!(utc.as_bytes()[8], b'T', "utc={utc}");
+    assert_eq!(utc.as_bytes()[15], b'Z', "utc={utc}");
+    assert!(
+        utc.bytes()
+            .enumerate()
+            .all(|(i, b)| i == 8 || i == 15 || b.is_ascii_digit()),
+        "utc={utc}"
+    );
+}
+
+fn compact_utc_from_rfc3339(ts: &str) -> String {
+    let without_frac = ts
+        .split_once('.')
+        .map(|(head, _)| head)
+        .unwrap_or_else(|| ts.strip_suffix('Z').expect("RFC3339 timestamp ends with Z"));
+    let compact: String = without_frac
+        .chars()
+        .filter(|ch| *ch != '-' && *ch != ':')
+        .collect();
+    format!("{compact}Z")
+}
+
+fn extract_usage_summary_filename(headers: &HeaderMap, context: &str) -> String {
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+        "{context}: Content-Type"
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache"),
+        "{context}: Cache-Control"
+    );
+    assert_no_cors_headers(headers, context);
+
+    let disposition = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_else(|| panic!("{context}: missing Content-Disposition header"));
+    let filename = disposition
+        .strip_prefix("inline; filename=\"")
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or_else(|| {
+            panic!("{context}: expected inline Content-Disposition filename, got {disposition}")
+        });
+    assert!(
+        filename.ends_with(".json"),
+        "{context}: filename={filename}"
+    );
+    let stem = filename.strip_suffix(".json").unwrap();
+    let (_, utc) = stem
+        .rsplit_once('-')
+        .unwrap_or_else(|| panic!("{context}: expected -<UTC>.json suffix, got {filename}"));
+    assert_compact_utc_stamp(utc);
+    filename.to_owned()
+}
+
+const EXPECTED_GRPC_METHOD_KEYS: [&str; 18] = [
+    "getDocument",
+    "batchGetDocuments",
+    "commit",
+    "createDocument",
+    "listDocuments",
+    "updateDocument",
+    "deleteDocument",
+    "beginTransaction",
+    "rollback",
+    "runQuery",
+    "executePipeline",
+    "runAggregationQuery",
+    "partitionQuery",
+    "write",
+    "listen",
+    "listCollectionIds",
+    "batchWrite",
+    "other",
+];
+
+#[gtest]
+#[tokio::test]
+async fn test_usage_summary_get_head_empty_and_populated_and_headers() -> Result<()> {
+    use emulator_database::DatabaseUsageSummary;
+    use emulator_http::GrpcRpcSnapshot;
+
+    let (_project, client, _) = spawn_server(false).await?;
+
+    // 1. Empty emulator GET returns 200 OK, inline JSON filename synced with generatedAt, empty
+    //    liveDatabases, and zeroed cumulativeSinceBoot including all 18 rpcs.grpc keys.
+    let empty_get = client.get("/emulator/v1/usage-summary").send().await?;
+    expect_eq!(empty_get.status(), StatusCode::OK);
+    let empty_filename = extract_usage_summary_filename(empty_get.headers(), "empty GET");
+    expect_that!(
+        empty_filename,
+        starts_with("firestore-emulator-usage-summary-")
+    );
+    let empty_json: serde_json::Value = empty_get.json().await?;
+
+    let generated_at = empty_json["metadata"]["generatedAt"].as_str().unwrap();
+    let expected_utc = compact_utc_from_rfc3339(generated_at);
+    expect_that!(
+        empty_filename,
+        ends_with(format!("-{expected_utc}.json").as_str())
+    );
+    expect_eq!(empty_json["metadata"]["schemaVersion"], 1);
+    expect_eq!(
+        empty_json["metadata"]["emulatorVersion"],
+        env!("CARGO_PKG_VERSION")
+    );
+    expect_eq!(empty_json["metadata"]["containsResourceNames"], true);
+    expect_true!(empty_json["metadata"]["uptimeMs"].is_u64());
+    expect_true!(empty_json["metadata"]["summaryGenerationMs"].is_u64());
+    expect_eq!(
+        empty_json["metadata"]["config"],
+        json!({
+            "defaultEnterprise": false,
+            "longContentionTimeout": false,
+            "writeTimeoutMs": 2000,
+            "readTimeoutMs": 5000,
+            "transactionIdleTimeoutMs": 60000,
+            "transactionMaxLifetimeMs": 270000,
+        })
+    );
+    expect_eq!(empty_json["liveDatabases"], json!([]));
+    expect_eq!(empty_json["cumulativeSinceBoot"]["databaseClearsTotal"], 0);
+    expect_eq!(empty_json["cumulativeSinceBoot"]["importsTotal"], 0);
+    expect_eq!(
+        empty_json["cumulativeSinceBoot"]["contention"],
+        json!({
+            "woundsTotal": 0,
+            "timeoutsTotal": 0,
+            "upgradeAbortsTotal": 0,
+            "writeBatchRetriesTotal": 0,
+            "optimisticWriteSkewAbortsTotal": 0,
+            "expiredTransactionsTotal": 0,
+        })
+    );
+
+    let grpc_obj = empty_json["cumulativeSinceBoot"]["rpcs"]["grpc"]
+        .as_object()
+        .expect("rpcs.grpc object");
+    expect_eq!(grpc_obj.len(), EXPECTED_GRPC_METHOD_KEYS.len());
+    for key in EXPECTED_GRPC_METHOD_KEYS {
+        expect_eq!(
+            grpc_obj.get(key),
+            Some(&json!({ "ok": 0, "error": 0, "cancelled": 0, "inFlight": 0 })),
+            "key={key}"
+        );
+    }
+    let parsed_grpc: GrpcRpcSnapshot =
+        serde_json::from_value(empty_json["cumulativeSinceBoot"]["rpcs"]["grpc"].clone())?;
+    expect_eq!(parsed_grpc, GrpcRpcSnapshot::default());
+
+    // 2. Empty emulator HEAD returns 200 OK with headers and an empty body.
+    let empty_head = client
+        .request(Method::HEAD, "/emulator/v1/usage-summary")
+        .send()
+        .await?;
+    expect_eq!(empty_head.status(), StatusCode::OK);
+    let empty_head_filename = extract_usage_summary_filename(empty_head.headers(), "empty HEAD");
+    expect_that!(
+        empty_head_filename,
+        starts_with("firestore-emulator-usage-summary-")
+    );
+    expect_true!(empty_head.bytes().await?.is_empty());
+
+    // 3. Seed two databases (including nested subcollection with concrete IDs/values) and clear a
+    //    third database so cumulativeSinceBoot reflects the clear.
+    expect_eq!(
+        client
+            .post(
+                "/v1/projects/demo/databases/(default)/documents/users/alice-secret-doc-id/orders?\
+                 documentId=order-secret-id",
+            )
+            .json(&json!({ "fields": { "note": { "stringValue": "secret-field-value" } } }))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    expect_eq!(
+        client
+            .post("/v1/projects/demo/databases/analytics/documents/events?documentId=ev-1")
+            .json(&json!({ "fields": { "n": { "integerValue": "7" } } }))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    expect_eq!(
+        client
+            .post("/v1/projects/demo/databases/cleared-db/documents/tmp?documentId=t1")
+            .json(&json!({ "fields": { "k": { "booleanValue": true } } }))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    expect_eq!(
+        client
+            .delete("/emulator/v1/projects/demo/databases/cleared-db")
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let populated_get = client.get("/emulator/v1/usage-summary").send().await?;
+    expect_eq!(populated_get.status(), StatusCode::OK);
+    let pop_filename = extract_usage_summary_filename(populated_get.headers(), "populated GET");
+    expect_that!(
+        pop_filename,
+        starts_with("firestore-emulator-usage-summary-")
+    );
+    let pop_text = populated_get.text().await?;
+    expect_false!(pop_text.contains("alice-secret-doc-id"));
+    expect_false!(pop_text.contains("order-secret-id"));
+    expect_false!(pop_text.contains("secret-field-value"));
+
+    let pop_json: serde_json::Value = serde_json::from_str(&pop_text)?;
+    let dbs: Vec<DatabaseUsageSummary> = serde_json::from_value(pop_json["liveDatabases"].clone())?;
+    expect_eq!(dbs.len(), 2);
+    expect_eq!(
+        dbs[0].name.to_string(),
+        "projects/demo/databases/(default)/documents"
+    );
+    expect_eq!(
+        dbs[1].name.to_string(),
+        "projects/demo/databases/analytics/documents"
+    );
+    expect_eq!(dbs[0].collections.len(), 1);
+    expect_eq!(dbs[0].collections[0].path_template, "users/{doc}/orders");
+    expect_eq!(dbs[0].live_documents, 1);
+    expect_eq!(pop_json["cumulativeSinceBoot"]["databaseClearsTotal"], 1);
+
+    let populated_head = client
+        .request(Method::HEAD, "/emulator/v1/usage-summary")
+        .send()
+        .await?;
+    expect_eq!(populated_head.status(), StatusCode::OK);
+    let pop_head_filename =
+        extract_usage_summary_filename(populated_head.headers(), "populated HEAD");
+    expect_that!(
+        pop_head_filename,
+        starts_with("firestore-emulator-usage-summary-")
+    );
+    expect_true!(populated_head.bytes().await?.is_empty());
+
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_usage_summary_database_filtering_filenames_and_errors() -> Result<()> {
+    let (_project, client, _) = spawn_server(false).await?;
+
+    // Seed two databases plus clear a third to confirm process-wide cumulativeSinceBoot under
+    // `?database=` filtering.
+    expect_eq!(
+        client
+            .post("/v1/projects/demo/databases/(default)/documents/items?documentId=d1")
+            .json(&json!({ "fields": { "v": { "integerValue": "1" } } }))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    expect_eq!(
+        client
+            .post("/v1/projects/demo/databases/analytics/documents/items?documentId=d2")
+            .json(&json!({ "fields": { "v": { "integerValue": "2" } } }))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    expect_eq!(
+        client
+            .get("/v1/projects/demo/databases/temp-cleared")
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    expect_eq!(
+        client
+            .delete("/emulator/v1/projects/demo/databases/temp-cleared")
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    // 1. Single-database filtering (without /documents, with /documents, percent-encoded, and
+    //    duplicate parameters) emits `<project>-<db>-usage-summary-<UTC>.json` on both GET & HEAD.
+    for query in [
+        "database=projects/demo/databases/(default)",
+        "database=projects/demo/databases/(default)/documents",
+        "database=projects%2Fdemo%2Fdatabases%2F(default)",
+        "database=projects/demo/databases/(default)&database=projects/demo/databases/(default)",
+        "database=projects/demo/databases/(default)&database=projects/demo/databases/(default)/\
+         documents",
+    ] {
+        let uri = format!("/emulator/v1/usage-summary?{query}");
+        let get_res = client.get(&uri).send().await?;
+        expect_eq!(get_res.status(), StatusCode::OK, "GET {query}");
+        let get_filename =
+            extract_usage_summary_filename(get_res.headers(), &format!("GET {query}"));
+        expect_that!(
+            get_filename,
+            starts_with("demo-_default_-usage-summary-"),
+            "GET {query}"
+        );
+        let body: serde_json::Value = get_res.json().await?;
+        let dbs = body["liveDatabases"].as_array().unwrap();
+        expect_eq!(dbs.len(), 1, "GET {query}");
+        expect_eq!(
+            dbs[0]["name"],
+            "projects/demo/databases/(default)/documents",
+            "GET {query}"
+        );
+        expect_eq!(body["cumulativeSinceBoot"]["databaseClearsTotal"], 1);
+
+        let head_res = client.request(Method::HEAD, &uri).send().await?;
+        expect_eq!(head_res.status(), StatusCode::OK, "HEAD {query}");
+        let head_filename =
+            extract_usage_summary_filename(head_res.headers(), &format!("HEAD {query}"));
+        expect_that!(
+            head_filename,
+            starts_with("demo-_default_-usage-summary-"),
+            "HEAD {query}"
+        );
+        expect_true!(head_res.bytes().await?.is_empty(), "HEAD {query}");
+    }
+
+    // 2. Multi-database filtering uses generic filename on GET and HEAD and sorts liveDatabases.
+    let multi_uri = "/emulator/v1/usage-summary?database=projects/demo/databases/analytics&\
+                     database=projects/demo/databases/(default)";
+    let multi_get = client.get(multi_uri).send().await?;
+    expect_eq!(multi_get.status(), StatusCode::OK);
+    let multi_filename = extract_usage_summary_filename(multi_get.headers(), "multi GET");
+    expect_that!(
+        multi_filename,
+        starts_with("firestore-emulator-usage-summary-")
+    );
+    let multi_body: serde_json::Value = multi_get.json().await?;
+    let multi_dbs = multi_body["liveDatabases"].as_array().unwrap();
+    expect_eq!(multi_dbs.len(), 2);
+    expect_eq!(
+        multi_dbs[0]["name"],
+        "projects/demo/databases/(default)/documents"
+    );
+    expect_eq!(
+        multi_dbs[1]["name"],
+        "projects/demo/databases/analytics/documents"
+    );
+
+    let multi_head = client.request(Method::HEAD, multi_uri).send().await?;
+    expect_eq!(multi_head.status(), StatusCode::OK);
+    let multi_head_filename = extract_usage_summary_filename(multi_head.headers(), "multi HEAD");
+    expect_that!(
+        multi_head_filename,
+        starts_with("firestore-emulator-usage-summary-")
+    );
+    expect_true!(multi_head.bytes().await?.is_empty());
+
+    // 3. Long project/database names sanitize to ASCII and truncate prefix at 200 bytes (<= 255).
+    let long_proj = "p".repeat(150);
+    let long_db = format!("{}@(", "d".repeat(148));
+    let encoded_db = long_db.replace('@', "%40");
+    expect_eq!(
+        client
+            .get(format!("/v1/projects/{long_proj}/databases/{encoded_db}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let long_res = client
+        .get(format!(
+            "/emulator/v1/usage-summary?database=projects/{long_proj}/databases/{encoded_db}"
+        ))
+        .send()
+        .await?;
+    expect_eq!(long_res.status(), StatusCode::OK);
+    let long_filename = extract_usage_summary_filename(long_res.headers(), "long filename");
+    expect_pred!(long_filename.len() <= 255);
+    let prefix = long_filename
+        .split("-usage-summary-")
+        .next()
+        .expect("long filename contains -usage-summary-");
+    expect_eq!(prefix.len(), 200);
+    expect_true!(
+        prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    );
+
+    // 4. Invalid/empty/unknown query parameters return 400 INVALID_ARGUMENT on GET and HEAD.
+    for bad_query in [
+        "database",
+        "database=",
+        "foo=bar",
+        "databases=projects/demo/databases/(default)",
+        "database=not-a-root-ref",
+        "database=projects/demo/databases/(default)/documents/users",
+        "database=%ZZ",
+        "database=projects/demo/databases/(default)&extra=1",
+    ] {
+        let uri = format!("/emulator/v1/usage-summary?{bad_query}");
+        let bad_get = client.get(&uri).send().await?;
+        expect_eq!(bad_get.status(), StatusCode::BAD_REQUEST, "GET {bad_query}");
+        let err: serde_json::Value = bad_get.json().await?;
+        expect_eq!(err["error"]["code"], 400, "GET {bad_query}");
+        expect_eq!(
+            err["error"]["status"],
+            "INVALID_ARGUMENT",
+            "GET {bad_query}"
+        );
+
+        let bad_head = client.request(Method::HEAD, &uri).send().await?;
+        expect_eq!(
+            bad_head.status(),
+            StatusCode::BAD_REQUEST,
+            "HEAD {bad_query}"
+        );
+        expect_true!(bad_head.bytes().await?.is_empty(), "HEAD {bad_query}");
+    }
+
+    // 5. Missing explicit database returns 404 NOT_FOUND on GET and HEAD without lazy creation.
+    for missing_uri in [
+        "/emulator/v1/usage-summary?database=projects/demo/databases/ghost",
+        "/emulator/v1/usage-summary?database=projects/demo/databases/(default)&database=projects/\
+         demo/databases/ghost",
+    ] {
+        let missing_get = client.get(missing_uri).send().await?;
+        expect_eq!(missing_get.status(), StatusCode::NOT_FOUND, "{missing_uri}");
+        let missing_err: serde_json::Value = missing_get.json().await?;
+        expect_eq!(missing_err["error"]["code"], 404);
+        expect_eq!(missing_err["error"]["status"], "NOT_FOUND");
+
+        let missing_head = client.request(Method::HEAD, missing_uri).send().await?;
+        expect_eq!(
+            missing_head.status(),
+            StatusCode::NOT_FOUND,
+            "HEAD {missing_uri}"
+        );
+        expect_true!(missing_head.bytes().await?.is_empty());
+    }
+    let db_list: Vec<String> = client.get("/emulator/v1").send().await?.json().await?;
+    expect_false!(db_list.iter().any(|d| d.contains("ghost")));
+
+    // 6. Unsupported methods return 405 METHOD_NOT_ALLOWED with `Allow: GET, HEAD` (never shadowed
+    //    by `DELETE /emulator/v1/{*ref}`).
+    for method in [
+        Method::DELETE,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::OPTIONS,
+    ] {
+        let res = client
+            .request(method.clone(), "/emulator/v1/usage-summary")
+            .send()
+            .await?;
+        expect_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        expect_eq!(
+            res.headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET, HEAD"),
+            "{method}"
+        );
+        expect_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache"),
+            "{method}"
+        );
+        assert_no_cors_headers(
+            res.headers(),
+            &format!("{method} /emulator/v1/usage-summary"),
+        );
+        let err: serde_json::Value = res.json().await?;
+        expect_eq!(err["error"]["code"], 405);
+        expect_eq!(err["error"]["status"], "METHOD_NOT_ALLOWED");
+        expect_eq!(
+            err["error"]["message"],
+            format!("Method {method} is not allowed for /emulator/v1/usage-summary")
+        );
+    }
+
+    // Confirm DELETE /emulator/v1/usage-summary did not affect existing databases/documents.
+    let doc_res = client
+        .get("/v1/projects/demo/databases/(default)/documents/items/d1")
+        .send()
+        .await?;
+    expect_eq!(doc_res.status(), StatusCode::OK);
+
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_usage_summary_grpc_snapshot_callback_and_tracing_chaining() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use emulator_http::{GrpcRpcSnapshot, RpcOutcomeCounts};
+    use emulator_tracing::DefaultTracing;
+
+    let project = Box::leak(Box::new(FirestoreProject::new(FirestoreConfig {
+        default_enterprise: true,
+        long_contention_timeout: true,
+        ..Default::default()
+    })));
+    let tracing = DefaultTracing::start();
+
+    let counts = |base: u64| RpcOutcomeCounts {
+        ok: base,
+        error: base + 1,
+        cancelled: base + 2,
+        in_flight: base + 3,
+    };
+    let dynamic_commit_ok = Arc::new(AtomicU64::new(100));
+    let commit_ok_for_cb_1 = Arc::clone(&dynamic_commit_ok);
+    let commit_ok_for_cb_2 = Arc::clone(&dynamic_commit_ok);
+
+    let build_snapshot = move |commit_ok: u64| GrpcRpcSnapshot {
+        get_document: counts(1),
+        batch_get_documents: counts(5),
+        commit: RpcOutcomeCounts {
+            ok: commit_ok,
+            error: 2,
+            cancelled: 3,
+            in_flight: 4,
+        },
+        create_document: counts(9),
+        list_documents: counts(13),
+        update_document: counts(17),
+        delete_document: counts(21),
+        begin_transaction: counts(25),
+        rollback: counts(29),
+        run_query: counts(33),
+        execute_pipeline: counts(37),
+        run_aggregation_query: counts(41),
+        partition_query: counts(45),
+        write: counts(49),
+        listen: counts(53),
+        list_collection_ids: counts(57),
+        batch_write: counts(61),
+        other: counts(65),
+    };
+
+    // Test both `.with_grpc_rpc_snapshot(...).add_dynamic_tracing(...)` and reverse order.
+    let router_snapshot_first = RouterBuilder::new(project)
+        .with_grpc_rpc_snapshot(move || build_snapshot(commit_ok_for_cb_1.load(Ordering::Relaxed)))
+        .add_dynamic_tracing(tracing)
+        .build();
+    let router_tracing_first = RouterBuilder::new(project)
+        .add_dynamic_tracing(tracing)
+        .with_grpc_rpc_snapshot(move || build_snapshot(commit_ok_for_cb_2.load(Ordering::Relaxed)))
+        .build();
+
+    for (idx, router) in [&router_snapshot_first, &router_tracing_first]
+        .into_iter()
+        .enumerate()
+    {
+        let expected_ok = 100 + u64::try_from(idx).unwrap();
+        dynamic_commit_ok.store(expected_ok, Ordering::Relaxed);
+
+        let (status, headers, bytes) =
+            send_raw_oneshot(router, Method::GET, "/emulator/v1/usage-summary", None).await?;
+        expect_eq!(status, StatusCode::OK);
+        let _filename = extract_usage_summary_filename(&headers, "callback GET");
+        let json_body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        expect_eq!(
+            json_body["metadata"]["config"],
+            json!({
+                "defaultEnterprise": true,
+                "longContentionTimeout": true,
+                "writeTimeoutMs": 15000,
+                "readTimeoutMs": 16000,
+                "transactionIdleTimeoutMs": 60000,
+                "transactionMaxLifetimeMs": 270000,
+            })
+        );
+
+        let actual_grpc: GrpcRpcSnapshot =
+            serde_json::from_value(json_body["cumulativeSinceBoot"]["rpcs"]["grpc"].clone())?;
+        expect_eq!(actual_grpc, build_snapshot(expected_ok));
+
+        // Verify dynamic tracing remains mounted after chaining.
+        let handle_uri = format!("/emulator/v1/logging/usage-summary-chain-{idx}");
+        let (trace_status, _, _) =
+            send_raw_oneshot(router, Method::POST, &handle_uri, None).await?;
+        expect_eq!(trace_status, StatusCode::OK);
+        let (stop_status, _, _) =
+            send_raw_oneshot(router, Method::DELETE, &handle_uri, None).await?;
+        expect_eq!(stop_status, StatusCode::OK);
+    }
+
+    Ok(())
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_usage_summary_single_flight_409_and_head_bypass() -> Result<()> {
+    let (project, client, _) = spawn_server(false).await?;
+
+    expect_eq!(
+        client
+            .post("/v1/projects/demo/databases/(default)/documents/items?documentId=d1")
+            .json(&json!({ "fields": { "v": { "integerValue": "1" } } }))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let guard = project
+        .try_acquire_usage_summary_permit()
+        .expect("usage summary permit should initially be available");
+
+    // 1. Overlapping GET on existing targets returns 409 Conflict (ABORTED) while permit is held,
+    //    whereas missing explicit `?database=` targets still validate upfront to 404 NOT_FOUND on
+    //    both HEAD and GET before permit contention.
+    let conflict_res = client.get("/emulator/v1/usage-summary").send().await?;
+    expect_eq!(conflict_res.status(), StatusCode::CONFLICT);
+    expect_eq!(
+        conflict_res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let conflict_err: serde_json::Value = conflict_res.json().await?;
+    expect_eq!(conflict_err["error"]["code"], 409);
+    expect_eq!(conflict_err["error"]["status"], "ABORTED");
+
+    let missing_uri = "/emulator/v1/usage-summary?database=projects/demo/databases/missing";
+    let missing_head = client.request(Method::HEAD, missing_uri).send().await?;
+    expect_eq!(missing_head.status(), StatusCode::NOT_FOUND);
+    let missing_get = client.get(missing_uri).send().await?;
+    expect_eq!(missing_get.status(), StatusCode::NOT_FOUND);
+    let missing_err: serde_json::Value = missing_get.json().await?;
+    expect_eq!(missing_err["error"]["code"], 404);
+    expect_eq!(missing_err["error"]["status"], "NOT_FOUND");
+
+    // 2. HEAD bypasses Semaphore(1) and returns 200 OK with empty body while permit is held.
+    for head_uri in [
+        "/emulator/v1/usage-summary",
+        "/emulator/v1/usage-summary?database=projects/demo/databases/(default)",
+    ] {
+        let head_res = client.request(Method::HEAD, head_uri).send().await?;
+        expect_eq!(head_res.status(), StatusCode::OK, "{head_uri}");
+        let _filename = extract_usage_summary_filename(head_res.headers(), head_uri);
+        expect_true!(head_res.bytes().await?.is_empty(), "{head_uri}");
+    }
+
+    // 3. Releasing the permit allows subsequent GET requests to succeed.
+    drop(guard);
+    let ok_res = client.get("/emulator/v1/usage-summary").send().await?;
+    expect_eq!(ok_res.status(), StatusCode::OK);
+    let ok_json: serde_json::Value = ok_res.json().await?;
+    expect_eq!(ok_json["liveDatabases"].as_array().unwrap().len(), 1);
+
+    Ok(())
+}

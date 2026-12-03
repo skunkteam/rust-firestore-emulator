@@ -1,20 +1,22 @@
-use std::{collections::HashMap, ops::Deref, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use googleapis::google::protobuf::Timestamp;
 use string_cache::DefaultAtom;
-use tokio::sync::RwLock;
 use tracing::{Level, instrument};
 
 use super::{
     document::DocumentMeta,
     reference::{CollectionRef, DocumentRef},
 };
-use crate::{error::Result, utils::RwLockHashMapExt};
+use crate::{error::Result, utils::SyncWriteMap};
 
 #[derive(Debug)]
 pub(crate) struct Collection {
     pub name:  CollectionRef,
-    documents: RwLock<HashMap<DefaultAtom, Arc<DocumentMeta>>>,
+    /// Document map wrapped in [`SyncWriteMap`] so production callers cannot hold lock guards
+    /// across `.await` points, keeping [`Self::copy_docs_into_blocking`] deadlock-free from
+    /// `spawn_blocking` usage summary scans.
+    documents: SyncWriteMap<DefaultAtom, Arc<DocumentMeta>>,
 }
 
 impl Collection {
@@ -37,34 +39,37 @@ impl Collection {
         );
         Self {
             name,
-            documents: RwLock::new(documents),
+            documents: SyncWriteMap::new(documents),
         }
     }
 
     pub(crate) async fn get_doc(self: &Arc<Self>, name: &DocumentRef) -> Arc<DocumentMeta> {
         debug_assert_eq!(self.name, name.collection_ref);
-        Arc::clone(
-            self.documents
-                .get_or_insert(&name.document_id, || {
-                    Arc::new(DocumentMeta::new(name.clone()))
-                })
-                .await
-                .deref(),
-        )
+        self.documents
+            .get_or_insert_cloned(&name.document_id, || {
+                Arc::new(DocumentMeta::new(name.clone()))
+            })
+            .await
     }
 
     pub(crate) async fn peek_doc(&self, name: &DocumentRef) -> Option<Arc<DocumentMeta>> {
         debug_assert_eq!(self.name, name.collection_ref);
-        self.documents
-            .read()
-            .await
-            .get(&name.document_id)
-            .map(Arc::clone)
+        self.documents.get_cloned(&name.document_id).await
     }
 
     /// Get all documents in an allocated Vec, not using Iterator to keep the lock time minimal.
     pub(crate) async fn docs(&self) -> Vec<Arc<DocumentMeta>> {
-        self.documents.read().await.values().cloned().collect()
+        self.documents.values_cloned().await
+    }
+
+    /// Copies cloned document handles into `out` synchronously after clearing `out`.
+    ///
+    /// # Panics
+    ///
+    /// Delegates to [`SyncWriteMap::copy_values_into_blocking`]; must only be called from a
+    /// blocking thread (`tokio::task::spawn_blocking`), never from a Tokio async worker thread.
+    pub(crate) fn copy_docs_into_blocking(&self, out: &mut Vec<Arc<DocumentMeta>>) {
+        self.documents.copy_values_into_blocking(out);
     }
 
     /// Checks if this collection has a document with a current version without entering lock wait
@@ -72,27 +77,24 @@ impl Collection {
     pub(crate) async fn has_doc(&self) -> Result<bool> {
         Ok(self
             .documents
-            .read()
-            .await
-            .values()
-            .any(|doc| doc.read_latest_uncontended(|c| c.exists())))
+            .any_value(|doc| doc.read_latest_uncontended(|c| c.exists()))
+            .await)
     }
 
+    /// Test-only pause barrier hook; delegates to [`SyncWriteMap::write_guard_for_test`].
     #[cfg(test)]
     pub(super) async fn documents_write(
         &self,
     ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<DefaultAtom, Arc<DocumentMeta>>> {
-        self.documents.write().await
+        self.documents.write_guard_for_test().await
     }
 
     /// Checks if this collection has a document existing at `time` without acquiring `LockTable`
     /// locks.
     pub(crate) async fn has_doc_at(&self, time: Timestamp) -> bool {
         self.documents
-            .read()
+            .any_value(|doc| doc.read_mvcc_at(time).is_some())
             .await
-            .values()
-            .any(|doc| doc.read_mvcc_at(time).is_some())
     }
 }
 

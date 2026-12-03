@@ -217,7 +217,7 @@ describe("Accessibility and modal lifecycle regressions", () => {
   });
 
   test("regression_a11y_modals_aria_labels_escape_focus_and_backdrop", () => {
-    /** @type {Array<{ kind: string, modal: import('../state.js').ActiveModal, titleId: string, expectedForIds: string[] }>} */
+    /** @type {Array<{ kind: string, modal: import('../state.js').ActiveModal, titleId: string, expectedForIds: string[], describedById?: string }>} */
     const modalFixtures = [
       {
         kind: "open_db",
@@ -289,6 +289,41 @@ describe("Accessibility and modal lifecycle regressions", () => {
         titleId: "modal-title-clear-db",
         expectedForIds: [],
       },
+      {
+        kind: "export_snapshot",
+        modal: {
+          kind: "export_snapshot",
+          busy: false,
+          busyScope: null,
+          error: null,
+        },
+        titleId: "modal-title-export-snapshot",
+        expectedForIds: [],
+      },
+      {
+        kind: "import_snapshot",
+        modal: {
+          kind: "import_snapshot",
+          file: null,
+          busy: false,
+          error: null,
+        },
+        titleId: "modal-title-import-snapshot",
+        expectedForIds: ["modal-import-snapshot-file"],
+      },
+      {
+        kind: "usage_summary",
+        modal: {
+          kind: "usage_summary",
+          busy: false,
+          busyScope: null,
+          error: null,
+          abortController: null,
+        },
+        titleId: "modal-title-usage-summary",
+        expectedForIds: [],
+        describedById: "usage-summary-resource-notice",
+      },
     ];
 
     for (const fx of modalFixtures) {
@@ -303,6 +338,16 @@ describe("Accessibility and modal lifecycle regressions", () => {
         markup.includes(`aria-labelledby="${fx.titleId}"`),
         `${fx.kind} missing aria-labelledby`
       );
+      if (fx.describedById) {
+        assert.ok(
+          markup.includes(`aria-describedby="${fx.describedById}"`),
+          `${fx.kind} missing aria-describedby=${fx.describedById}`
+        );
+        assert.ok(
+          markup.includes(`id="${fx.describedById}"`),
+          `${fx.kind} missing describedBy element id=${fx.describedById}`
+        );
+      }
       assert.ok(
         markup.includes(`<h2 id="${fx.titleId}"`),
         `${fx.kind} missing matching heading id`

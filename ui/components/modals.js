@@ -7,6 +7,7 @@ import {
   deleteCollection,
   deleteDocument,
   exportSnapshot,
+  exportUsageSummary,
   importSnapshot,
   listCollectionIds,
   patchDatabase,
@@ -168,6 +169,7 @@ export function handleModalKeydown(e, state, containerEl, onClose) {
  *   cardClass?: string,
  *   titleId: string,
  *   title: string,
+ *   describedBy?: string,
  *   busy: boolean,
  *   error: string | null,
  *   close: () => void,
@@ -188,6 +190,7 @@ function renderDialogShell(p) {
         role="dialog"
         aria-modal="true"
         aria-labelledby=${p.titleId}
+        aria-describedby=${p.describedBy ?? nothing}
         tabindex="-1"
       >
         <div class="modal-header">
@@ -253,6 +256,9 @@ export function renderModal(state, callbacks) {
   }
   if (m.kind === "import_snapshot") {
     return renderImportSnapshotModal(m, state, callbacks, close);
+  }
+  if (m.kind === "usage_summary") {
+    return renderUsageSummaryModal(m, state, callbacks, close);
   }
   return renderClearDbModal(m, state, callbacks, close);
 }
@@ -791,6 +797,44 @@ function renderClearDbModal(m, state, callbacks, close) {
 }
 
 /**
+ * Returns whether `err` represents an aborted fetch/operation (`AbortError`).
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isAbortError(err) {
+  return Boolean(
+    err && typeof err === "object" && "name" in err && err.name === "AbortError"
+  );
+}
+
+/**
+ * Triggers a browser download for a Blob via a temporary anchor element, cleaning up the
+ * element immediately and revoking the object URL after `EXPORT_REVOKE_DELAY_MS`.
+ * @param {Blob} blob
+ * @param {string} filename
+ */
+function downloadBlob(blob, filename) {
+  const objectUrl = URL.createObjectURL(blob);
+  /** @type {HTMLAnchorElement | null} */
+  let a = null;
+  try {
+    a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = filename;
+    if (a.style) {
+      a.style.display = "none";
+    }
+    document.body?.appendChild(a);
+    a.click();
+  } finally {
+    a?.remove?.();
+    setTimeout(() => {
+      URL.revokeObjectURL(objectUrl);
+    }, EXPORT_REVOKE_DELAY_MS);
+  }
+}
+
+/**
  * @param {Extract<ActiveModal, { kind: 'export_snapshot' }>} m
  * @param {AppState} state
  * @param {ModalCallbacks} callbacks
@@ -817,24 +861,7 @@ function renderExportSnapshotModal(m, state, callbacks, close) {
     try {
       const targets = scope === "current" && activeRoot ? [activeRoot] : [];
       const { blob, filename } = await exportSnapshot(targets);
-      const objectUrl = URL.createObjectURL(blob);
-      /** @type {HTMLAnchorElement | null} */
-      let a = null;
-      try {
-        a = document.createElement("a");
-        a.href = objectUrl;
-        a.download = filename;
-        if (a.style) {
-          a.style.display = "none";
-        }
-        document.body?.appendChild(a);
-        a.click();
-      } finally {
-        a?.remove?.();
-        setTimeout(() => {
-          URL.revokeObjectURL(objectUrl);
-        }, EXPORT_REVOKE_DELAY_MS);
-      }
+      downloadBlob(blob, filename);
       state.modal = null;
       callbacks.onToast(`Exported snapshot ${filename}`, "info");
     } catch (err) {
@@ -890,6 +917,146 @@ function renderExportSnapshotModal(m, state, callbacks, close) {
     `,
     footer: html`
       <button type="button" class="btn" ?disabled=${m.busy} @click=${close}>
+        Cancel
+      </button>
+    `,
+  });
+}
+
+/**
+ * @param {Extract<ActiveModal, { kind: 'usage_summary' }>} m
+ * @param {AppState} state
+ * @param {ModalCallbacks} callbacks
+ * @param {() => void} close
+ * @returns {TemplateResult}
+ */
+function renderUsageSummaryModal(m, state, callbacks, close) {
+  const activeRoot = getActiveRootPath(
+    state.activeProjectId,
+    state.activeDatabaseId
+  );
+  const activeLabel =
+    state.activeProjectId && state.activeDatabaseId
+      ? `${state.activeProjectId}/${state.activeDatabaseId}`
+      : null;
+
+  const triggerDownload = async (/** @type {'current' | 'all'} */ scope) => {
+    if (m.busy) return;
+    if (scope === "current" && !activeRoot) return;
+    const controller = new AbortController();
+    m.busy = true;
+    m.busyScope = scope;
+    m.error = null;
+    m.abortController = controller;
+    callbacks.onRerender();
+    try {
+      const targets = scope === "current" && activeRoot ? [activeRoot] : [];
+      const { blob, filename } = await exportUsageSummary(targets, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || state.modal !== m) {
+        m.busy = false;
+        m.busyScope = null;
+        m.abortController = null;
+        if (state.modal === m) {
+          callbacks.onRerender();
+        }
+        return;
+      }
+      m.busy = false;
+      m.busyScope = null;
+      m.abortController = null;
+      downloadBlob(blob, filename);
+      state.modal = null;
+      callbacks.onToast(`Downloaded usage summary ${filename}`, "info");
+    } catch (err) {
+      m.busy = false;
+      m.busyScope = null;
+      m.abortController = null;
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        state.modal !== m
+      ) {
+        if (state.modal === m) {
+          callbacks.onRerender();
+        }
+        return;
+      }
+      m.error = err instanceof Error ? err.message : String(err);
+      callbacks.onRerender();
+    }
+  };
+
+  const cancelDownload = () => {
+    if (m.busy) {
+      m.abortController?.abort();
+      return;
+    }
+    close();
+  };
+
+  return renderDialogShell({
+    titleId: "modal-title-usage-summary",
+    title: "Live Usage Summary",
+    describedBy: "usage-summary-resource-notice",
+    busy: m.busy,
+    error: m.error,
+    close,
+    body: html`
+      <p style="margin: 0;">
+        Download a live <span class="mono">schemaVersion: 1</span> JSON usage
+        summary of MVCC retention, payload/vector stats, and gRPC/contention
+        totals. Selecting <strong>Current Database</strong> filters
+        <span class="mono">liveDatabases</span> while
+        <span class="mono">cumulativeSinceBoot</span> stays process-wide.
+      </p>
+      ${activeLabel
+        ? html`
+            <p style="margin: 0; font-size: 12px; color: var(--text-muted);">
+              Active database: <strong class="mono">${activeLabel}</strong>
+            </p>
+          `
+        : nothing}
+      <div
+        class="conflict-banner modal-banner"
+        id="usage-summary-resource-notice"
+      >
+        <span>
+          Includes database <span class="mono">RootRef</span> names and
+          structural <span class="mono">{doc}</span> collection templates
+          alongside MVCC, payload, and gRPC metrics. Excludes concrete document
+          IDs, field values, and <span class="mono">ContentionEvent</span>
+          records. Anonymize out-of-band before external sharing.
+        </span>
+      </div>
+      <div class="snapshot-action-row">
+        <button
+          type="button"
+          class="btn btn-primary"
+          ?data-autofocus=${Boolean(activeRoot)}
+          ?disabled=${m.busy || !activeRoot}
+          @click=${() => triggerDownload("current")}
+        >
+          ${m.busy && m.busyScope === "current"
+            ? "Downloading..."
+            : "Current Database"}
+        </button>
+        <button
+          type="button"
+          class="btn"
+          ?data-autofocus=${!activeRoot}
+          ?disabled=${m.busy}
+          @click=${() => triggerDownload("all")}
+        >
+          ${m.busy && m.busyScope === "all"
+            ? "Downloading..."
+            : "All Databases"}
+        </button>
+      </div>
+    `,
+    footer: html`
+      <button type="button" class="btn" @click=${cancelDownload}>
         Cancel
       </button>
     `,

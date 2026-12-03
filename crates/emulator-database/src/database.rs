@@ -11,11 +11,10 @@ use googleapis::google::{
     firestore::v1::{structured_query::CollectionSelector, *},
     protobuf::Timestamp,
 };
-use itertools::Itertools;
 use prost::Message as _;
 use string_cache::DefaultAtom;
 use tokio::sync::{
-    Mutex, RwLock,
+    Mutex,
     broadcast::{self, Receiver},
 };
 use tracing::{Level, Span, debug, field::display, instrument};
@@ -45,7 +44,7 @@ use crate::{
     database::field_path::FieldReference,
     error::{AbortReason, Result},
     unimplemented_bool,
-    utils::RwLockHashMapExt,
+    utils::SyncWriteMap,
 };
 
 mod aggregation;
@@ -115,7 +114,10 @@ pub struct FirestoreDatabase {
     pub name: RootRef,
     settings: AtomicU8,
     cleared: AtomicBool,
-    collections: RwLock<HashMap<DefaultAtom, Arc<Collection>>>,
+    /// Collection map wrapped in [`SyncWriteMap`] so production callers cannot hold lock guards
+    /// across `.await` points, keeping [`Self::snapshot_collections_blocking`] deadlock-free from
+    /// `spawn_blocking` usage summary scans.
+    collections: SyncWriteMap<DefaultAtom, Arc<Collection>>,
     pub(crate) locks: Arc<LockManager>,
     transactions: RunningTransactions,
     optimistic_commit_lock: Mutex<()>,
@@ -148,19 +150,25 @@ impl FirestoreDatabase {
                 .iter()
                 .all(|(id, col)| *id == col.name.collection_id && col.name.root_ref == name)
         );
-        let locks = Arc::new(LockManager::with_broadcaster(
+        let locks = Arc::new(LockManager::with_broadcaster_and_telemetry(
             name.clone(),
             project.timeouts,
             project.contention_broadcaster(),
+            Arc::clone(project.telemetry_arc()),
         ));
         let db = Arc::new_cyclic(|database| FirestoreDatabase {
             project,
             name,
             settings: AtomicU8::new(pack_settings(settings)),
             cleared: AtomicBool::new(false),
-            collections: RwLock::new(collections),
+            collections: SyncWriteMap::new(collections),
             locks: Arc::clone(&locks),
-            transactions: RunningTransactions::new(Weak::clone(database), locks, project.timeouts),
+            transactions: RunningTransactions::new_with_telemetry(
+                Weak::clone(database),
+                locks,
+                project.timeouts,
+                Arc::clone(project.telemetry_arc()),
+            ),
             optimistic_commit_lock: Default::default(),
             events: std::sync::Mutex::new(EventChannel::Idle),
         });
@@ -245,14 +253,11 @@ impl FirestoreDatabase {
 
     async fn get_collection(&self, collection_name: &CollectionRef) -> Arc<Collection> {
         debug_assert_eq!(self.name, collection_name.root_ref);
-        Arc::clone(
-            &*self
-                .collections
-                .get_or_insert(&collection_name.collection_id, || {
-                    Arc::new(Collection::new(collection_name.clone()))
-                })
-                .await,
-        )
+        self.collections
+            .get_or_insert_cloned(&collection_name.collection_id, || {
+                Arc::new(Collection::new(collection_name.clone()))
+            })
+            .await
     }
 
     pub(crate) async fn get_doc_meta(&self, name: &DocumentRef) -> Result<Arc<DocumentMeta>> {
@@ -272,10 +277,8 @@ impl FirestoreDatabase {
         self.ensure_owns_doc(name)?;
         let col = self
             .collections
-            .read()
-            .await
-            .get(&name.collection_ref.collection_id)
-            .cloned();
+            .get_cloned(&name.collection_ref.collection_id)
+            .await;
         match col {
             Some(col) => Ok(col.peek_doc(name).await),
             None => Ok(None),
@@ -364,12 +367,41 @@ impl FirestoreDatabase {
     /// Get all collections asap collected into a [`Vec`] in order to keep the read lock time
     /// minimal.
     pub(crate) async fn get_all_collections(&self) -> Vec<Arc<Collection>> {
-        self.collections
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect_vec()
+        self.collections.values_cloned().await
+    }
+
+    /// Snapshots cloned collection handles for blocking usage-summary scans.
+    ///
+    /// # Panics
+    ///
+    /// Delegates to [`SyncWriteMap::values_cloned_blocking`]; must only be called from a blocking
+    /// thread (`tokio::task::spawn_blocking`), never from a Tokio async worker thread.
+    pub(crate) fn snapshot_collections_blocking(&self) -> Vec<Arc<Collection>> {
+        self.collections.values_cloned_blocking()
+    }
+
+    pub(crate) fn reap_transactions_if_due(&self) {
+        self.transactions.reap_if_due();
+    }
+
+    pub(crate) fn active_listener_count(&self) -> usize {
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*events {
+            EventChannel::Active(sender) => sender.receiver_count(),
+            EventChannel::Idle | EventChannel::Cleared => 0,
+        }
+    }
+
+    pub(crate) fn active_transaction_counts(&self) -> (usize, usize) {
+        self.transactions.reap_if_due();
+        self.transactions.active_counts()
+    }
+
+    pub(crate) fn contended_doc_count(&self) -> usize {
+        self.locks.contended_doc_count()
     }
 
     #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]

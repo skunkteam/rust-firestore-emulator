@@ -49,6 +49,7 @@ use crate::{
         transaction::TransactionId,
     },
     error::{AbortReason, CommitError},
+    telemetry::ProjectTelemetry,
 };
 
 pub(super) const STATE_ACTIVE: u8 = 0;
@@ -190,6 +191,7 @@ pub(crate) struct LockManager {
     table: Mutex<LockTable>,
     history: Mutex<ContentionHistory>,
     broadcaster: Option<ContentionBroadcaster>,
+    telemetry: Option<Arc<ProjectTelemetry>>,
     next_session_id: AtomicU64,
     next_seq: AtomicU64,
     cleared: AtomicBool,
@@ -200,21 +202,32 @@ pub(crate) struct LockManager {
 impl LockManager {
     #[cfg(test)]
     pub(crate) fn new(database: RootRef, timeouts: Timeouts) -> Self {
-        Self::new_inner(database, timeouts, None)
+        Self::new_inner(database, timeouts, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_broadcaster(
         database: RootRef,
         timeouts: Timeouts,
         broadcaster: ContentionBroadcaster,
     ) -> Self {
-        Self::new_inner(database, timeouts, Some(broadcaster))
+        Self::new_inner(database, timeouts, Some(broadcaster), None)
+    }
+
+    pub(crate) fn with_broadcaster_and_telemetry(
+        database: RootRef,
+        timeouts: Timeouts,
+        broadcaster: ContentionBroadcaster,
+        telemetry: Arc<ProjectTelemetry>,
+    ) -> Self {
+        Self::new_inner(database, timeouts, Some(broadcaster), Some(telemetry))
     }
 
     fn new_inner(
         database: RootRef,
         timeouts: Timeouts,
         broadcaster: Option<ContentionBroadcaster>,
+        telemetry: Option<Arc<ProjectTelemetry>>,
     ) -> Self {
         Self {
             database,
@@ -222,12 +235,20 @@ impl LockManager {
             table: Mutex::new(LockTable::default()),
             history: Mutex::new(ContentionHistory::default()),
             broadcaster,
+            telemetry,
             next_session_id: AtomicU64::new(1),
             next_seq: AtomicU64::new(1),
             cleared: AtomicBool::new(false),
             expiry_notify: Arc::new(Notify::new()),
             reaper: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn contended_doc_count(&self) -> usize {
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contended_doc_count()
     }
 
     pub(crate) fn set_reaper(&self, db: Weak<FirestoreDatabase>) {
@@ -353,6 +374,9 @@ impl LockManager {
                     wounder_seq,
                 );
             }
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.record_wounds(wounds.len() as u64);
+            }
             true
         });
     }
@@ -360,6 +384,9 @@ impl LockManager {
     fn record_timeout_and_notify(&self, record: TimeoutRecord) {
         self.update_history_and_notify(|history| {
             history.record_timeout(record);
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.record_timeout();
+            }
             true
         });
     }
@@ -380,6 +407,9 @@ impl LockManager {
                 seq,
                 doc_ref.to_string(),
             );
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.record_upgrade_abort();
+            }
             true
         });
     }
@@ -394,6 +424,9 @@ impl LockManager {
     ) {
         self.update_history_and_notify(|history| {
             history.record_write_batch_retry(session_id, seq, wounder_txn_id, wounder_seq, attempt);
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.record_write_batch_retry();
+            }
             true
         });
     }

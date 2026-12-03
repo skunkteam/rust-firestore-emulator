@@ -1842,6 +1842,17 @@ function openImportModal() {
   renderApp();
 }
 
+function openUsageSummaryModal() {
+  state.modal = {
+    kind: "usage_summary",
+    busy: false,
+    busyScope: null,
+    error: null,
+    abortController: null,
+  };
+  renderApp();
+}
+
 /**
  * @param {string} parentPath
  * @param {string} [collectionId]
@@ -2054,6 +2065,15 @@ export function renderTopbar() {
               </button>
             `
           : nothing}
+
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="Download live usage summary (JSON)"
+          @click=${openUsageSummaryModal}
+        >
+          Usage
+        </button>
 
         <button
           type="button"
@@ -2339,6 +2359,34 @@ function syncModalAccessibility(wasOpenBefore, prevActiveBeforeRender) {
       requestAnimationFrame(focusEntry);
     } else {
       focusEntry();
+    }
+  } else if (wasOpenBefore && isOpenNow && state.modal?.busy) {
+    const dialogEl =
+      typeof modalRootEl?.querySelector === "function"
+        ? modalRootEl.querySelector('[role="dialog"]')
+        : null;
+    if (dialogEl) {
+      const active =
+        typeof document !== "undefined" && document
+          ? (document.activeElement ?? null)
+          : null;
+      const isDisabled =
+        active !== null &&
+        (Boolean(/** @type {{ disabled?: unknown }} */ (active).disabled) ||
+          (typeof active.hasAttribute === "function" &&
+            active.hasAttribute("disabled")));
+      const inside =
+        active !== null &&
+        (active === dialogEl ||
+          (typeof dialogEl.contains === "function" &&
+            dialogEl.contains(active)));
+      if (!inside || isDisabled) {
+        const fallback = getModalFocusableElements(dialogEl)[0] ?? dialogEl;
+        const target = /** @type {Partial<HTMLElement>} */ (fallback);
+        if (typeof target?.focus === "function") {
+          target.focus();
+        }
+      }
     }
   } else if (wasOpenBefore && !isOpenNow) {
     if (

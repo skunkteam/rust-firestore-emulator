@@ -1,4 +1,9 @@
-use std::{convert::Infallible, str::FromStr, time::Duration};
+use std::{
+    collections::BTreeSet,
+    convert::Infallible,
+    str::FromStr,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -26,7 +31,34 @@ use tokio_stream::{
     wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
 };
 
-use crate::error::{RestError, Result, method_not_allowed_fallback};
+use crate::{
+    error::{RestError, Result, method_not_allowed_fallback},
+    telemetry::{
+        CumulativeUsageSummary, GrpcRpcSnapshotProvider, RpcMetricsSnapshot, UsageSummaryMetadata,
+        UsageSummaryResponse,
+    },
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct UsageSummaryState {
+    pub(crate) project: &'static FirestoreProject,
+    pub(crate) grpc_rpc_snapshot: GrpcRpcSnapshotProvider,
+}
+
+pub(crate) fn usage_summary_router(
+    project: &'static FirestoreProject,
+    grpc_rpc_snapshot: GrpcRpcSnapshotProvider,
+) -> Router {
+    Router::new()
+        .route(
+            "/emulator/v1/usage-summary",
+            get(get_usage_summary).fallback(method_not_allowed_fallback("", "GET, HEAD")),
+        )
+        .with_state(UsageSummaryState {
+            project,
+            grpc_rpc_snapshot,
+        })
+}
 
 pub(crate) fn router() -> Router<&'static FirestoreProject> {
     Router::new()
@@ -131,21 +163,118 @@ fn sanitize_filename_segment(segment: &str) -> String {
         .collect()
 }
 
-fn default_export_filename(single_target: Option<&RootRef>, snapshot_time: Timestamp) -> String {
+fn default_download_filename(
+    single_target: Option<&RootRef>,
+    snapshot_time: Timestamp,
+    all_prefix: &str,
+    single_suffix: &str,
+    ext: &str,
+) -> String {
     const MAX_PREFIX_BYTES: usize = 200;
     let utc = snapshot_time.format_utc_compact();
     match single_target {
         Some(root) => {
+            let tail = if single_suffix.is_empty() {
+                format!("-{utc}.{ext}")
+            } else {
+                format!("-{single_suffix}-{utc}.{ext}")
+            };
+            let max_prefix = MAX_PREFIX_BYTES.min(255usize.saturating_sub(tail.len()));
             let mut prefix = format!(
                 "{}-{}",
                 sanitize_filename_segment(&root.project_id),
                 sanitize_filename_segment(&root.database_id)
             );
-            prefix.truncate(MAX_PREFIX_BYTES);
-            format!("{prefix}-{utc}.fsemu")
+            prefix.truncate(max_prefix);
+            format!("{prefix}{tail}")
         }
-        None => format!("firestore-emulator-snapshot-{utc}.fsemu"),
+        None => format!("{all_prefix}-{utc}.{ext}"),
     }
+}
+
+fn content_disposition_header(disposition_type: &str, filename: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(&format!("{disposition_type}; filename=\"{filename}\""))
+        .map_err(|err| RestError::internal(format!("Invalid Content-Disposition header: {err}")))
+}
+
+fn usage_summary_disposition(
+    single_target: Option<&RootRef>,
+    snapshot_time: Timestamp,
+) -> Result<HeaderValue> {
+    let filename = default_download_filename(
+        single_target,
+        snapshot_time,
+        "firestore-emulator-usage-summary",
+        "usage-summary",
+        "json",
+    );
+    content_disposition_header("inline", &filename)
+}
+
+async fn get_usage_summary(
+    State(state): State<UsageSummaryState>,
+    method: Method,
+    uri: Uri,
+) -> Result<Response> {
+    let targets = parse_database_targets(uri.query(), true)?;
+    let unique_targets: BTreeSet<&RootRef> = targets.iter().collect();
+    let targets_opt = (!unique_targets.is_empty())
+        .then(|| unique_targets.iter().copied().cloned().collect::<Vec<_>>());
+    let single_target = (unique_targets.len() == 1)
+        .then(|| unique_targets.iter().next().copied())
+        .flatten();
+
+    if method == Method::HEAD {
+        if let Some(roots) = targets_opt.as_deref() {
+            state.project.validate_existing_databases(roots).await?;
+        }
+        let disposition = usage_summary_disposition(single_target, Timestamp::now())?;
+        return Ok((
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            Body::empty(),
+        )
+            .into_response());
+    }
+
+    let started = Instant::now();
+    let summary = state.project.usage_summary(targets_opt.as_deref()).await?;
+    let generated_at = Timestamp::now();
+    let grpc = state.grpc_rpc_snapshot.get();
+    let summary_generation_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let disposition = usage_summary_disposition(single_target, generated_at)?;
+
+    let response = UsageSummaryResponse {
+        metadata: UsageSummaryMetadata {
+            schema_version: 1,
+            emulator_version: env!("CARGO_PKG_VERSION").to_owned(),
+            generated_at,
+            uptime_ms: summary.telemetry.uptime_ms,
+            summary_generation_ms,
+            contains_resource_names: true,
+            config: summary.telemetry.config,
+        },
+        live_databases: summary.live_databases,
+        cumulative_since_boot: CumulativeUsageSummary {
+            database_clears_total: summary.telemetry.database_clears_total,
+            imports_total: summary.telemetry.imports_total,
+            contention: summary.telemetry.contention,
+            rpcs: RpcMetricsSnapshot { grpc },
+        },
+    };
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_DISPOSITION, disposition)],
+        Json(response),
+    )
+        .into_response())
 }
 
 async fn export_snapshot(
@@ -164,9 +293,14 @@ async fn export_snapshot(
     let single_target = (!targets.is_empty())
         .then(|| plan.single_target())
         .flatten();
-    let filename = default_export_filename(single_target, plan.snapshot_time());
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-        .map_err(|err| RestError::internal(format!("Invalid Content-Disposition header: {err}")))?;
+    let filename = default_download_filename(
+        single_target,
+        plan.snapshot_time(),
+        "firestore-emulator-snapshot",
+        "",
+        "fsemu",
+    );
+    let disposition = content_disposition_header("attachment", &filename)?;
 
     let body = if method == Method::HEAD {
         Body::empty()
@@ -465,43 +599,111 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_export_filename_sanitizes_truncates_and_formats_utc() {
+    fn default_download_filename_sanitizes_truncates_and_formats_utc() {
         let ts = Timestamp {
             seconds: 1_764_151_205, // 2025-11-26T10:00:05Z
             nanos:   123_456_789,
         };
         assert_eq!(
-            default_export_filename(None, ts),
+            default_download_filename(None, ts, "firestore-emulator-snapshot", "", "fsemu"),
             "firestore-emulator-snapshot-20251126T100005Z.fsemu"
+        );
+        assert_eq!(
+            default_download_filename(
+                None,
+                ts,
+                "firestore-emulator-usage-summary",
+                "usage-summary",
+                "json"
+            ),
+            "firestore-emulator-usage-summary-20251126T100005Z.json"
         );
 
         let default_db = RootRef::try_new("my project", "(default)").unwrap();
         assert_eq!(
-            default_export_filename(Some(&default_db), ts),
+            default_download_filename(
+                Some(&default_db),
+                ts,
+                "firestore-emulator-snapshot",
+                "",
+                "fsemu"
+            ),
             "my_project-_default_-20251126T100005Z.fsemu"
+        );
+        assert_eq!(
+            default_download_filename(
+                Some(&default_db),
+                ts,
+                "firestore-emulator-usage-summary",
+                "usage-summary",
+                "json"
+            ),
+            "my_project-_default_-usage-summary-20251126T100005Z.json"
         );
 
         let unicode_db = RootRef::try_new("projé_1.0-ok", "db@2").unwrap();
         assert_eq!(
-            default_export_filename(Some(&unicode_db), ts),
+            default_download_filename(
+                Some(&unicode_db),
+                ts,
+                "firestore-emulator-snapshot",
+                "",
+                "fsemu"
+            ),
             "proj__1.0-ok-db_2-20251126T100005Z.fsemu"
+        );
+        assert_eq!(
+            default_download_filename(
+                Some(&unicode_db),
+                ts,
+                "firestore-emulator-usage-summary",
+                "usage-summary",
+                "json"
+            ),
+            "proj__1.0-ok-db_2-usage-summary-20251126T100005Z.json"
         );
 
         let long_proj = "p".repeat(150);
         let long_db = "d".repeat(150);
         let long_root = RootRef::try_new(&long_proj, &long_db).unwrap();
-        let filename = default_export_filename(Some(&long_root), ts);
+        let filename = default_download_filename(
+            Some(&long_root),
+            ts,
+            "firestore-emulator-snapshot",
+            "",
+            "fsemu",
+        );
         assert!(filename.len() <= 255);
         let prefix = filename.strip_suffix("-20251126T100005Z.fsemu").unwrap();
         assert_eq!(prefix.len(), 200);
         assert!(prefix.is_ascii());
+
+        let usage_filename = default_download_filename(
+            Some(&long_root),
+            ts,
+            "firestore-emulator-usage-summary",
+            "usage-summary",
+            "json",
+        );
+        assert!(usage_filename.len() <= 255);
+        let usage_prefix = usage_filename
+            .strip_suffix("-usage-summary-20251126T100005Z.json")
+            .unwrap();
+        assert_eq!(usage_prefix.len(), 200);
+        assert!(usage_prefix.is_ascii());
 
         let out_of_range = Timestamp {
             seconds: i64::MAX,
             nanos:   0,
         };
         assert_eq!(
-            default_export_filename(None, out_of_range),
+            default_download_filename(
+                None,
+                out_of_range,
+                "firestore-emulator-snapshot",
+                "",
+                "fsemu"
+            ),
             "firestore-emulator-snapshot-19700101T000000Z.fsemu"
         );
     }

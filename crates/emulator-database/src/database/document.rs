@@ -246,6 +246,11 @@ impl DocumentContents {
         self.versions.len()
     }
 
+    pub(crate) fn copy_versions_into(&self, out: &mut Vec<DocumentVersion>) {
+        out.clear();
+        out.extend(self.versions.iter().cloned());
+    }
+
     pub(crate) fn maybe_add_version(&mut self, version: &DocumentVersion) -> Result<()> {
         if let Some(last) = self.versions.last_mut() {
             assert!(

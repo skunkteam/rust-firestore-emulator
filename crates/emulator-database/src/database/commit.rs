@@ -390,8 +390,18 @@ impl FirestoreDatabase {
             }
         }
 
-        if rw.is_optimistic() && !writes.is_empty() {
-            rw.check_concurrency_violations(&write_leases).await?;
+        if rw.is_optimistic()
+            && !writes.is_empty()
+            && let Err(err) = rw.check_concurrency_violations(&write_leases).await
+        {
+            if matches!(err, CommitError::Aborted(AbortReason::OptimisticWriteSkew))
+                && !self.is_cleared()
+            {
+                self.project
+                    .telemetry()
+                    .record_optimistic_write_skew_abort();
+            }
+            return Err(err);
         }
         if self.is_cleared() {
             return Err(CommitError::Aborted(AbortReason::DatabaseCleared));
@@ -630,8 +640,9 @@ impl<'a> StagedDocument<'a> {
         let (_, version) =
             stage_stored_version(&self.name, self.latest_version(), fields, commit_time);
         if let Some(version) = version {
-            if let (Some(orig), Some(staged)) =
-                (self.persisted_current_version(), version.stored_document())
+            if self.pending.is_some()
+                && let (Some(orig), Some(staged)) =
+                    (self.persisted_current_version(), version.stored_document())
                 && orig.create_time == staged.create_time
                 && Value::fields_storage_eq(&orig.fields, &staged.fields)
             {
@@ -1377,7 +1388,7 @@ mod tests {
         }
         db.delete_doc(&never_ref, None).await.unwrap();
         assert!(
-            db.collections.read().await.is_empty(),
+            db.collections.is_empty().await,
             "deleting never-existed docs must not allocate phantom collections or DocumentMeta"
         );
         assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
@@ -1406,7 +1417,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, GenericDatabaseError::FailedPrecondition(_)));
-        assert!(db.collections.read().await.is_empty());
+        assert!(db.collections.is_empty().await);
         assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 
         // Create and delete `c/live`: the real delete emits an event, records a single tombstone,
@@ -1548,7 +1559,7 @@ mod tests {
         assert_eq!(results[0].update_time, None);
         assert_eq!(results[0].transform_results, vec![Value::timestamp(ts)]);
         assert_eq!(results[1].update_time, None);
-        assert!(db.collections.read().await.is_empty());
+        assert!(db.collections.is_empty().await);
         assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 
         // `[Update(D), Delete(D, Exists(false))]` sees staged Update -> AlreadyExists, zero alloc.
@@ -1572,7 +1583,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, GenericDatabaseError::AlreadyExists(_)));
-        assert!(db.collections.read().await.is_empty());
+        assert!(db.collections.is_empty().await);
 
         // 2. `[Update(D), Delete(D)]` on an already-deleted doc cancels pending state to `None`
         //    without growing `versions`, advancing `last_updated()`, or emitting a `DatabaseEvent`.
