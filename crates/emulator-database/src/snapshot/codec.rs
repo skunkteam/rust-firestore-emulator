@@ -56,9 +56,11 @@ impl PreparedDatabase {
         let settings = self.settings;
         let document_count = self.document_count;
 
-        let mut collections = HashMap::with_capacity(self.collections.len());
+        let mut collections: HashMap<Box<str>, Arc<Collection>> =
+            HashMap::with_capacity(self.collections.len());
         for (col_id, raw_docs) in self.collections {
-            let col_ref = CollectionRef::new(root.clone(), col_id.clone());
+            let col_key: Box<str> = col_id.as_str().into();
+            let col_ref = CollectionRef::new(root.clone(), col_id);
             let mut doc_metas = HashMap::with_capacity(raw_docs.len());
             for (doc_id, (doc_ref, fields)) in raw_docs {
                 doc_metas.insert(
@@ -70,7 +72,7 @@ impl PreparedDatabase {
                     )),
                 );
             }
-            collections.insert(col_id, Arc::new(Collection::from_docs(col_ref, doc_metas)));
+            collections.insert(col_key, Arc::new(Collection::from_docs(col_ref, doc_metas)));
         }
 
         let db = FirestoreDatabase::new_with_config_and_collections(
