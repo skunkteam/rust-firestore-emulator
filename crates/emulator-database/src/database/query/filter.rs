@@ -408,6 +408,14 @@ pub struct UnaryFilter {
 impl UnaryFilter {
     fn eval(&self, version: &StoredDocumentVersion, is_enterprise: bool) -> bool {
         use UnaryOperator::*;
+        if self.field.is_document_name() {
+            // `__name__` is always a present `ReferenceValue` (never `NaN` or `NULL`) in both
+            // Standard and Enterprise editions.
+            return match self.op {
+                IsNan | IsNull => false,
+                IsNotNan | IsNotNull => true,
+            };
+        }
         let Some(value) = self.field.get_value(version) else {
             // If the field is missing, it only evaluates to true for `!=` in Enterprise Edition
             return is_enterprise && matches!(self.op, IsNotNan | IsNotNull);
@@ -1178,5 +1186,38 @@ mod tests {
         assert!(scalar_dbg.contains("value:"));
         assert!(scalar_dbg.contains("42"));
         assert!(!scalar_dbg.contains("array_len"));
+    }
+
+    #[gtest]
+    fn unary_filter_on_document_name_matches_reference_value_semantics() {
+        use super::{FieldReference, UnaryFilter, UnaryOperator};
+
+        let doc = StoredDocumentVersion {
+            name: "projects/p/databases/(default)/documents/col/doc"
+                .parse()
+                .unwrap(),
+            create_time: Default::default(),
+            update_time: Default::default(),
+            fields: HashMap::new(),
+        };
+
+        for is_enterprise in [false, true] {
+            for (op, expected) in [
+                (UnaryOperator::IsNan, false),
+                (UnaryOperator::IsNull, false),
+                (UnaryOperator::IsNotNan, true),
+                (UnaryOperator::IsNotNull, true),
+            ] {
+                let filter = UnaryFilter {
+                    field: FieldReference::DocumentName,
+                    op,
+                };
+                assert_eq!(
+                    filter.eval(&doc, is_enterprise),
+                    expected,
+                    "UnaryFilter({op:?}, enterprise={is_enterprise}) on __name__"
+                );
+            }
+        }
     }
 }

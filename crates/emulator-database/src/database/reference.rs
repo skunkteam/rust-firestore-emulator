@@ -658,6 +658,25 @@ impl CollectionRef {
             document_id,
         ))
     }
+
+    /// Compares `{self}/{document_id}` against a `ReferenceValue` string using Cloud Firestore's
+    /// segment-wise reference ordering (including `REFERENCE_NAME_MIN_ID` sentinel normalization)
+    /// without allocating a `String`.
+    ///
+    /// `document_id` is compared as a single path segment and must not contain `'/'`.
+    pub(crate) fn cmp_doc_reference_path(&self, document_id: &str, other: &str) -> cmp::Ordering {
+        let segments = [
+            "projects",
+            self.root_ref.project_id.as_str(),
+            "databases",
+            self.root_ref.database_id.as_str(),
+            "documents",
+        ]
+        .into_iter()
+        .chain(self.collection_id.split('/'))
+        .chain(iter::once(document_id));
+        googleapis::cmp_reference_segments(segments, other.split('/'))
+    }
 }
 
 /// A reference to a Firestore document.
@@ -740,6 +759,14 @@ impl DocumentRef {
             collection_ref,
             document_id: document_id.into(),
         }
+    }
+
+    /// Compares this document's canonical resource path against a `ReferenceValue` string using
+    /// Cloud Firestore's segment-wise reference ordering (including `REFERENCE_NAME_MIN_ID`
+    /// sentinel normalization) without allocating a `String`.
+    pub(crate) fn cmp_reference_path(&self, other: &str) -> cmp::Ordering {
+        self.collection_ref
+            .cmp_doc_reference_path(self.document_id.as_str(), other)
     }
 }
 
@@ -1286,6 +1313,64 @@ mod tests {
     }
 
     #[gtest]
+    fn cmp_reference_path_matches_googleapis_cmp_reference_paths() {
+        let docs: Vec<DocumentRef> = [
+            "projects/p/databases/(default)/documents/col/doc",
+            "projects/p/databases/(default)/documents/col/doc/mid/m/sub/x",
+            "projects/p/databases/(default)/documents/col/doc/sub/x",
+            "projects/p/databases/(default)/documents/col/doc!1",
+            "projects/p/databases/(default)/documents/col/doc-1",
+            "projects/p/databases/(default)/documents/col/doc-1/sub/x",
+            "projects/p/databases/(default)/documents/col/doc.1",
+            "projects/p/databases/(default)/documents/col/doc_1",
+            "projects/p/databases/(default)/documents/col/café",
+            "projects/p-2/databases/db-1/documents/col/doc",
+        ]
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+
+        let targets = [
+            "",
+            "projects/p",
+            "projects/p/databases/(default)",
+            "projects/p/databases/(default)/documents",
+            "projects/p/databases/(default)/documents/col/__id-9223372036854775808__",
+            "projects/p/databases/(default)/documents/col/__id0__",
+            "projects/p/databases/(default)/documents/col/__id123__",
+            "projects/p/databases/(default)/documents/col/doc",
+            "projects/p/databases/(default)/documents/col/doc/sub/x",
+            "projects/p/databases/(default)/documents/col/doc-1",
+            "projects/p/databases/(default)/documents/col/doc-1/sub/x",
+            "projects/p/databases/(default)/documents/col/doc_1",
+            "projects/p/databases/(default)/documents/col/café",
+            "projects/p-2/databases/db-1/documents/col/doc",
+        ];
+
+        for doc in &docs {
+            let doc_str = doc.to_string();
+            for target in targets {
+                assert_eq!(
+                    doc.cmp_reference_path(target),
+                    googleapis::cmp_reference_paths(&doc_str, target),
+                    "cmp_reference_path mismatch for {doc_str:?} vs {target:?}"
+                );
+            }
+            for other in &docs {
+                let other_str = other.to_string();
+                assert_eq!(
+                    doc.cmp_reference_path(&other_str),
+                    googleapis::cmp_reference_paths(&doc_str, &other_str)
+                );
+                assert_eq!(
+                    doc.cmp(other),
+                    googleapis::cmp_reference_paths(&doc_str, &other_str)
+                );
+            }
+        }
+    }
+
+    #[gtest]
     fn generate_auto_id_produces_valid_unique_20_char_alphanumeric_ids() {
         let mut buf = String::new();
         push_auto_id_bytes(&mut buf, [0, 62, 247, 248, 249, 255, 25, 26]);
@@ -1583,6 +1668,20 @@ mod tests {
                         )
                     });
                 prop_assert_eq!(doc_a.cmp(&doc_b), expected_doc);
+
+                let doc_a_str = doc_a.to_string();
+                let doc_b_str = doc_b.to_string();
+                prop_assert_eq!(
+                    doc_a.cmp(&doc_b),
+                    googleapis::google::firestore::v1::Value::reference(doc_a_str.clone())
+                        .cmp(&googleapis::google::firestore::v1::Value::reference(
+                            doc_b_str.clone()
+                        ))
+                );
+                prop_assert_eq!(
+                    doc_a.cmp_reference_path(&doc_b_str),
+                    googleapis::cmp_reference_paths(&doc_a_str, &doc_b_str)
+                );
             }
         }
     }

@@ -2,8 +2,6 @@ use std::{
     borrow::Cow,
     cmp,
     collections::{BTreeMap, HashMap, HashSet},
-    iter,
-    ops::Deref,
     sync::Arc,
 };
 
@@ -1157,20 +1155,10 @@ impl Query {
             if seen_doc_ids.contains(document_id) {
                 continue;
             }
-            if let Some(cursor) = after_cursor {
-                let doc_segments = [
-                    "projects",
-                    parent.root_ref.project_id.as_str(),
-                    "databases",
-                    parent.root_ref.database_id.as_str(),
-                    "documents",
-                ]
-                .into_iter()
-                .chain(parent.collection_id.split('/'))
-                .chain(iter::once(document_id));
-                if !googleapis::cmp_reference_segments(doc_segments, cursor.split('/')).is_gt() {
-                    continue;
-                }
+            if let Some(cursor) = after_cursor
+                && !parent.cmp_doc_reference_path(document_id, cursor).is_gt()
+            {
+                continue;
             }
             let has_doc = match subcol_ts {
                 Some(ts) => col.has_doc_at(ts).await,
@@ -1255,7 +1243,7 @@ impl Query {
             return false;
         }
         for order_by in &self.order_by {
-            if order_by.field.get_value(doc).is_none() {
+            if !order_by.field.exists_in(doc) {
                 return false;
             }
         }
@@ -1343,7 +1331,7 @@ impl Query {
             return self.order_by_cmp(a, b);
         }
         for field in enterprise_tie_fields {
-            let ord = field.get_value(a).cmp(&field.get_value(b));
+            let ord = cmp_docs_by_field(field, a, b);
             if ord != cmp::Ordering::Equal {
                 return ord;
             }
@@ -1366,14 +1354,23 @@ impl Query {
             .and_then(|spec| spec.distance_result_field.as_ref())
     }
 
+    /// Returns the candidate field value for `SUM`/`AVG` aggregations, substituting the computed
+    /// `findNearest` distance when `field_ref` targets `distance_result_field`.
+    ///
+    /// Short-circuits [`FieldReference::DocumentName`] to `None` to avoid allocating a
+    /// `ReferenceValue` (which is never numeric); non-numeric `FieldPath` values still return
+    /// `Some(Cow::Borrowed(_))` and rely on callers in `aggregation.rs` to filter with
+    /// `Value::is_number()`.
     pub(crate) fn effective_numeric_field_value<'a>(
         &self,
         item: &'a QueryMatch,
         field_ref: &FieldReference,
     ) -> Option<Cow<'a, Value>> {
+        let FieldReference::FieldPath(fp) = field_ref else {
+            return None;
+        };
         if let (Some(dist_path), Some(dist)) =
             (self.distance_result_field(), item.computed_distance)
-            && let FieldReference::FieldPath(fp) = field_ref
         {
             if fp == dist_path {
                 return Some(Cow::Owned(Value::double(dist)));
@@ -1382,7 +1379,7 @@ impl Query {
                 return None;
             }
         }
-        field_ref.get_value(&item.version)
+        fp.get_value(&item.version.fields).map(Cow::Borrowed)
     }
 
     fn order_by_cmp(
@@ -1392,12 +1389,7 @@ impl Query {
     ) -> cmp::Ordering {
         use cmp::Ordering::*;
         for order in &self.order_by {
-            let result = match &order.field {
-                FieldReference::DocumentName => a.name.cmp(&b.name),
-                FieldReference::FieldPath(path) => {
-                    path.get_value(&a.fields).cmp(&path.get_value(&b.fields))
-                }
-            };
+            let result = cmp_docs_by_field(&order.field, a, b);
             if result == Equal {
                 continue;
             }
@@ -1413,10 +1405,22 @@ impl Query {
     fn doc_on_left_of_cursor(&self, doc: &StoredDocumentVersion, cursor: &Cursor) -> bool {
         use cmp::Ordering::*;
         for (order, cursor_value) in self.order_by.iter().zip(&cursor.values) {
-            let Some(doc_value) = order.field.get_value(doc) else {
-                return false;
+            let ord = match &order.field {
+                FieldReference::DocumentName => match cursor_value.as_reference() {
+                    Some(cursor_ref) => doc.name.cmp_reference_path(cursor_ref),
+                    // `ValueType::ReferenceValue` has a unique type rank in `Value::Ord`, so an
+                    // empty-string reference compares identically to any non-reference `Value`
+                    // without heap allocation.
+                    None => Value::reference(String::new()).cmp(cursor_value),
+                },
+                FieldReference::FieldPath(path) => {
+                    let Some(doc_value) = path.get_value(&doc.fields) else {
+                        return false;
+                    };
+                    doc_value.cmp(cursor_value)
+                }
             };
-            match (&order.direction, doc_value.deref().cmp(cursor_value)) {
+            match (&order.direction, ord) {
                 (Direction::Ascending, Less) | (Direction::Descending, Greater) => return true,
                 (Direction::Ascending, Greater) | (Direction::Descending, Less) => return false,
                 (_, Equal) => (),
@@ -1426,6 +1430,19 @@ impl Query {
         // "before" equal documents we must consider them not to be part of the left
         // partition.
         !cursor.before
+    }
+}
+
+fn cmp_docs_by_field(
+    field: &FieldReference,
+    a: &StoredDocumentVersion,
+    b: &StoredDocumentVersion,
+) -> cmp::Ordering {
+    match field {
+        FieldReference::DocumentName => a.name.cmp(&b.name),
+        FieldReference::FieldPath(path) => {
+            path.get_value(&a.fields).cmp(&path.get_value(&b.fields))
+        }
     }
 }
 
