@@ -140,6 +140,18 @@ fn rejects_invalid_value_envelopes() {
 }
 
 #[gtest]
+fn rejects_function_value_protojson_serialization() {
+    let fn_val = Value {
+        value_type: Some(ValueType::FunctionValue(Box::default())),
+    };
+    let err = serde_json::to_string(&fn_val).unwrap_err().to_string();
+    expect_that!(
+        err.as_str(),
+        contains_substring("FunctionValue ProtoJSON serialization is not supported")
+    );
+}
+
+#[gtest]
 fn document_and_structured_query_roundtrip() {
     let ts: Timestamp = datetime!(2026-11-10 12:00:00 UTC).into();
     let doc = Document {

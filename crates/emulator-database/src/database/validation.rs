@@ -325,7 +325,7 @@ mod tests {
     use googleapis::{
         MAX_VECTOR_DIMENSIONS, VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY,
         google::{
-            firestore::v1::{ArrayValue, Document, DocumentTransform, Function, Pipeline},
+            firestore::v1::{ArrayValue, Document, DocumentTransform, Pipeline},
             protobuf::Timestamp,
         },
     };
@@ -516,7 +516,7 @@ mod tests {
         let fn_val = HashMap::from([(
             "a".to_string(),
             Value {
-                value_type: Some(ValueType::FunctionValue(Function::default())),
+                value_type: Some(ValueType::FunctionValue(Box::default())),
             },
         )]);
         assert_that!(

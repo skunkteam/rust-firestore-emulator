@@ -328,11 +328,11 @@ pub(crate) fn field_ref_val(field: &str) -> Value {
 
 pub(crate) fn fn_val(name: &str, args: Vec<Value>) -> Value {
     Value {
-        value_type: Some(ValueType::FunctionValue(Function {
+        value_type: Some(ValueType::FunctionValue(Box::new(Function {
             name: name.to_string(),
             args,
             options: HashMap::new(),
-        })),
+        }))),
     }
 }
 

@@ -6,6 +6,9 @@
 
 --------------------------------------------------------------------------------
 
+> [!NOTE]
+> Follow-up PR 2 ([Track 1a](./empirical-workload-benchmarks.md#prioritized-optimization-tracks)) boxed `ValueType::FunctionValue` (`Box<Function>`) in [`crates/googleapis/build.rs`](../../crates/googleapis/build.rs) via `.boxed(".google.firestore.v1.Value.value_type.function_value")`, shrinking 64-bit `size_of::<Value>()` from `96` bytes to `56` bytes while keeping `MapValue` inline at `48` bytes (without boxing `MapValueInner::Fields`) and `PipelineValue` unboxed. The shorter `.google.firestore.v1.Value.function_value` path in [Alternative B](#alternative-b-boxing-cold-valuetype-variants-functionvalue-first-without-vectorarcf64) and [Future Improvements](#future-improvements) omits the `.value_type` oneof segment and is silently ignored by `prost-build 0.14.6`; see [`empirical-workload-benchmarks.md`](./empirical-workload-benchmarks.md#prioritized-optimization-tracks) for PR 3's open candidate space.
+
 ## Overview
 
 `rust-firestore-emulator` stores all Firestore document fields, query operands, [`DatabaseEvent`](../../crates/emulator-database/src/database/event.rs) versions, transient listener `Document` payloads, and pipeline rows in memory using `googleapis::google::firestore::v1::Value` ([`crates/googleapis`](../../crates/googleapis)), consumed by [`crates/emulator-database`](../../crates/emulator-database), [`crates/emulator-grpc`](../../crates/emulator-grpc), [`crates/emulator-http`](../../crates/emulator-http), and `.fsemu` v1 snapshots ([`crates/emulator-database/src/snapshot`](../../crates/emulator-database/src/snapshot)).

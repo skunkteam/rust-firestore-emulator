@@ -514,13 +514,13 @@ pub(crate) fn field_ref_value(field_path: &str) -> Value {
 #[must_use]
 pub(crate) fn fn_value(name: &str, args: Vec<Value>) -> Value {
     Value {
-        value_type: Some(ValueType::FunctionValue(
+        value_type: Some(ValueType::FunctionValue(Box::new(
             googleapis::google::firestore::v1::Function {
                 name: name.to_owned(),
                 args,
                 options: HashMap::new(),
             },
-        )),
+        ))),
     }
 }
 

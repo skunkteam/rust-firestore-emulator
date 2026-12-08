@@ -2,7 +2,7 @@ use googleapis::{
     fields,
     google::{
         firestore::v1::{
-            Cursor, Function, Pipeline, RunQueryRequest, StructuredQuery, Value, run_query_request,
+            Cursor, Pipeline, RunQueryRequest, StructuredQuery, Value, run_query_request,
             structured_query::{
                 CollectionSelector, CompositeFilter, Direction, FieldFilter, FieldReference,
                 Filter, FindNearest, Order, Projection, UnaryFilter, composite_filter,
@@ -1200,7 +1200,7 @@ async fn structured_query_validation_matrix_standard_vs_enterprise() {
             value_type: Some(ValueType::VariableReferenceValue("a".to_string())),
         },
         Value {
-            value_type: Some(ValueType::FunctionValue(Function::default())),
+            value_type: Some(ValueType::FunctionValue(Box::default())),
         },
         Value {
             value_type: Some(ValueType::PipelineValue(Pipeline::default())),

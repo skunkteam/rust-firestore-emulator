@@ -673,7 +673,7 @@ fn query_operand_vector_validation() {
         assert!(validate_query_operand_value(&ds_ref, enterprise).is_ok());
 
         use googleapis::google::{
-            firestore::v1::{Function, Pipeline, value::ValueType},
+            firestore::v1::{Pipeline, value::ValueType},
             protobuf::Timestamp,
             r#type::LatLng,
         };
@@ -758,7 +758,7 @@ fn query_operand_vector_validation() {
         for unsupported_vt in [
             ValueType::FieldReferenceValue("a".to_string()),
             ValueType::VariableReferenceValue("a".to_string()),
-            ValueType::FunctionValue(Function::default()),
+            ValueType::FunctionValue(Box::default()),
             ValueType::PipelineValue(Pipeline::default()),
         ] {
             let unsupported = Value {

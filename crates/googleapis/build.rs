@@ -42,6 +42,21 @@ fn reexport_extern_map_value(path: &Path) {
     fs::write(path, contents).unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
 }
 
+/// Asserts that `prost-build` boxed `ValueType::FunctionValue` (configured via `.boxed`),
+/// failing the build on all target pointer widths. `prost-build` ignores unmatched `.boxed`
+/// paths (including omitted `.value_type`), and `src/map_value.rs`'s size checks are 64-bit-only.
+fn assert_boxed_function_value(path: &Path) {
+    const EXPECTED: &str = "FunctionValue(::prost::alloc::boxed::Box<super::Function>)";
+    let contents = fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    assert_eq!(
+        contents.matches(EXPECTED).count(),
+        1,
+        "expected `{EXPECTED}` exactly once in {} via .boxed",
+        path.display()
+    );
+}
+
 fn main() {
     let serde_camel_default = "#[derive(serde::Serialize, \
                                serde::Deserialize)]\n#[serde(rename_all = \"camelCase\", default)]";
@@ -53,6 +68,7 @@ fn main() {
         .include_file("googleapis.rs")
         .compile_well_known_types(true)
         .bytes("bytes_value")
+        .boxed(".google.firestore.v1.Value.value_type.function_value")
         .extern_path(
             ".google.firestore.v1.MapValue",
             "crate::map_value::MapValue",
@@ -172,6 +188,7 @@ fn main() {
         ],
     );
     reexport_extern_map_value(&v1_path);
+    assert_boxed_function_value(&v1_path);
     strip_partial_eq_derives(
         &out_dir.join("google.r#type.rs"),
         &[(

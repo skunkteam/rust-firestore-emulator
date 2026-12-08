@@ -970,18 +970,18 @@ mod tests {
             }],
             vec![
                 Value {
-                    value_type: Some(ValueType::FunctionValue(Function {
+                    value_type: Some(ValueType::FunctionValue(Box::new(Function {
                         name:    "eq".to_string(),
                         args:    vec![Value::integer(1)],
                         options: HashMap::from([("opt".to_string(), Value::integer(2))]),
-                    })),
+                    }))),
                 },
                 Value {
-                    value_type: Some(ValueType::FunctionValue(Function {
+                    value_type: Some(ValueType::FunctionValue(Box::new(Function {
                         name:    "eq".to_string(),
                         args:    vec![Value::double(1.0)],
                         options: HashMap::from([("opt".to_string(), Value::double(2.0))]),
-                    })),
+                    }))),
                 },
             ],
             vec![
@@ -1210,18 +1210,18 @@ mod tests {
         let mut func_b = Value::integer(1);
         for level in 0..DEPTH {
             func_a = Value {
-                value_type: Some(ValueType::FunctionValue(Function {
+                value_type: Some(ValueType::FunctionValue(Box::new(Function {
                     name:    "wrap".to_string(),
                     args:    vec![func_a],
                     options: HashMap::from([("k".to_string(), Value::integer(level as i64))]),
-                })),
+                }))),
             };
             func_b = Value {
-                value_type: Some(ValueType::FunctionValue(Function {
+                value_type: Some(ValueType::FunctionValue(Box::new(Function {
                     name:    "wrap".to_string(),
                     args:    vec![func_b],
                     options: HashMap::from([("k".to_string(), Value::integer(level as i64))]),
-                })),
+                }))),
             };
         }
         expect_true!(func_a.storage_eq(&func_b));
@@ -1278,39 +1278,39 @@ mod tests {
 
         // FunctionValue and PipelineValue metadata/options validation.
         let fn_base = Value {
-            value_type: Some(ValueType::FunctionValue(Function {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
                 name:    "add".to_string(),
                 args:    vec![Value::integer(1), Value::integer(2)],
                 options: HashMap::from([("mode".to_string(), Value::string("strict"))]),
-            })),
+            }))),
         };
         let fn_diff_name = Value {
-            value_type: Some(ValueType::FunctionValue(Function {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
                 name:    "sub".to_string(),
                 args:    vec![Value::integer(1), Value::integer(2)],
                 options: HashMap::from([("mode".to_string(), Value::string("strict"))]),
-            })),
+            }))),
         };
         let fn_diff_args_len = Value {
-            value_type: Some(ValueType::FunctionValue(Function {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
                 name:    "add".to_string(),
                 args:    vec![Value::integer(1)],
                 options: HashMap::from([("mode".to_string(), Value::string("strict"))]),
-            })),
+            }))),
         };
         let fn_diff_opt_len = Value {
-            value_type: Some(ValueType::FunctionValue(Function {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
                 name:    "add".to_string(),
                 args:    vec![Value::integer(1), Value::integer(2)],
                 options: HashMap::new(),
-            })),
+            }))),
         };
         let fn_diff_opt_key = Value {
-            value_type: Some(ValueType::FunctionValue(Function {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
                 name:    "add".to_string(),
                 args:    vec![Value::integer(1), Value::integer(2)],
                 options: HashMap::from([("other".to_string(), Value::string("strict"))]),
-            })),
+            }))),
         };
         let fn_clone = fn_base.clone();
         expect_false!(fn_base.storage_eq_with_stack(&fn_diff_name, &mut stack));
@@ -1718,6 +1718,99 @@ mod tests {
             options: f2.options.clone(),
         };
         expect_eq!(s1.cmp(&s2), Ordering::Less);
+    }
+
+    #[gtest]
+    fn as_function_value_returns_some_for_boxed_function_and_none_otherwise() {
+        let func = Function {
+            name:    "equal".to_string(),
+            args:    vec![
+                Value {
+                    value_type: Some(ValueType::FieldReferenceValue("score".to_string())),
+                },
+                Value::integer(42),
+            ],
+            options: HashMap::from([("case_sensitive".to_string(), Value::boolean(true))]),
+        };
+        let val = Value {
+            value_type: Some(ValueType::FunctionValue(Box::new(func.clone()))),
+        };
+        expect_eq!(val.as_function_value(), Some(&func));
+        expect_that!(Value::integer(42).as_function_value(), none());
+        expect_that!(Value::default().as_function_value(), none());
+    }
+
+    #[gtest]
+    fn boxed_function_value_protobuf_roundtrip_repeated_tag_merge_and_clear() {
+        use prost::Message;
+
+        let fn_val = |name: &str, args: Vec<Value>, options: Vec<(&str, Value)>| Value {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                name: name.to_string(),
+                args,
+                options: options
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            }))),
+        };
+
+        let inner_arg = fn_val("add", vec![Value::integer(1), Value::double(-0.0)], vec![]);
+        let inner_opt = fn_val(
+            "coalesce",
+            vec![Value::string("fallback")],
+            vec![("mode", Value::string("strict"))],
+        );
+        let outer = fn_val(
+            "and",
+            vec![Value::boolean(true), inner_arg],
+            vec![("guard", inner_opt), ("limit", Value::integer(10))],
+        );
+
+        let encoded = outer.encode_to_vec();
+        // Tag 20 (`function_value`), length-delimited wire type: (20 << 3) | 2 = 162 -> varint
+        // [0xa2, 0x01].
+        expect_true!(encoded.starts_with(&[0xa2, 0x01]));
+        expect_eq!(encoded.len(), outer.encoded_len());
+
+        let mut decoded = Value::decode(encoded.as_slice()).unwrap();
+        expect_true!(decoded.storage_eq(&outer));
+
+        // Repeated tag-20 entries merge into the existing `Box<Function>`: unset `name` preserves
+        // the prior name, `args` append, and `options` merge last-one-wins.
+        let part1 = fn_val(
+            "outer",
+            vec![Value::integer(1)],
+            vec![
+                ("shared", Value::string("first")),
+                ("keep", Value::boolean(true)),
+            ],
+        );
+        let part2 = fn_val(
+            "",
+            vec![Value::integer(2)],
+            vec![
+                ("shared", Value::string("second")),
+                ("added", Value::integer(3)),
+            ],
+        );
+        let mut combined = part1.encode_to_vec();
+        combined.extend_from_slice(&part2.encode_to_vec());
+        let merged = Value::decode(combined.as_slice()).unwrap();
+        let expected_merged = fn_val(
+            "outer",
+            vec![Value::integer(1), Value::integer(2)],
+            vec![
+                ("keep", Value::boolean(true)),
+                ("shared", Value::string("second")),
+                ("added", Value::integer(3)),
+            ],
+        );
+        expect_true!(merged.storage_eq(&expected_merged));
+
+        decoded.clear();
+        expect_that!(decoded.value_type, none());
+        expect_eq!(decoded.encoded_len(), 0);
     }
 
     mod proptests {
