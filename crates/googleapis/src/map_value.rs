@@ -49,10 +49,15 @@ enum MapValueInner {
     Vector(Arc<[f64]>),
 }
 
+// On 64-bit targets, `size_of::<Value>() == 56` relies on boxing `ValueType::FunctionValue` in
+// `build.rs` (making 48 B `MapValue` the largest variant) plus two layout niches: `MapValueInner`
+// storing its discriminant in `hashbrown::RawTable`'s `NonNull<u8>` niche (keeping `MapValue` at
+// 48 B) and `Option<ValueType>` packing `None` into `ValueType`'s unused discriminant values
+// (48 B payload + 8 B aligned tag).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(mem::size_of::<MapValue>() == 48);
-    assert!(mem::size_of::<Value>() == 96);
+    assert!(mem::size_of::<Value>() == 56);
 };
 
 struct CompactOnDrop<'a>(&'a mut MapValue);

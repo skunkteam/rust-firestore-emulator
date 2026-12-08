@@ -52,11 +52,11 @@ mod tests {
         assert!(matches!(err, GenericDatabaseError::NotImplemented(_)));
 
         let is_error_val = Value {
-            value_type: Some(ValueType::FunctionValue(Function {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
                 name:    "is_error".to_string(),
                 args:    vec![pipeline_val],
                 options: Default::default(),
-            })),
+            }))),
         };
         let err = evaluate(&is_error_val, &doc).unwrap_err();
         assert!(matches!(err, GenericDatabaseError::NotImplemented(_)));

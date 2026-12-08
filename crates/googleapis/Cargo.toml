@@ -49,4 +49,7 @@ unused_macro_rules = "warn"
 [lints.clippy]
 doc_lazy_continuation = "allow"
 doc_overindented_list_items = "allow"
+# Defensively kept for generated RPC oneofs embedding `StructuredQuery`
+# (`listen_request::TargetChange` and `target::TargetType`, currently also covered by
+# `prost-build`'s `#[allow(clippy::all)]`), not `value::ValueType`.
 large_enum_variant = "allow"

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use googleapis::google::firestore::v1::{Document, Value, pipeline::Stage, value::ValueType};
+use googleapis::google::firestore::v1::{Document, Value, pipeline::Stage};
 
 use super::parse_projection_paths;
 use crate::{
@@ -82,13 +82,10 @@ pub(super) fn execute(
         }
 
         for &(ref path, value) in &sorted_aggs {
-            let func = match value.value_type.as_ref() {
-                Some(ValueType::FunctionValue(f)) => f,
-                _ => {
-                    return Err(GenericDatabaseError::invalid_argument(
-                        "aggregation value must be a FunctionValue",
-                    ));
-                }
+            let Some(func) = value.as_function_value() else {
+                return Err(GenericDatabaseError::invalid_argument(
+                    "aggregation value must be a FunctionValue",
+                ));
             };
             unimplemented_collection!(func.options);
 
@@ -190,7 +187,7 @@ fn collect_numeric_values(expr: &Value, docs: &[Document]) -> Result<Vec<Value>>
 
 #[cfg(test)]
 mod tests {
-    use googleapis::google::firestore::v1::Function;
+    use googleapis::google::firestore::v1::{Function, value::ValueType};
 
     use super::*;
 
@@ -202,11 +199,11 @@ mod tests {
 
     fn fn_val(name: &str, args: Vec<Value>) -> Value {
         Value {
-            value_type: Some(ValueType::FunctionValue(Function {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
                 name: name.to_string(),
                 args,
                 options: HashMap::new(),
-            })),
+            }))),
         }
     }
 
