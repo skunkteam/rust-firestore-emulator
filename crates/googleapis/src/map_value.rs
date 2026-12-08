@@ -156,25 +156,31 @@ impl MapValue {
         }
     }
 
+    /// Bit-exact wire-storage equality on compact `Arc<[f64]>` vectors (`Arc::ptr_eq` fast path,
+    /// then length + element-wise `f64::to_bits()`).
+    #[inline]
+    pub(crate) fn vector_storage_eq(a: &Arc<[f64]>, b: &Arc<[f64]>) -> bool {
+        Arc::ptr_eq(a, b)
+            || (a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()))
+    }
+
     pub(crate) fn storage_eq(&self, other: &Self) -> bool {
         self.debug_assert_invariants();
         other.debug_assert_invariants();
         match (&self.inner, &other.inner) {
-            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => {
-                Arc::ptr_eq(a, b)
-                    || (a.len() == b.len()
-                        && a.iter()
-                            .zip(b.iter())
-                            .all(|(x, y)| x.to_bits() == y.to_bits()))
-            }
+            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => Self::vector_storage_eq(a, b),
             (MapValueInner::Fields(a), MapValueInner::Fields(b)) => Value::fields_storage_eq(a, b),
             (MapValueInner::Vector(_), MapValueInner::Fields(_))
             | (MapValueInner::Fields(_), MapValueInner::Vector(_)) => false,
         }
     }
 
-    /// Compares compact vectors inline and, for regular `Fields` maps, pushes child value pairs
-    /// onto `stack` without clearing or draining `stack`.
+    /// Compares compact vectors inline and, for regular `Fields` maps, validates scalars/leaves
+    /// inline and pushes deferred non-empty child container pairs onto `stack` without clearing
+    /// or draining `stack`.
     pub(crate) fn storage_eq_with_stack<'a>(
         &'a self,
         other: &'a Self,
@@ -183,13 +189,7 @@ impl MapValue {
         self.debug_assert_invariants();
         other.debug_assert_invariants();
         match (&self.inner, &other.inner) {
-            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => {
-                Arc::ptr_eq(a, b)
-                    || (a.len() == b.len()
-                        && a.iter()
-                            .zip(b.iter())
-                            .all(|(x, y)| x.to_bits() == y.to_bits()))
-            }
+            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => Self::vector_storage_eq(a, b),
             (MapValueInner::Fields(a), MapValueInner::Fields(b)) => {
                 Value::push_fields_storage_eq(a, b, stack)
             }
@@ -1074,26 +1074,45 @@ mod tests {
         expect_true!(v_nan_a.storage_eq_with_stack(&v_nan_a_same, &mut stack));
         expect_false!(v_nan_a.storage_eq_with_stack(&v_nan_b_diff_bits, &mut stack));
 
-        // Fields storage_eq_with_stack pushes without clearing caller stack and checks
-        // variant/len/keys.
+        // Fields storage_eq_with_stack validates scalars/leaves inline without clearing caller
+        // stack, appends only deferred non-empty container pairs, and rejects variant/len/key/
+        // scalar mismatches before pushing.
         let sentinel_a = Value::integer(1);
         let sentinel_b = Value::integer(1);
         stack.clear();
         stack.push((&sentinel_a, &sentinel_b));
-        let map_a = MapValue::from(HashMap::from([("k".to_string(), Value::integer(10))]));
-        let map_b = MapValue::from(HashMap::from([("k".to_string(), Value::integer(10))]));
-        let map_diff_key =
-            MapValue::from(HashMap::from([("other".to_string(), Value::integer(10))]));
-        let map_diff_len = MapValue::from(HashMap::from([
+        let scalar_map_a = MapValue::from(HashMap::from([("k".to_string(), Value::integer(10))]));
+        let scalar_map_b = MapValue::from(HashMap::from([("k".to_string(), Value::integer(10))]));
+        expect_true!(scalar_map_a.storage_eq_with_stack(&scalar_map_b, &mut stack));
+        expect_eq!(stack.len(), 1);
+
+        let map_a = MapValue::from(HashMap::from([
             ("k".to_string(), Value::integer(10)),
-            ("extra".to_string(), Value::integer(20)),
+            ("nested".to_string(), Value::array(vec![Value::integer(1)])),
         ]));
-        expect_true!(map_a.storage_eq_with_stack(&map_b, &mut stack));
-        expect_eq!(stack.len(), 2);
+        let map_b = MapValue::from(HashMap::from([
+            ("k".to_string(), Value::integer(10)),
+            ("nested".to_string(), Value::array(vec![Value::integer(1)])),
+        ]));
+        let map_diff_scalar = MapValue::from(HashMap::from([
+            ("k".to_string(), Value::integer(11)),
+            ("nested".to_string(), Value::array(vec![Value::integer(1)])),
+        ]));
+        let map_diff_key = MapValue::from(HashMap::from([
+            ("other".to_string(), Value::integer(10)),
+            ("nested".to_string(), Value::array(vec![Value::integer(1)])),
+        ]));
+        let map_diff_len = MapValue::from(HashMap::from([("k".to_string(), Value::integer(10))]));
+        expect_false!(map_a.storage_eq_with_stack(&map_diff_scalar, &mut stack));
+        expect_eq!(stack.len(), 1);
         expect_false!(map_a.storage_eq_with_stack(&map_diff_key, &mut stack));
+        expect_eq!(stack.len(), 1);
         expect_false!(map_a.storage_eq_with_stack(&map_diff_len, &mut stack));
+        expect_eq!(stack.len(), 1);
         expect_false!(vec_shared.storage_eq_with_stack(&map_a, &mut stack));
         expect_false!(map_a.storage_eq_with_stack(&vec_shared, &mut stack));
+        expect_true!(map_a.storage_eq_with_stack(&map_b, &mut stack));
+        expect_eq!(stack.len(), 2);
         stack.clear();
 
         // 3. 500+ level nested MapValue chains via MapValue::storage_eq and

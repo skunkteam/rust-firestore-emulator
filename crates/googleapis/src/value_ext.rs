@@ -11,6 +11,122 @@ use crate::google::{
     r#type::LatLng,
 };
 
+/// Byte-length threshold (`64 B`, one cache line) at or below which variable-length leaves
+/// (`StringValue`, `BytesValue`, `ReferenceValue`, `FieldReferenceValue`, `VariableReferenceValue`)
+/// are compared inline during Pass 1 of [`Value::fields_storage_eq`] and nested tiered
+/// `storage_eq_step` container helpers rather than deferred to Pass 2.
+///
+/// Tiered passes short-circuit partial updates on cheap scalar, key, discriminant, or length
+/// mismatches before scanning multi-KiB payloads or allocating a traversal stack, while keeping
+/// short IDs and statuses inline on Pass 1.
+const INLINE_STORAGE_EQ_BYTES: usize = 64;
+
+/// Number of deferred `(&Value, &Value)` pairs buffered inline on the stack per tier during Pass 1
+/// of [`Value::fields_storage_eq`], [`Value::push_fields_storage_eq`], and slice helpers.
+///
+/// Capturing up to 8 deferred leaves and 8 deferred containers inline eliminates second `HashMap`
+/// bucket scans, redundant `b.get(k)` lookups, and redundant `ptr_eq` / `Arc::ptr_eq` re-checks on
+/// equal maps for typical documents while keeping stack usage bounded and non-recursive; maps or
+/// slices exceeding 8 deferred entries in a tier fall back to a [`ValueTier`]-filtered re-scan.
+const INLINE_DEFER_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass1Outcome {
+    Equal,
+    NotEqual,
+    DeferLeaf,
+    DeferContainer,
+}
+
+impl Pass1Outcome {
+    #[inline]
+    fn from_bool(eq: bool) -> Self {
+        if eq { Self::Equal } else { Self::NotEqual }
+    }
+}
+
+/// Classification tier used when [`InlineDeferBuf`] overflows (`> INLINE_DEFER_CAP`) and Pass 2
+/// or Pass 3 re-scans the source map/slice.
+///
+/// Lockstep contract across [`Value::value_tier`], [`Value::storage_eq_pass1_check`],
+/// [`Value::compare_deferred_leaf`], and [`Value::expand_deferred_container`]:
+/// 1. Every `(lhs, rhs)` returning [`Pass1Outcome::DeferLeaf`] MUST have `lhs.value_tier() ==
+///    ValueTier::DeferredLeaf` and be verified by [`Value::compare_deferred_leaf`]. (Pass 1
+///    short-circuits pointer-identical `> 64 B` leaves and `Arc::ptr_eq` vectors to
+///    [`Pass1Outcome::Equal`]; on overflow, Pass 2 intentionally over-approximates using
+///    [`ValueTier::DeferredLeaf`] and relies on `compare_deferred_leaf`'s O(1) pointer fast paths.)
+/// 2. Every `(lhs, rhs)` returning [`Pass1Outcome::DeferContainer`] MUST have `lhs.value_tier() ==
+///    ValueTier::Container` (exact bijection after Pass 1 succeeds) and be expanded by
+///    [`Value::expand_deferred_container`].
+/// 3. Adding a new `ValueType` variant fails compilation at the exhaustive matches in
+///    [`Value::storage_eq_pass1_check`] and [`Value::value_tier`]; if the new variant returns
+///    `DeferLeaf` or `DeferContainer`, a corresponding arm MUST also be added to
+///    [`Value::compare_deferred_leaf`] or [`Value::expand_deferred_container`] (their `_ => false`
+///    wildcards would otherwise silently treat equal values as unequal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueTier {
+    Inline,
+    DeferredLeaf,
+    Container,
+}
+
+struct InlineDeferBuf<'a> {
+    items: [Option<(&'a Value, &'a Value)>; INLINE_DEFER_CAP],
+    len: usize,
+    overflowed: bool,
+}
+
+impl<'a> InlineDeferBuf<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            items: [None; INLINE_DEFER_CAP],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, pair: (&'a Value, &'a Value)) {
+        if self.len < INLINE_DEFER_CAP {
+            self.items[self.len] = Some(pair);
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&'a Value, &'a Value)> + '_ {
+        self.items[..self.len].iter().flatten().copied()
+    }
+}
+
+#[inline]
+fn bytes_eq_fast(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
+}
+
+#[inline]
+fn bytes_pass1_check(a: &[u8], b: &[u8]) -> Pass1Outcome {
+    if a.len() != b.len() {
+        return Pass1Outcome::NotEqual;
+    }
+    if a.is_empty() || std::ptr::eq(a.as_ptr(), b.as_ptr()) {
+        return Pass1Outcome::Equal;
+    }
+    if a.len() <= INLINE_STORAGE_EQ_BYTES {
+        Pass1Outcome::from_bool(a == b)
+    } else {
+        Pass1Outcome::DeferLeaf
+    }
+}
+
 impl Value {
     pub fn reference(reference: String) -> Self {
         Self {
@@ -209,6 +325,9 @@ impl Value {
     }
 
     pub fn storage_eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
         if let (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) =
             (self.value_type.as_ref(), other.value_type.as_ref())
         {
@@ -224,113 +343,430 @@ impl Value {
         stack: &mut Vec<(&'a Value, &'a Value)>,
     ) -> bool {
         stack.clear();
+        if std::ptr::eq(self, other) {
+            return true;
+        }
         Self::storage_eq_step(self, other, stack) && Self::drain_storage_eq(stack)
     }
 
     pub fn fields_storage_eq(a: &HashMap<String, Self>, b: &HashMap<String, Self>) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        if a.is_empty() {
+        if std::ptr::eq(a, b) {
             return true;
         }
+        let Some(containers) = Self::fields_storage_eq_leaves(a, b) else {
+            return false;
+        };
+        if containers.is_empty() {
+            return true;
+        }
+
+        // Pass 3: iteratively expand deferred non-empty containers using one lazily allocated
+        // stack. Draining each top-level container before starting the next bounds peak stack
+        // depth and short-circuits immediately on the first mismatching container.
         let mut stack = Vec::new();
-        for (k, v) in a {
-            let Some(ov) = b.get(k) else {
-                return false;
-            };
-            if !Self::storage_eq_step(v, ov, &mut stack) {
-                return false;
+        if containers.overflowed {
+            for (k, v) in a {
+                if v.value_tier() != ValueTier::Container {
+                    continue;
+                }
+                let Some(ov) = b.get(k) else {
+                    return false;
+                };
+                if !Self::expand_deferred_container(v, ov, &mut stack)
+                    || !Self::drain_storage_eq(&mut stack)
+                {
+                    return false;
+                }
+            }
+        } else {
+            for (lhs, rhs) in containers.iter() {
+                if !Self::expand_deferred_container(lhs, rhs, &mut stack)
+                    || !Self::drain_storage_eq(&mut stack)
+                {
+                    return false;
+                }
             }
         }
-        Self::drain_storage_eq(&mut stack)
+        true
     }
 
+    /// Validates `a` and `b`'s keys, scalars, short/pointer-identical leaves, and deferred large
+    /// leaves inline without clearing `stack`, then appends any deferred non-empty child container
+    /// pairs onto `stack`.
     pub(crate) fn push_fields_storage_eq<'a>(
         a: &'a HashMap<String, Self>,
         b: &'a HashMap<String, Self>,
         stack: &mut Vec<(&'a Value, &'a Value)>,
     ) -> bool {
+        let Some(containers) = Self::fields_storage_eq_leaves(a, b) else {
+            return false;
+        };
+        if containers.overflowed {
+            for (k, v) in a {
+                if v.value_tier() != ValueTier::Container {
+                    continue;
+                }
+                let Some(ov) = b.get(k) else {
+                    return false;
+                };
+                stack.push((v, ov));
+            }
+        } else if !containers.is_empty() {
+            stack.extend(containers.iter());
+        }
+        true
+    }
+
+    /// Runs Pass 1 (cheap keys/discriminants/scalars/short leaves/pointer-identical leaves &
+    /// vectors/container lengths) and Pass 2 (deferred large leaves & distinct-`Arc` vectors) over
+    /// `a` and `b` with zero heap allocation.
+    ///
+    /// Buffering up to [`INLINE_DEFER_CAP`] deferred pairs on the stack avoids a second `HashMap`
+    /// scan and `b.get(k)` lookups for typical documents; returns `None` on mismatch or
+    /// `Some(containers)` containing deferred non-empty containers for Pass 3.
+    fn fields_storage_eq_leaves<'a>(
+        a: &'a HashMap<String, Self>,
+        b: &'a HashMap<String, Self>,
+    ) -> Option<InlineDeferBuf<'a>> {
+        if std::ptr::eq(a, b) {
+            return Some(InlineDeferBuf::new());
+        }
+        if a.len() != b.len() {
+            return None;
+        }
+        if a.is_empty() {
+            return Some(InlineDeferBuf::new());
+        }
+
+        let mut leaves = InlineDeferBuf::new();
+        let mut containers = InlineDeferBuf::new();
+        for (k, v) in a {
+            let ov = b.get(k)?;
+            match Self::storage_eq_pass1_check(v, ov) {
+                Pass1Outcome::Equal => {}
+                Pass1Outcome::NotEqual => return None,
+                Pass1Outcome::DeferLeaf => leaves.push((v, ov)),
+                Pass1Outcome::DeferContainer => containers.push((v, ov)),
+            }
+        }
+
+        if leaves.overflowed {
+            for (k, v) in a {
+                if v.value_tier() != ValueTier::DeferredLeaf {
+                    continue;
+                }
+                let ov = b.get(k)?;
+                if !Self::compare_deferred_leaf(v, ov) {
+                    return None;
+                }
+            }
+        } else {
+            for (lhs, rhs) in leaves.iter() {
+                if !Self::compare_deferred_leaf(lhs, rhs) {
+                    return None;
+                }
+            }
+        }
+
+        Some(containers)
+    }
+
+    fn push_slice_storage_eq<'a>(
+        a: &'a [Self],
+        b: &'a [Self],
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
         if a.len() != b.len() {
             return false;
         }
-        for (k, v) in a {
-            let Some(ov) = b.get(k) else {
-                return false;
-            };
-            stack.push((v, ov));
+        if a.is_empty() || std::ptr::eq(a.as_ptr(), b.as_ptr()) {
+            return true;
         }
+
+        let mut leaves = InlineDeferBuf::new();
+        let mut containers = InlineDeferBuf::new();
+        for (lhs, rhs) in a.iter().zip(b) {
+            match Self::storage_eq_pass1_check(lhs, rhs) {
+                Pass1Outcome::Equal => {}
+                Pass1Outcome::NotEqual => return false,
+                Pass1Outcome::DeferLeaf => leaves.push((lhs, rhs)),
+                Pass1Outcome::DeferContainer => containers.push((lhs, rhs)),
+            }
+        }
+
+        if leaves.overflowed {
+            for (lhs, rhs) in a.iter().zip(b) {
+                if lhs.value_tier() == ValueTier::DeferredLeaf
+                    && !Self::compare_deferred_leaf(lhs, rhs)
+                {
+                    return false;
+                }
+            }
+        } else {
+            for (lhs, rhs) in leaves.iter() {
+                if !Self::compare_deferred_leaf(lhs, rhs) {
+                    return false;
+                }
+            }
+        }
+
+        if containers.overflowed {
+            for (lhs, rhs) in a.iter().zip(b) {
+                if lhs.value_tier() == ValueTier::Container {
+                    stack.push((lhs, rhs));
+                }
+            }
+        } else if !containers.is_empty() {
+            stack.extend(containers.iter());
+        }
+
         true
     }
 
-    fn push_named_args_options<'a>(
-        name_a: &str,
-        args_a: &'a [Self],
-        options_a: &'a HashMap<String, Self>,
-        name_b: &str,
-        args_b: &'a [Self],
-        options_b: &'a HashMap<String, Self>,
-        stack: &mut Vec<(&'a Value, &'a Value)>,
-    ) -> bool {
-        if name_a != name_b || args_a.len() != args_b.len() {
-            return false;
+    /// Pass-1 classification & cheap comparison over a `(lhs, rhs)` value pair.
+    ///
+    /// Outer match on `lhs.value_type` is intentionally exhaustive so adding a new `ValueType`
+    /// variant fails to compile here alongside [`Self::value_tier`].
+    fn storage_eq_pass1_check(lhs: &Self, rhs: &Self) -> Pass1Outcome {
+        match lhs.value_type.as_ref() {
+            None => Pass1Outcome::from_bool(rhs.value_type.is_none()),
+            Some(ValueType::NullValue(a)) => Pass1Outcome::from_bool(matches!(
+                rhs.value_type.as_ref(),
+                Some(ValueType::NullValue(b)) if a == b
+            )),
+            Some(ValueType::BooleanValue(a)) => Pass1Outcome::from_bool(matches!(
+                rhs.value_type.as_ref(),
+                Some(ValueType::BooleanValue(b)) if a == b
+            )),
+            Some(ValueType::IntegerValue(a)) => Pass1Outcome::from_bool(matches!(
+                rhs.value_type.as_ref(),
+                Some(ValueType::IntegerValue(b)) if a == b
+            )),
+            Some(ValueType::DoubleValue(a)) => Pass1Outcome::from_bool(matches!(
+                rhs.value_type.as_ref(),
+                Some(ValueType::DoubleValue(b)) if a.to_bits() == b.to_bits()
+            )),
+            Some(ValueType::TimestampValue(a)) => Pass1Outcome::from_bool(matches!(
+                rhs.value_type.as_ref(),
+                Some(ValueType::TimestampValue(b)) if a == b
+            )),
+            Some(ValueType::GeoPointValue(a)) => Pass1Outcome::from_bool(matches!(
+                rhs.value_type.as_ref(),
+                Some(ValueType::GeoPointValue(b))
+                    if a.latitude.to_bits() == b.latitude.to_bits()
+                        && a.longitude.to_bits() == b.longitude.to_bits()
+            )),
+            Some(ValueType::StringValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::StringValue(b)) => bytes_pass1_check(a.as_bytes(), b.as_bytes()),
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::BytesValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::BytesValue(b)) => bytes_pass1_check(a.as_ref(), b.as_ref()),
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::ReferenceValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::ReferenceValue(b)) => bytes_pass1_check(a.as_bytes(), b.as_bytes()),
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::FieldReferenceValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::FieldReferenceValue(b)) => {
+                    bytes_pass1_check(a.as_bytes(), b.as_bytes())
+                }
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::VariableReferenceValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::VariableReferenceValue(b)) => {
+                    bytes_pass1_check(a.as_bytes(), b.as_bytes())
+                }
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::ArrayValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::ArrayValue(b)) if a.values.len() == b.values.len() => {
+                    if a.values.is_empty() {
+                        Pass1Outcome::Equal
+                    } else {
+                        Pass1Outcome::DeferContainer
+                    }
+                }
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::MapValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::MapValue(b)) => match (a.as_fields(), b.as_fields()) {
+                    (Some(fa), Some(fb)) => {
+                        if fa.len() != fb.len() {
+                            Pass1Outcome::NotEqual
+                        } else if fa.is_empty() {
+                            Pass1Outcome::Equal
+                        } else {
+                            Pass1Outcome::DeferContainer
+                        }
+                    }
+                    (None, None) => match (a.as_vector_arc(), b.as_vector_arc()) {
+                        (Some(va), Some(vb)) => {
+                            if va.len() != vb.len() {
+                                Pass1Outcome::NotEqual
+                            } else if Arc::ptr_eq(va, vb) {
+                                Pass1Outcome::Equal
+                            } else {
+                                Pass1Outcome::DeferLeaf
+                            }
+                        }
+                        _ => Pass1Outcome::NotEqual,
+                    },
+                    _ => Pass1Outcome::NotEqual,
+                },
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::FunctionValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::FunctionValue(b))
+                    if a.args.len() == b.args.len()
+                        && a.options.len() == b.options.len()
+                        && bytes_eq_fast(a.name.as_bytes(), b.name.as_bytes()) =>
+                {
+                    if a.args.is_empty() && a.options.is_empty() {
+                        Pass1Outcome::Equal
+                    } else {
+                        Pass1Outcome::DeferContainer
+                    }
+                }
+                _ => Pass1Outcome::NotEqual,
+            },
+            Some(ValueType::PipelineValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::PipelineValue(b)) if a.stages.len() == b.stages.len() => {
+                    if a.stages.is_empty() {
+                        Pass1Outcome::Equal
+                    } else {
+                        Pass1Outcome::DeferContainer
+                    }
+                }
+                _ => Pass1Outcome::NotEqual,
+            },
         }
-        if !Self::push_fields_storage_eq(options_a, options_b, stack) {
-            return false;
-        }
-        stack.extend(args_a.iter().zip(args_b));
-        true
     }
 
-    fn storage_eq_step<'a>(
+    /// Exhaustive tier classification coupled in lockstep with [`Self::storage_eq_pass1_check`],
+    /// [`Self::compare_deferred_leaf`], and [`Self::expand_deferred_container`] (see
+    /// [`ValueTier`]).
+    #[inline]
+    fn value_tier(&self) -> ValueTier {
+        match self.value_type.as_ref() {
+            None
+            | Some(
+                ValueType::NullValue(_)
+                | ValueType::BooleanValue(_)
+                | ValueType::IntegerValue(_)
+                | ValueType::DoubleValue(_)
+                | ValueType::TimestampValue(_)
+                | ValueType::GeoPointValue(_),
+            ) => ValueTier::Inline,
+            Some(
+                ValueType::StringValue(s)
+                | ValueType::ReferenceValue(s)
+                | ValueType::FieldReferenceValue(s)
+                | ValueType::VariableReferenceValue(s),
+            ) => {
+                if s.len() > INLINE_STORAGE_EQ_BYTES {
+                    ValueTier::DeferredLeaf
+                } else {
+                    ValueTier::Inline
+                }
+            }
+            Some(ValueType::BytesValue(b)) => {
+                if b.len() > INLINE_STORAGE_EQ_BYTES {
+                    ValueTier::DeferredLeaf
+                } else {
+                    ValueTier::Inline
+                }
+            }
+            Some(ValueType::ArrayValue(a)) => {
+                if a.values.is_empty() {
+                    ValueTier::Inline
+                } else {
+                    ValueTier::Container
+                }
+            }
+            Some(ValueType::MapValue(m)) => match m.as_fields() {
+                Some(fields) => {
+                    if fields.is_empty() {
+                        ValueTier::Inline
+                    } else {
+                        ValueTier::Container
+                    }
+                }
+                None => ValueTier::DeferredLeaf,
+            },
+            Some(ValueType::FunctionValue(f)) => {
+                if f.args.is_empty() && f.options.is_empty() {
+                    ValueTier::Inline
+                } else {
+                    ValueTier::Container
+                }
+            }
+            Some(ValueType::PipelineValue(p)) => {
+                if p.stages.is_empty() {
+                    ValueTier::Inline
+                } else {
+                    ValueTier::Container
+                }
+            }
+        }
+    }
+
+    /// Verifies a deferred leaf pair from Pass 1 (`> INLINE_STORAGE_EQ_BYTES` variable-length
+    /// leaves and compact vectors). Must stay in lockstep with [`Self::storage_eq_pass1_check`]
+    /// and [`Self::value_tier`] (see [`ValueTier`]); unmatched variants fall through to `false`.
+    fn compare_deferred_leaf(lhs: &Self, rhs: &Self) -> bool {
+        match (lhs.value_type.as_ref(), rhs.value_type.as_ref()) {
+            (Some(ValueType::StringValue(a)), Some(ValueType::StringValue(b))) => {
+                bytes_eq_fast(a.as_bytes(), b.as_bytes())
+            }
+            (Some(ValueType::BytesValue(a)), Some(ValueType::BytesValue(b))) => {
+                bytes_eq_fast(a.as_ref(), b.as_ref())
+            }
+            (Some(ValueType::ReferenceValue(a)), Some(ValueType::ReferenceValue(b))) => {
+                bytes_eq_fast(a.as_bytes(), b.as_bytes())
+            }
+            (Some(ValueType::FieldReferenceValue(a)), Some(ValueType::FieldReferenceValue(b))) => {
+                bytes_eq_fast(a.as_bytes(), b.as_bytes())
+            }
+            (
+                Some(ValueType::VariableReferenceValue(a)),
+                Some(ValueType::VariableReferenceValue(b)),
+            ) => bytes_eq_fast(a.as_bytes(), b.as_bytes()),
+            (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) => {
+                match (a.as_vector_arc(), b.as_vector_arc()) {
+                    (Some(va), Some(vb)) => MapValue::vector_storage_eq(va, vb),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Expands a `(lhs, rhs)` pair that already passed [`Self::storage_eq_pass1_check`] with
+    /// [`Pass1Outcome::DeferContainer`] (so variant, top-level lengths, and `FunctionValue.name`
+    /// are already verified). Must stay in lockstep with [`Self::storage_eq_pass1_check`] and
+    /// [`Self::value_tier`] (see [`ValueTier`]); unmatched variants fall through to `false`.
+    fn expand_deferred_container<'a>(
         lhs: &'a Self,
         rhs: &'a Self,
         stack: &mut Vec<(&'a Value, &'a Value)>,
     ) -> bool {
         match (lhs.value_type.as_ref(), rhs.value_type.as_ref()) {
-            (None, None) => true,
-            (Some(ValueType::NullValue(a)), Some(ValueType::NullValue(b))) => a == b,
-            (Some(ValueType::BooleanValue(a)), Some(ValueType::BooleanValue(b))) => a == b,
-            (Some(ValueType::IntegerValue(a)), Some(ValueType::IntegerValue(b))) => a == b,
-            (Some(ValueType::DoubleValue(a)), Some(ValueType::DoubleValue(b))) => {
-                a.to_bits() == b.to_bits()
-            }
-            (Some(ValueType::TimestampValue(a)), Some(ValueType::TimestampValue(b))) => a == b,
-            (Some(ValueType::StringValue(a)), Some(ValueType::StringValue(b))) => a == b,
-            (Some(ValueType::BytesValue(a)), Some(ValueType::BytesValue(b))) => {
-                (a.as_ptr() == b.as_ptr() && a.len() == b.len()) || a == b
-            }
-            (Some(ValueType::ReferenceValue(a)), Some(ValueType::ReferenceValue(b))) => a == b,
-            (Some(ValueType::GeoPointValue(a)), Some(ValueType::GeoPointValue(b))) => {
-                a.latitude.to_bits() == b.latitude.to_bits()
-                    && a.longitude.to_bits() == b.longitude.to_bits()
-            }
             (Some(ValueType::ArrayValue(a)), Some(ValueType::ArrayValue(b))) => {
-                if a.values.len() != b.values.len() {
-                    return false;
-                }
-                stack.extend(a.values.iter().zip(&b.values));
-                true
+                Self::push_slice_storage_eq(&a.values, &b.values, stack)
             }
             (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) => {
                 a.storage_eq_with_stack(b, stack)
             }
-            (Some(ValueType::FieldReferenceValue(a)), Some(ValueType::FieldReferenceValue(b))) => {
-                a == b
-            }
-            (
-                Some(ValueType::VariableReferenceValue(a)),
-                Some(ValueType::VariableReferenceValue(b)),
-            ) => a == b,
             (Some(ValueType::FunctionValue(a)), Some(ValueType::FunctionValue(b))) => {
-                Self::push_named_args_options(
-                    &a.name, &a.args, &a.options, &b.name, &b.args, &b.options, stack,
-                )
+                Self::push_fields_storage_eq(&a.options, &b.options, stack)
+                    && Self::push_slice_storage_eq(&a.args, &b.args, stack)
             }
             (Some(ValueType::PipelineValue(a)), Some(ValueType::PipelineValue(b))) => {
                 if a.stages.len() != b.stages.len()
                     || !a.stages.iter().zip(&b.stages).all(|(x, y)| {
-                        x.name == y.name
+                        bytes_eq_fast(x.name.as_bytes(), y.name.as_bytes())
                             && x.args.len() == y.args.len()
                             && x.options.len() == y.options.len()
                     })
@@ -338,10 +774,11 @@ impl Value {
                     return false;
                 }
                 for (x, y) in a.stages.iter().zip(&b.stages) {
-                    if !Self::push_fields_storage_eq(&x.options, &y.options, stack) {
+                    if !Self::push_fields_storage_eq(&x.options, &y.options, stack)
+                        || !Self::push_slice_storage_eq(&x.args, &y.args, stack)
+                    {
                         return false;
                     }
-                    stack.extend(x.args.iter().zip(&y.args));
                 }
                 true
             }
@@ -349,9 +786,27 @@ impl Value {
         }
     }
 
+    fn storage_eq_step<'a>(
+        lhs: &'a Self,
+        rhs: &'a Self,
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        match Self::storage_eq_pass1_check(lhs, rhs) {
+            Pass1Outcome::Equal => true,
+            Pass1Outcome::NotEqual => false,
+            Pass1Outcome::DeferLeaf => Self::compare_deferred_leaf(lhs, rhs),
+            Pass1Outcome::DeferContainer => Self::expand_deferred_container(lhs, rhs, stack),
+        }
+    }
+
+    /// Drains deferred container pairs pushed onto `stack` by [`Self::push_fields_storage_eq`]
+    /// and [`Self::push_slice_storage_eq`]. Every queued pair has already passed
+    /// [`Self::storage_eq_pass1_check`] with [`Pass1Outcome::DeferContainer`], so
+    /// [`Self::expand_deferred_container`] can skip re-checking discriminants, top-level lengths,
+    /// and `FunctionValue.name`.
     fn drain_storage_eq<'a>(stack: &mut Vec<(&'a Value, &'a Value)>) -> bool {
         while let Some((lhs, rhs)) = stack.pop() {
-            if !Self::storage_eq_step(lhs, rhs, stack) {
+            if !Self::expand_deferred_container(lhs, rhs, stack) {
                 return false;
             }
         }
@@ -1813,6 +2268,1131 @@ mod tests {
         expect_eq!(decoded.encoded_len(), 0);
     }
 
+    /// Independent recursive bit-exact storage-equality oracle that does not call
+    /// `Value::storage_eq`, `Value::fields_storage_eq`, or `MapValue::storage_eq`.
+    fn reference_value_storage_eq(lhs: &Value, rhs: &Value) -> bool {
+        match lhs.value_type.as_ref() {
+            None => rhs.value_type.is_none(),
+            Some(ValueType::NullValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::NullValue(b)) if a == b)
+            }
+            Some(ValueType::BooleanValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::BooleanValue(b)) if a == b)
+            }
+            Some(ValueType::IntegerValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::IntegerValue(b)) if a == b)
+            }
+            Some(ValueType::DoubleValue(a)) => {
+                matches!(
+                    rhs.value_type.as_ref(),
+                    Some(ValueType::DoubleValue(b)) if a.to_bits() == b.to_bits()
+                )
+            }
+            Some(ValueType::TimestampValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::TimestampValue(b)) if a == b)
+            }
+            Some(ValueType::StringValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::StringValue(b)) if a == b)
+            }
+            Some(ValueType::BytesValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::BytesValue(b)) if a == b)
+            }
+            Some(ValueType::ReferenceValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::ReferenceValue(b)) if a == b)
+            }
+            Some(ValueType::GeoPointValue(a)) => {
+                matches!(
+                    rhs.value_type.as_ref(),
+                    Some(ValueType::GeoPointValue(b))
+                        if a.latitude.to_bits() == b.latitude.to_bits()
+                            && a.longitude.to_bits() == b.longitude.to_bits()
+                )
+            }
+            Some(ValueType::ArrayValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::ArrayValue(b)) => {
+                    a.values.len() == b.values.len()
+                        && a.values
+                            .iter()
+                            .zip(&b.values)
+                            .all(|(x, y)| reference_value_storage_eq(x, y))
+                }
+                _ => false,
+            },
+            Some(ValueType::MapValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::MapValue(b)) => match (a.as_fields(), b.as_fields()) {
+                    (Some(fa), Some(fb)) => reference_fields_storage_eq(fa, fb),
+                    (None, None) => match (a.as_vector_arc(), b.as_vector_arc()) {
+                        (Some(va), Some(vb)) => {
+                            va.len() == vb.len()
+                                && va
+                                    .iter()
+                                    .zip(vb.iter())
+                                    .all(|(x, y)| x.to_bits() == y.to_bits())
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            },
+            Some(ValueType::FieldReferenceValue(a)) => {
+                matches!(rhs.value_type.as_ref(), Some(ValueType::FieldReferenceValue(b)) if a == b)
+            }
+            Some(ValueType::VariableReferenceValue(a)) => {
+                matches!(
+                    rhs.value_type.as_ref(),
+                    Some(ValueType::VariableReferenceValue(b)) if a == b
+                )
+            }
+            Some(ValueType::FunctionValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::FunctionValue(b)) => {
+                    a.name == b.name
+                        && a.args.len() == b.args.len()
+                        && a.args
+                            .iter()
+                            .zip(&b.args)
+                            .all(|(x, y)| reference_value_storage_eq(x, y))
+                        && reference_fields_storage_eq(&a.options, &b.options)
+                }
+                _ => false,
+            },
+            Some(ValueType::PipelineValue(a)) => match rhs.value_type.as_ref() {
+                Some(ValueType::PipelineValue(b)) => {
+                    a.stages.len() == b.stages.len()
+                        && a.stages.iter().zip(&b.stages).all(|(x, y)| {
+                            x.name == y.name
+                                && x.args.len() == y.args.len()
+                                && x.args
+                                    .iter()
+                                    .zip(&y.args)
+                                    .all(|(ax, ay)| reference_value_storage_eq(ax, ay))
+                                && reference_fields_storage_eq(&x.options, &y.options)
+                        })
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn reference_fields_storage_eq(a: &HashMap<String, Value>, b: &HashMap<String, Value>) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .all(|(k, v)| b.get(k).is_some_and(|ov| reference_value_storage_eq(v, ov)))
+    }
+
+    #[gtest]
+    fn fields_storage_eq_matches_storage_eq_across_all_value_types() {
+        use crate::google::protobuf::Timestamp;
+
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0002);
+
+        let str_64 = "a".repeat(64);
+        let str_64_diff = format!("{}b", "a".repeat(63));
+        let str_65 = "a".repeat(65);
+        let str_65_diff = format!("{}b", "a".repeat(64));
+        let str_16k = "z".repeat(16 * 1024);
+        let str_16k_diff = format!("{}y", "z".repeat(16 * 1024 - 1));
+
+        let shared_bytes_16k = Bytes::from(vec![0x5a_u8; 16 * 1024]);
+        let distinct_bytes_16k_eq = Bytes::from(vec![0x5a_u8; 16 * 1024]);
+        let mut diff_bytes_buf = vec![0x5a_u8; 16 * 1024];
+        diff_bytes_buf[16 * 1024 - 1] = 0x5b;
+        let distinct_bytes_16k_diff = Bytes::from(diff_bytes_buf);
+
+        let long_ref = format!(
+            "projects/p/databases/(default)/documents/c/{}",
+            "r".repeat(64)
+        );
+        let long_ref_diff = format!(
+            "projects/p/databases/(default)/documents/c/{}x",
+            "r".repeat(63)
+        );
+        let long_field_ref = "f".repeat(80);
+        let long_field_ref_diff = format!("{}x", "f".repeat(79));
+        let long_var_ref = "v".repeat(80);
+        let long_var_ref_diff = format!("{}x", "v".repeat(79));
+
+        let shared_vec_16 = Value::vector([
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, -0.0,
+        ]);
+        let distinct_vec_16_eq = Value::vector([
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, -0.0,
+        ]);
+        let distinct_vec_16_pos_zero = Value::vector([
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 0.0,
+        ]);
+
+        let malformed_nan_vec = |nan_val: f64| {
+            Value::map(HashMap::from([
+                (
+                    VECTOR_MAP_TYPE_KEY.to_string(),
+                    Value::string(VECTOR_MAP_TYPE_SENTINEL),
+                ),
+                (
+                    VECTOR_MAP_VALUE_KEY.to_string(),
+                    Value::array(vec![Value::double(nan_val), Value::double(2.0)]),
+                ),
+            ]))
+        };
+
+        let make_fn = |name: &str, args: Vec<Value>, options: HashMap<String, Value>| Value {
+            value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                name: name.to_string(),
+                args,
+                options,
+            }))),
+        };
+        let make_pipe = |stages: Vec<Stage>| Value {
+            value_type: Some(ValueType::PipelineValue(Pipeline { stages })),
+        };
+
+        // Each entry is `(label, a, b_equal, b_unequal)`.
+        let cases: Vec<(&str, Value, Value, Value)> = vec![
+            ("none", Value::default(), Value::default(), Value::null()),
+            (
+                "null",
+                Value {
+                    value_type: Some(ValueType::NullValue(0)),
+                },
+                Value {
+                    value_type: Some(ValueType::NullValue(0)),
+                },
+                Value {
+                    value_type: Some(ValueType::NullValue(1)),
+                },
+            ),
+            (
+                "boolean",
+                Value::boolean(true),
+                Value::boolean(true),
+                Value::boolean(false),
+            ),
+            (
+                "integer_vs_double",
+                Value::integer(7),
+                Value::integer(7),
+                Value::double(7.0),
+            ),
+            (
+                "double_neg_zero_vs_pos_zero",
+                Value::double(-0.0),
+                Value::double(-0.0),
+                Value::double(0.0),
+            ),
+            (
+                "double_nan_bits",
+                Value::double(pos_nan),
+                Value::double(pos_nan),
+                Value::double(neg_nan),
+            ),
+            (
+                "timestamp",
+                Value::timestamp(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos:   123_456,
+                }),
+                Value::timestamp(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos:   123_456,
+                }),
+                Value::timestamp(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos:   123_457,
+                }),
+            ),
+            (
+                "geopoint_neg_zero",
+                Value::from(LatLng {
+                    latitude:  -0.0,
+                    longitude: 4.89,
+                }),
+                Value::from(LatLng {
+                    latitude:  -0.0,
+                    longitude: 4.89,
+                }),
+                Value::from(LatLng {
+                    latitude:  0.0,
+                    longitude: 4.89,
+                }),
+            ),
+            (
+                "geopoint_nan_bits",
+                Value::from(LatLng {
+                    latitude:  pos_nan,
+                    longitude: 0.0,
+                }),
+                Value::from(LatLng {
+                    latitude:  pos_nan,
+                    longitude: 0.0,
+                }),
+                Value::from(LatLng {
+                    latitude:  neg_nan,
+                    longitude: 0.0,
+                }),
+            ),
+            (
+                "string_empty",
+                Value::string(""),
+                Value::string(""),
+                Value::string("x"),
+            ),
+            (
+                "string_64b_boundary",
+                Value::string(str_64.clone()),
+                Value::string(str_64),
+                Value::string(str_64_diff),
+            ),
+            (
+                "string_65b_boundary",
+                Value::string(str_65.clone()),
+                Value::string(str_65),
+                Value::string(str_65_diff),
+            ),
+            (
+                "string_16k",
+                Value::string(str_16k.clone()),
+                Value::string(str_16k),
+                Value::string(str_16k_diff),
+            ),
+            (
+                "bytes_empty",
+                Value::bytes(Bytes::new()),
+                Value::bytes(shared_bytes_16k.slice(0..0)),
+                Value::bytes(shared_bytes_16k.slice(0..1)),
+            ),
+            (
+                "bytes_16k_shared_ptr",
+                Value::bytes(shared_bytes_16k.clone()),
+                Value::bytes(shared_bytes_16k.clone()),
+                Value::bytes(shared_bytes_16k.slice(0..16 * 1024 - 1)),
+            ),
+            (
+                "bytes_16k_distinct_alloc",
+                Value::bytes(shared_bytes_16k.clone()),
+                Value::bytes(distinct_bytes_16k_eq),
+                Value::bytes(distinct_bytes_16k_diff),
+            ),
+            (
+                "reference_short_sentinel",
+                Value::reference(
+                    "projects/p/databases/d/documents/c/__id-9223372036854775808__".into(),
+                ),
+                Value::reference(
+                    "projects/p/databases/d/documents/c/__id-9223372036854775808__".into(),
+                ),
+                Value::reference("projects/p/databases/d/documents/c/".into()),
+            ),
+            (
+                "reference_long",
+                Value::reference(long_ref.clone()),
+                Value::reference(long_ref),
+                Value::reference(long_ref_diff),
+            ),
+            (
+                "field_reference_long",
+                Value {
+                    value_type: Some(ValueType::FieldReferenceValue(long_field_ref.clone())),
+                },
+                Value {
+                    value_type: Some(ValueType::FieldReferenceValue(long_field_ref)),
+                },
+                Value {
+                    value_type: Some(ValueType::FieldReferenceValue(long_field_ref_diff)),
+                },
+            ),
+            (
+                "variable_reference_long",
+                Value {
+                    value_type: Some(ValueType::VariableReferenceValue(long_var_ref.clone())),
+                },
+                Value {
+                    value_type: Some(ValueType::VariableReferenceValue(long_var_ref)),
+                },
+                Value {
+                    value_type: Some(ValueType::VariableReferenceValue(long_var_ref_diff)),
+                },
+            ),
+            (
+                "array_empty",
+                Value::array(vec![]),
+                Value::array(vec![]),
+                Value::array(vec![Value::null()]),
+            ),
+            (
+                "array_nested",
+                Value::array(vec![
+                    Value::integer(1),
+                    Value::map(HashMap::from([("x".to_string(), Value::double(-0.0))])),
+                ]),
+                Value::array(vec![
+                    Value::integer(1),
+                    Value::map(HashMap::from([("x".to_string(), Value::double(-0.0))])),
+                ]),
+                Value::array(vec![
+                    Value::integer(1),
+                    Value::map(HashMap::from([("x".to_string(), Value::double(0.0))])),
+                ]),
+            ),
+            (
+                "vector_small_8_dims",
+                Value::vector([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, -0.0]),
+                Value::vector([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, -0.0]),
+                Value::vector([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0]),
+            ),
+            (
+                "vector_large_16_dims_ptr_eq",
+                shared_vec_16.clone(),
+                shared_vec_16.clone(),
+                Value::map(HashMap::new()),
+            ),
+            (
+                "vector_large_16_dims_distinct_arc",
+                shared_vec_16,
+                distinct_vec_16_eq,
+                distinct_vec_16_pos_zero,
+            ),
+            (
+                "map_empty",
+                Value::map(HashMap::new()),
+                Value::map(HashMap::new()),
+                Value::map(HashMap::from([("k".to_string(), Value::null())])),
+            ),
+            (
+                "map_malformed_nan_vector",
+                malformed_nan_vec(pos_nan),
+                malformed_nan_vec(pos_nan),
+                malformed_nan_vec(neg_nan),
+            ),
+            (
+                "function_childless_short_name",
+                make_fn("now", vec![], HashMap::new()),
+                make_fn("now", vec![], HashMap::new()),
+                make_fn("end", vec![], HashMap::new()),
+            ),
+            (
+                "function_childless_long_name",
+                make_fn(&"g".repeat(80), vec![], HashMap::new()),
+                make_fn(&"g".repeat(80), vec![], HashMap::new()),
+                make_fn(&format!("{}h", "g".repeat(79)), vec![], HashMap::new()),
+            ),
+            (
+                "function_with_args_and_options",
+                make_fn(
+                    "add",
+                    vec![Value::integer(1), Value::double(-0.0)],
+                    HashMap::from([("mode".to_string(), Value::string("strict"))]),
+                ),
+                make_fn(
+                    "add",
+                    vec![Value::integer(1), Value::double(-0.0)],
+                    HashMap::from([("mode".to_string(), Value::string("strict"))]),
+                ),
+                make_fn(
+                    "add",
+                    vec![Value::integer(1), Value::double(0.0)],
+                    HashMap::from([("mode".to_string(), Value::string("strict"))]),
+                ),
+            ),
+            (
+                "function_long_name_with_args",
+                make_fn(&"h".repeat(80), vec![Value::integer(1)], HashMap::new()),
+                make_fn(&"h".repeat(80), vec![Value::integer(1)], HashMap::new()),
+                make_fn(
+                    &format!("{}x", "h".repeat(79)),
+                    vec![Value::integer(1)],
+                    HashMap::new(),
+                ),
+            ),
+            (
+                "pipeline_empty",
+                make_pipe(vec![]),
+                make_pipe(vec![]),
+                make_pipe(vec![Stage {
+                    name:    "limit".to_string(),
+                    args:    vec![Value::integer(1)],
+                    options: HashMap::new(),
+                }]),
+            ),
+            (
+                "pipeline_with_stages",
+                make_pipe(vec![Stage {
+                    name:    "where".to_string(),
+                    args:    vec![Value::double(-0.0)],
+                    options: HashMap::from([("opt".to_string(), Value::integer(1))]),
+                }]),
+                make_pipe(vec![Stage {
+                    name:    "where".to_string(),
+                    args:    vec![Value::double(-0.0)],
+                    options: HashMap::from([("opt".to_string(), Value::integer(1))]),
+                }]),
+                make_pipe(vec![Stage {
+                    name:    "where".to_string(),
+                    args:    vec![Value::double(0.0)],
+                    options: HashMap::from([("opt".to_string(), Value::integer(1))]),
+                }]),
+            ),
+        ];
+
+        for (label, a, b_eq, b_ne) in &cases {
+            let map_a = HashMap::from([
+                ("rev".to_string(), Value::integer(1)),
+                ("val".to_string(), a.clone()),
+            ]);
+            let map_eq = HashMap::from([
+                ("rev".to_string(), Value::integer(1)),
+                ("val".to_string(), b_eq.clone()),
+            ]);
+            let map_ne = HashMap::from([
+                ("rev".to_string(), Value::integer(1)),
+                ("val".to_string(), b_ne.clone()),
+            ]);
+
+            expect_eq!(
+                a.storage_eq(b_eq),
+                reference_value_storage_eq(a, b_eq),
+                "Value::storage_eq oracle mismatch (eq) for {label}"
+            );
+            expect_eq!(
+                a.storage_eq(b_ne),
+                reference_value_storage_eq(a, b_ne),
+                "Value::storage_eq oracle mismatch (ne) for {label}"
+            );
+
+            expect_true!(
+                Value::fields_storage_eq(&map_a, &map_a),
+                "self equality failed for {label}"
+            );
+            expect_true!(
+                Value::fields_storage_eq(&map_a, &map_eq),
+                "equal pair failed for {label}"
+            );
+            expect_true!(
+                Value::fields_storage_eq(&map_eq, &map_a),
+                "equal symmetry failed for {label}"
+            );
+            expect_eq!(
+                Value::fields_storage_eq(&map_a, &map_eq),
+                reference_fields_storage_eq(&map_a, &map_eq),
+                "oracle mismatch (eq) for {label}"
+            );
+
+            expect_false!(
+                Value::fields_storage_eq(&map_a, &map_ne),
+                "unequal pair returned true for {label}"
+            );
+            expect_false!(
+                Value::fields_storage_eq(&map_ne, &map_a),
+                "unequal symmetry failed for {label}"
+            );
+            expect_eq!(
+                Value::fields_storage_eq(&map_a, &map_ne),
+                reference_fields_storage_eq(&map_a, &map_ne),
+                "oracle mismatch (ne) for {label}"
+            );
+        }
+    }
+
+    #[gtest]
+    fn fields_storage_eq_partial_update_scenarios_and_zero_allocation_fast_paths() {
+        let make_rich_fields = |rev: i64, body_last: char, nested_slot: i64| {
+            let mut body = "b".repeat(16 * 1024 - 1);
+            body.push(body_last);
+            HashMap::from([
+                ("rev".to_string(), Value::integer(rev)),
+                ("status".to_string(), Value::string("pending")),
+                ("body".to_string(), Value::string(body)),
+                (
+                    "meta".to_string(),
+                    Value::map(HashMap::from([
+                        ("service".to_string(), Value::string("svc_0")),
+                        (
+                            "flags".to_string(),
+                            Value::map(HashMap::from([
+                                ("encrypted".to_string(), Value::boolean(true)),
+                                ("slot".to_string(), Value::integer(nested_slot)),
+                            ])),
+                        ),
+                    ])),
+                ),
+                (
+                    "tags".to_string(),
+                    Value::array(vec![
+                        Value::string("mvcc"),
+                        Value::string("untouched"),
+                        Value::array(vec![Value::integer(1), Value::integer(2)]),
+                    ]),
+                ),
+                (
+                    "expr".to_string(),
+                    Value {
+                        value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                            name:    "eq".to_string(),
+                            args:    vec![Value::integer(1)],
+                            options: HashMap::from([("k".to_string(), Value::boolean(true))]),
+                        }))),
+                    },
+                ),
+                (
+                    "pipe".to_string(),
+                    Value {
+                        value_type: Some(ValueType::PipelineValue(Pipeline {
+                            stages: vec![Stage {
+                                name:    "limit".to_string(),
+                                args:    vec![Value::integer(10)],
+                                options: HashMap::new(),
+                            }],
+                        })),
+                    },
+                ),
+            ])
+        };
+
+        // Repeat across many freshly constructed HashMaps to exercise RandomState iteration orders.
+        for _ in 0..64 {
+            let base = make_rich_fields(0, 'x', 5);
+            let base_val = Value::map(base.clone());
+
+            // 1. Scalar mismatch with untouched containers + 16 KiB string: false with zero stack
+            //    alloc.
+            let changed_scalar = make_rich_fields(1, 'x', 5);
+            expect_false!(Value::fields_storage_eq(&base, &changed_scalar));
+            let changed_scalar_val = Value::map(changed_scalar);
+            let mut stack = Vec::new();
+            expect_false!(base_val.storage_eq_with_stack(&changed_scalar_val, &mut stack));
+            expect_eq!(stack.capacity(), 0);
+
+            // 2. Large-string-only mismatch (16 KiB last byte changed) with untouched containers:
+            //    caught in Pass 2 with zero stack alloc.
+            let changed_body = make_rich_fields(0, 'y', 5);
+            expect_false!(Value::fields_storage_eq(&base, &changed_body));
+            let changed_body_val = Value::map(changed_body);
+            let mut stack = Vec::new();
+            expect_false!(base_val.storage_eq_with_stack(&changed_body_val, &mut stack));
+            expect_eq!(stack.capacity(), 0);
+
+            // 3. Key mismatch & length mismatch with untouched containers + 16 KiB string: zero
+            //    alloc.
+            let mut diff_key = make_rich_fields(0, 'x', 5);
+            diff_key.remove("status");
+            diff_key.insert("state".to_string(), Value::string("pending"));
+            expect_false!(Value::fields_storage_eq(&base, &diff_key));
+            let diff_key_val = Value::map(diff_key);
+            let mut stack = Vec::new();
+            expect_false!(base_val.storage_eq_with_stack(&diff_key_val, &mut stack));
+            expect_eq!(stack.capacity(), 0);
+
+            let mut extra_key = make_rich_fields(0, 'x', 5);
+            extra_key.insert("extra".to_string(), Value::integer(0));
+            expect_false!(Value::fields_storage_eq(&base, &extra_key));
+        }
+
+        // 4. Container-only mismatch & multi-container equal maps.
+        let base = make_rich_fields(0, 'x', 5);
+        let base_copy = make_rich_fields(0, 'x', 5);
+        let nested_mismatch = make_rich_fields(0, 'x', 6);
+        expect_true!(Value::fields_storage_eq(&base, &base_copy));
+        expect_false!(Value::fields_storage_eq(&base, &nested_mismatch));
+
+        let mut array_mismatch = make_rich_fields(0, 'x', 5);
+        array_mismatch.insert(
+            "tags".to_string(),
+            Value::array(vec![
+                Value::string("mvcc"),
+                Value::string("untouched"),
+                Value::array(vec![Value::integer(1), Value::integer(99)]),
+            ]),
+        );
+        expect_false!(Value::fields_storage_eq(&base, &array_mismatch));
+
+        // 5. Large BytesValue, ReferenceValue, FieldReferenceValue, VariableReferenceValue,
+        //    distinct-Arc Vector (Pass 2), and childless long-name FunctionValue (Pass 1)
+        //    mismatches all short-circuit before touching stack.
+        let base_blob = vec![0x11_u8; 16 * 1024];
+        let mut diff_blob = base_blob.clone();
+        diff_blob[16 * 1024 - 1] = 0x22;
+        let vec_neg: Vec<f64> = (0..15)
+            .map(|i| i as f64)
+            .chain(std::iter::once(-0.0))
+            .collect();
+        let vec_pos: Vec<f64> = (0..15)
+            .map(|i| i as f64)
+            .chain(std::iter::once(0.0))
+            .collect();
+
+        let make_deferred_leaves_and_container =
+            |blob: Vec<u8>,
+             ref_last: char,
+             field_ref_last: char,
+             var_ref_last: char,
+             vec_coords: Vec<f64>,
+             fn_last: char| {
+                let mut ref_path = format!(
+                    "projects/p/databases/(default)/documents/c/{}",
+                    "r".repeat(64)
+                );
+                ref_path.push(ref_last);
+                let mut field_ref = "d".repeat(79);
+                field_ref.push(field_ref_last);
+                let mut var_ref = "v".repeat(79);
+                var_ref.push(var_ref_last);
+                let mut fn_name = "f".repeat(79);
+                fn_name.push(fn_last);
+                HashMap::from([
+                    ("blob".to_string(), Value::bytes(Bytes::from(blob))),
+                    ("ref".to_string(), Value::reference(ref_path)),
+                    (
+                        "field_ref".to_string(),
+                        Value {
+                            value_type: Some(ValueType::FieldReferenceValue(field_ref)),
+                        },
+                    ),
+                    (
+                        "var_ref".to_string(),
+                        Value {
+                            value_type: Some(ValueType::VariableReferenceValue(var_ref)),
+                        },
+                    ),
+                    ("vec".to_string(), Value::vector(vec_coords)),
+                    (
+                        "fn".to_string(),
+                        Value {
+                            value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                                name:    fn_name,
+                                args:    vec![],
+                                options: HashMap::new(),
+                            }))),
+                        },
+                    ),
+                    (
+                        "nested".to_string(),
+                        Value::map(HashMap::from([("k".to_string(), Value::integer(1))])),
+                    ),
+                ])
+            };
+
+        let dl_base = make_deferred_leaves_and_container(
+            base_blob.clone(),
+            'a',
+            'a',
+            'a',
+            vec_neg.clone(),
+            'a',
+        );
+        let dl_eq = make_deferred_leaves_and_container(
+            base_blob.clone(),
+            'a',
+            'a',
+            'a',
+            vec_neg.clone(),
+            'a',
+        );
+        let dl_diff_blob =
+            make_deferred_leaves_and_container(diff_blob, 'a', 'a', 'a', vec_neg.clone(), 'a');
+        let dl_diff_ref = make_deferred_leaves_and_container(
+            base_blob.clone(),
+            'b',
+            'a',
+            'a',
+            vec_neg.clone(),
+            'a',
+        );
+        let dl_diff_field_ref = make_deferred_leaves_and_container(
+            base_blob.clone(),
+            'a',
+            'b',
+            'a',
+            vec_neg.clone(),
+            'a',
+        );
+        let dl_diff_var_ref = make_deferred_leaves_and_container(
+            base_blob.clone(),
+            'a',
+            'a',
+            'b',
+            vec_neg.clone(),
+            'a',
+        );
+        let dl_diff_vec =
+            make_deferred_leaves_and_container(base_blob.clone(), 'a', 'a', 'a', vec_pos, 'a');
+        let dl_diff_fn = make_deferred_leaves_and_container(base_blob, 'a', 'a', 'a', vec_neg, 'b');
+
+        let dl_base_val = Value::map(dl_base.clone());
+        expect_true!(Value::fields_storage_eq(&dl_base, &dl_eq));
+        for mismatch in [
+            dl_diff_blob,
+            dl_diff_ref,
+            dl_diff_field_ref,
+            dl_diff_var_ref,
+            dl_diff_vec,
+            dl_diff_fn,
+        ] {
+            expect_false!(Value::fields_storage_eq(&dl_base, &mismatch));
+            let mismatch_val = Value::map(mismatch);
+            let mut stack = Vec::new();
+            expect_false!(dl_base_val.storage_eq_with_stack(&mismatch_val, &mut stack));
+            expect_eq!(stack.capacity(), 0);
+        }
+
+        // 6. Equal map with scalars, short strings, cloned Bytes/Vector (ptr_eq), empty containers,
+        //    and deferred >64 B leaf allocates zero stack memory.
+        let shared_bytes = Bytes::from(vec![7_u8; 4096]);
+        let shared_vec = Value::vector((0..16).map(|i| i as f64).collect::<Vec<_>>());
+        let equal_no_containers_a = HashMap::from([
+            ("rev".to_string(), Value::integer(42)),
+            ("short".to_string(), Value::string("ok")),
+            ("long".to_string(), Value::string("q".repeat(128))),
+            ("blob".to_string(), Value::bytes(shared_bytes.clone())),
+            ("vec".to_string(), shared_vec.clone()),
+            ("empty_arr".to_string(), Value::array(vec![])),
+            ("empty_map".to_string(), Value::map(HashMap::new())),
+            (
+                "empty_fn".to_string(),
+                Value {
+                    value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                        name:    "noop".to_string(),
+                        args:    vec![],
+                        options: HashMap::new(),
+                    }))),
+                },
+            ),
+            (
+                "empty_pipe".to_string(),
+                Value {
+                    value_type: Some(ValueType::PipelineValue(Pipeline { stages: vec![] })),
+                },
+            ),
+        ]);
+        let equal_no_containers_b = HashMap::from([
+            ("rev".to_string(), Value::integer(42)),
+            ("short".to_string(), Value::string("ok")),
+            ("long".to_string(), Value::string("q".repeat(128))),
+            ("blob".to_string(), Value::bytes(shared_bytes)),
+            ("vec".to_string(), shared_vec),
+            ("empty_arr".to_string(), Value::array(vec![])),
+            ("empty_map".to_string(), Value::map(HashMap::new())),
+            (
+                "empty_fn".to_string(),
+                Value {
+                    value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                        name:    "noop".to_string(),
+                        args:    vec![],
+                        options: HashMap::new(),
+                    }))),
+                },
+            ),
+            (
+                "empty_pipe".to_string(),
+                Value {
+                    value_type: Some(ValueType::PipelineValue(Pipeline { stages: vec![] })),
+                },
+            ),
+        ]);
+        expect_true!(Value::fields_storage_eq(
+            &equal_no_containers_a,
+            &equal_no_containers_b
+        ));
+        let equal_a_val = Value::map(equal_no_containers_a);
+        let equal_b_val = Value::map(equal_no_containers_b);
+        let mut stack = Vec::new();
+        expect_true!(equal_a_val.storage_eq_with_stack(&equal_b_val, &mut stack));
+        expect_eq!(stack.capacity(), 0);
+
+        // 7. Flat ArrayValue of scalars/short strings and large-string + changed-scalar array also
+        //    allocate zero stack memory.
+        let flat_arr_a = Value::array(vec![
+            Value::string("mvcc"),
+            Value::string("untouched"),
+            Value::integer(3),
+        ]);
+        let flat_arr_eq = Value::array(vec![
+            Value::string("mvcc"),
+            Value::string("untouched"),
+            Value::integer(3),
+        ]);
+        let flat_arr_ne = Value::array(vec![
+            Value::string("mvcc"),
+            Value::string("mutated"),
+            Value::integer(3),
+        ]);
+        let arr_a = Value::array(vec![Value::string("w".repeat(128)), Value::integer(1)]);
+        let arr_b = Value::array(vec![Value::string("w".repeat(128)), Value::integer(2)]);
+        let arr_eq = Value::array(vec![Value::string("w".repeat(128)), Value::integer(1)]);
+        let mut stack = Vec::new();
+        expect_true!(flat_arr_a.storage_eq_with_stack(&flat_arr_eq, &mut stack));
+        expect_false!(flat_arr_a.storage_eq_with_stack(&flat_arr_ne, &mut stack));
+        expect_false!(arr_a.storage_eq_with_stack(&arr_b, &mut stack));
+        expect_true!(arr_a.storage_eq_with_stack(&arr_eq, &mut stack));
+        expect_eq!(stack.capacity(), 0);
+    }
+
+    #[gtest]
+    fn fields_storage_eq_inline_defer_overflow_fallback_handles_many_leaves_and_containers() {
+        let shared_blob = Bytes::from(vec![0xaa_u8; 256]);
+        let shared_vec = Value::vector([1.0, 2.0, 3.0, 4.0]);
+
+        let build_wide_map = |leaf_count: usize,
+                              container_count: usize,
+                              rev: i64,
+                              diff_leaf: Option<usize>,
+                              diff_container: Option<usize>| {
+            let mut m = HashMap::new();
+            m.insert("rev".to_string(), Value::integer(rev));
+            // Pointer-identical deferred-tier leaves exercise overflow over-approximation fast
+            // paths.
+            m.insert("shared_blob".to_string(), Value::bytes(shared_blob.clone()));
+            m.insert("shared_vec".to_string(), shared_vec.clone());
+
+            for i in 0..leaf_count {
+                let tail = if diff_leaf == Some(i) { 'Z' } else { 'a' };
+                let val = match i % 4 {
+                    0 => Value::string(format!("{}{tail}", "s".repeat(96 + i))),
+                    1 => {
+                        let mut buf = vec![0x33_u8; 96 + i];
+                        buf.push(tail as u8);
+                        Value::bytes(Bytes::from(buf))
+                    }
+                    2 => Value::reference(format!(
+                        "projects/p/databases/(default)/documents/c/{}{tail}",
+                        "r".repeat(64 + i)
+                    )),
+                    _ => Value::vector([i as f64, if diff_leaf == Some(i) { 0.0 } else { -0.0 }]),
+                };
+                m.insert(format!("leaf_{i:02}"), val);
+            }
+
+            for i in 0..container_count {
+                let leaf = if diff_container == Some(i) {
+                    Value::double(i as f64)
+                } else {
+                    Value::integer(i as i64)
+                };
+                let val = match i % 4 {
+                    0 => Value::map(HashMap::from([("v".to_string(), leaf)])),
+                    1 => Value::array(vec![leaf]),
+                    2 => Value {
+                        value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                            name:    "fn_item".to_string(),
+                            args:    vec![leaf],
+                            options: HashMap::new(),
+                        }))),
+                    },
+                    _ => Value {
+                        value_type: Some(ValueType::PipelineValue(Pipeline {
+                            stages: vec![Stage {
+                                name:    "stage_item".to_string(),
+                                args:    vec![leaf],
+                                options: HashMap::new(),
+                            }],
+                        })),
+                    },
+                };
+                m.insert(format!("cont_{i:02}"), val);
+            }
+
+            m
+        };
+
+        let build_wide_array = |leaf_count: usize,
+                                container_count: usize,
+                                diff_leaf: Option<usize>,
+                                diff_container: Option<usize>| {
+            let mut elems = Vec::with_capacity(leaf_count + container_count);
+            for i in 0..leaf_count {
+                let tail = if diff_leaf == Some(i) { 'Z' } else { 'a' };
+                elems.push(Value::string(format!("{}{tail}", "x".repeat(96 + i))));
+            }
+            for i in 0..container_count {
+                let v = if diff_container == Some(i) {
+                    Value::double(i as f64)
+                } else {
+                    Value::integer(i as i64)
+                };
+                elems.push(Value::array(vec![v]));
+            }
+            Value::array(elems)
+        };
+
+        // Exercise exact inline capacity (`INLINE_DEFER_CAP = 8`), first overflow (`9`),
+        // multi-element overflow (`10`), and asymmetric single-tier overflow on both maps and
+        // slices.
+        for (leaf_count, container_count) in [
+            (super::INLINE_DEFER_CAP, super::INLINE_DEFER_CAP),
+            (super::INLINE_DEFER_CAP + 1, super::INLINE_DEFER_CAP + 1),
+            (10, 10),
+            (10, 2),
+            (2, 10),
+        ] {
+            let last_leaf = leaf_count - 1;
+            let last_cont = container_count - 1;
+            let base = build_wide_map(leaf_count, container_count, 0, None, None);
+            let eq_copy = build_wide_map(leaf_count, container_count, 0, None, None);
+            let diff_scalar = build_wide_map(leaf_count, container_count, 1, None, None);
+            let diff_leaf_last =
+                build_wide_map(leaf_count, container_count, 0, Some(last_leaf), None);
+            let diff_cont_last =
+                build_wide_map(leaf_count, container_count, 0, None, Some(last_cont));
+
+            // Top-level fields_storage_eq (equal + each mismatch tier vs independent oracle).
+            expect_true!(Value::fields_storage_eq(&base, &base));
+            expect_true!(Value::fields_storage_eq(&base, &eq_copy));
+            expect_true!(reference_fields_storage_eq(&base, &eq_copy));
+            expect_false!(Value::fields_storage_eq(&base, &diff_scalar));
+            expect_false!(reference_fields_storage_eq(&base, &diff_scalar));
+            expect_false!(Value::fields_storage_eq(&base, &diff_leaf_last));
+            expect_false!(reference_fields_storage_eq(&base, &diff_leaf_last));
+            expect_false!(Value::fields_storage_eq(&base, &diff_cont_last));
+            expect_false!(reference_fields_storage_eq(&base, &diff_cont_last));
+
+            // Nested push_fields_storage_eq path + zero stack alloc on scalar/leaf mismatches.
+            let base_val = Value::map(base);
+            let eq_val = Value::map(eq_copy);
+            let diff_scalar_val = Value::map(diff_scalar);
+            let diff_leaf_val = Value::map(diff_leaf_last);
+            let diff_cont_val = Value::map(diff_cont_last);
+            let mut stack = Vec::new();
+            expect_true!(base_val.storage_eq_with_stack(&base_val, &mut stack));
+            expect_false!(base_val.storage_eq_with_stack(&diff_scalar_val, &mut stack));
+            expect_false!(base_val.storage_eq_with_stack(&diff_leaf_val, &mut stack));
+            expect_eq!(stack.capacity(), 0);
+            expect_true!(base_val.storage_eq_with_stack(&eq_val, &mut stack));
+            expect_false!(base_val.storage_eq_with_stack(&diff_cont_val, &mut stack));
+
+            // Slice (ArrayValue) inline & overflow paths.
+            let arr_base = build_wide_array(leaf_count, container_count, None, None);
+            let arr_eq = build_wide_array(leaf_count, container_count, None, None);
+            let arr_diff_leaf =
+                build_wide_array(leaf_count, container_count, Some(last_leaf), None);
+            let arr_diff_cont =
+                build_wide_array(leaf_count, container_count, None, Some(last_cont));
+            let mut arr_stack = Vec::new();
+            expect_true!(arr_base.storage_eq_with_stack(&arr_base, &mut arr_stack));
+            expect_false!(arr_base.storage_eq_with_stack(&arr_diff_leaf, &mut arr_stack));
+            expect_eq!(arr_stack.capacity(), 0);
+            expect_true!(arr_base.storage_eq_with_stack(&arr_eq, &mut arr_stack));
+            expect_true!(reference_value_storage_eq(&arr_base, &arr_eq));
+            expect_false!(arr_base.storage_eq_with_stack(&arr_diff_cont, &mut arr_stack));
+            expect_false!(reference_value_storage_eq(&arr_base, &arr_diff_cont));
+        }
+
+        // Leaf-only overflow (> 8 deferred leaves, 0 containers) allocates zero stack memory even
+        // when equal.
+        let leaves_only_a = Value::map(build_wide_map(10, 0, 0, None, None));
+        let leaves_only_b = Value::map(build_wide_map(10, 0, 0, None, None));
+        let mut stack = Vec::new();
+        expect_true!(leaves_only_a.storage_eq_with_stack(&leaves_only_b, &mut stack));
+        expect_eq!(stack.capacity(), 0);
+    }
+
+    #[gtest]
+    fn fields_storage_eq_deeply_nested_containers_with_siblings_do_not_overflow_stack() {
+        const DEPTH: usize = 600;
+
+        let build_deep_map_arr = |leaf: Value| {
+            let mut cur = leaf;
+            for level in 0..DEPTH {
+                cur = if level % 2 == 0 {
+                    Value::array(vec![Value::integer(level as i64), cur])
+                } else {
+                    Value::map(HashMap::from([
+                        ("level".to_string(), Value::integer(level as i64)),
+                        ("child".to_string(), cur),
+                    ]))
+                };
+            }
+            cur
+        };
+
+        let build_deep_fn = |leaf: Value| {
+            let mut cur = leaf;
+            for level in 0..DEPTH {
+                cur = Value {
+                    value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                        name:    "wrap".to_string(),
+                        args:    vec![cur],
+                        options: HashMap::from([("lvl".to_string(), Value::integer(level as i64))]),
+                    }))),
+                };
+            }
+            cur
+        };
+
+        let build_deep_pipe = |leaf: Value| {
+            let mut cur = leaf;
+            for level in 0..DEPTH {
+                cur = Value {
+                    value_type: Some(ValueType::PipelineValue(Pipeline {
+                        stages: vec![Stage {
+                            name:    "step".to_string(),
+                            args:    vec![cur],
+                            options: HashMap::from([(
+                                "lvl".to_string(),
+                                Value::integer(level as i64),
+                            )]),
+                        }],
+                    })),
+                };
+            }
+            cur
+        };
+
+        let fields_a = HashMap::from([
+            ("rev".to_string(), Value::integer(1)),
+            ("body".to_string(), Value::string("p".repeat(16 * 1024))),
+            (
+                "deep_map".to_string(),
+                build_deep_map_arr(Value::double(-0.0)),
+            ),
+            ("deep_fn".to_string(), build_deep_fn(Value::integer(7))),
+            ("deep_pipe".to_string(), build_deep_pipe(Value::integer(9))),
+        ]);
+        let fields_eq = HashMap::from([
+            ("rev".to_string(), Value::integer(1)),
+            ("body".to_string(), Value::string("p".repeat(16 * 1024))),
+            (
+                "deep_map".to_string(),
+                build_deep_map_arr(Value::double(-0.0)),
+            ),
+            ("deep_fn".to_string(), build_deep_fn(Value::integer(7))),
+            ("deep_pipe".to_string(), build_deep_pipe(Value::integer(9))),
+        ]);
+        let fields_diff_map = HashMap::from([
+            ("rev".to_string(), Value::integer(1)),
+            ("body".to_string(), Value::string("p".repeat(16 * 1024))),
+            (
+                "deep_map".to_string(),
+                build_deep_map_arr(Value::double(0.0)),
+            ),
+            ("deep_fn".to_string(), build_deep_fn(Value::integer(7))),
+            ("deep_pipe".to_string(), build_deep_pipe(Value::integer(9))),
+        ]);
+        let fields_diff_fn = HashMap::from([
+            ("rev".to_string(), Value::integer(1)),
+            ("body".to_string(), Value::string("p".repeat(16 * 1024))),
+            (
+                "deep_map".to_string(),
+                build_deep_map_arr(Value::double(-0.0)),
+            ),
+            ("deep_fn".to_string(), build_deep_fn(Value::double(7.0))),
+            ("deep_pipe".to_string(), build_deep_pipe(Value::integer(9))),
+        ]);
+        let fields_diff_pipe = HashMap::from([
+            ("rev".to_string(), Value::integer(1)),
+            ("body".to_string(), Value::string("p".repeat(16 * 1024))),
+            (
+                "deep_map".to_string(),
+                build_deep_map_arr(Value::double(-0.0)),
+            ),
+            ("deep_fn".to_string(), build_deep_fn(Value::integer(7))),
+            ("deep_pipe".to_string(), build_deep_pipe(Value::double(9.0))),
+        ]);
+
+        expect_true!(Value::fields_storage_eq(&fields_a, &fields_eq));
+        expect_false!(Value::fields_storage_eq(&fields_a, &fields_diff_map));
+        expect_false!(Value::fields_storage_eq(&fields_a, &fields_diff_fn));
+        expect_false!(Value::fields_storage_eq(&fields_a, &fields_diff_pipe));
+    }
+
     mod proptests {
         use std::{cmp::Ordering, collections::HashMap};
 
@@ -1821,7 +3401,7 @@ mod tests {
 
         use crate::{
             google::{
-                firestore::v1::{Value, value::ValueType},
+                firestore::v1::{Function, Pipeline, Value, pipeline::Stage, value::ValueType},
                 protobuf::Timestamp,
                 r#type::LatLng,
             },
@@ -1926,6 +3506,60 @@ mod tests {
             })
         }
 
+        fn arb_fields_value() -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                arb_value(),
+                prop_oneof![
+                    "[a-z]{65,96}".prop_map(Value::string),
+                    prop::collection::vec(any::<u8>(), 65..96)
+                        .prop_map(|v| Value::bytes(Bytes::from(v))),
+                    "[a-z]{65,96}".prop_map(|s| Value {
+                        value_type: Some(ValueType::FieldReferenceValue(s)),
+                    }),
+                    "[a-z]{65,96}".prop_map(|s| Value {
+                        value_type: Some(ValueType::VariableReferenceValue(s)),
+                    }),
+                    "[a-z]{65,96}".prop_map(Value::reference),
+                    prop::collection::vec(arb_non_nan_f64(), 9..=12).prop_map(Value::vector),
+                ],
+            ];
+            leaf.prop_recursive(2, 16, 4, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..4).prop_map(Value::array),
+                    prop::collection::hash_map("[a-d]{1,2}", inner.clone(), 0..4)
+                        .prop_map(Value::map),
+                    (
+                        prop_oneof!["[a-z]{0,8}", "[a-z]{65,72}"],
+                        prop::collection::vec(inner.clone(), 0..3),
+                        prop::collection::hash_map("[a-c]{1,2}", inner.clone(), 0..3),
+                    )
+                        .prop_map(|(name, args, options)| Value {
+                            value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                                name,
+                                args,
+                                options,
+                            }))),
+                        }),
+                    prop::collection::vec(
+                        (
+                            "[a-z]{1,6}",
+                            prop::collection::vec(inner.clone(), 0..2),
+                            prop::collection::hash_map("[a-c]{1,2}", inner.clone(), 0..2),
+                        )
+                            .prop_map(|(name, args, options)| Stage {
+                                name,
+                                args,
+                                options,
+                            }),
+                        0..3
+                    )
+                    .prop_map(|stages| Value {
+                        value_type: Some(ValueType::PipelineValue(Pipeline { stages })),
+                    }),
+                ]
+            })
+        }
+
         proptest! {
             #[test]
             fn proptest_value_total_order_and_eq_laws(
@@ -1994,6 +3628,36 @@ mod tests {
                         prop_assert!(checked.is_none());
                     }
                 }
+            }
+
+            #[test]
+            fn proptest_fields_storage_eq_matches_reference_oracle(
+                a in prop::collection::hash_map("[a-e]{1,2}", arb_fields_value(), 0..6),
+                b in prop::collection::hash_map("[a-e]{1,2}", arb_fields_value(), 0..6),
+                mutate_key in "[a-e]{1,2}",
+                mutate_val in arb_fields_value(),
+            ) {
+                // Reflexivity & clone identity
+                let a_clone = a.clone();
+                prop_assert!(Value::fields_storage_eq(&a, &a));
+                prop_assert!(Value::fields_storage_eq(&a, &a_clone));
+
+                // Arbitrary pair parity + symmetry against independent recursive oracle
+                let expected_ab = super::reference_fields_storage_eq(&a, &b);
+                prop_assert_eq!(Value::fields_storage_eq(&a, &b), expected_ab);
+                prop_assert_eq!(Value::fields_storage_eq(&b, &a), expected_ab);
+                let map_a = Value::map(a.clone());
+                let map_b = Value::map(b.clone());
+                prop_assert_eq!(map_a.storage_eq(&map_b), expected_ab);
+                let mut stack = Vec::new();
+                prop_assert_eq!(map_a.storage_eq_with_stack(&map_b, &mut stack), expected_ab);
+
+                // Single-field mutation parity + symmetry
+                let mut mutated = a.clone();
+                mutated.insert(mutate_key, mutate_val);
+                let expected_mut = super::reference_fields_storage_eq(&a, &mutated);
+                prop_assert_eq!(Value::fields_storage_eq(&a, &mutated), expected_mut);
+                prop_assert_eq!(Value::fields_storage_eq(&mutated, &a), expected_mut);
             }
         }
     }
