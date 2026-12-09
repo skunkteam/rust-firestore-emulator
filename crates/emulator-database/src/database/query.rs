@@ -698,34 +698,6 @@ fn validate_standard_filter(filter: &Filter, expected_root: &RootRef) -> Result<
     Ok(())
 }
 
-/// Joins path segments with `'/'` and passes the resulting `&str` to `f`, using a 256-byte stack
-/// buffer for typical paths and falling back to a heap `String` only when the joined path exceeds
-/// 256 bytes.
-fn with_joined_collection_key<R>(segments: &[&str], f: impl FnOnce(&str) -> R) -> R {
-    const STACK_BUF_LEN: usize = 256;
-    let total_len =
-        segments.iter().map(|s| s.len()).sum::<usize>() + segments.len().saturating_sub(1);
-    if total_len <= STACK_BUF_LEN {
-        let mut buf = [0u8; STACK_BUF_LEN];
-        let mut pos = 0;
-        for (idx, seg) in segments.iter().enumerate() {
-            if idx > 0 {
-                buf[pos] = b'/';
-                pos += 1;
-            }
-            let end = pos + seg.len();
-            buf[pos..end].copy_from_slice(seg.as_bytes());
-            pos = end;
-        }
-        let path = std::str::from_utf8(&buf[..pos])
-            .expect("joining valid UTF-8 &str segments with '/' always produces valid UTF-8");
-        f(path)
-    } else {
-        let path = segments.join("/");
-        f(&path)
-    }
-}
-
 impl Query {
     pub fn from_structured(
         parent: Ref,
@@ -1242,19 +1214,23 @@ impl Query {
     ///   checks across `collection_id`, so we fall back to scanning all collections via
     ///   [`Self::includes_collection`].
     /// - When no selector sets `all_descendants`, each selector targets one exact key computed by
-    ///   [`Self::with_exact_collection_key`] (the lockstep inverse of
-    ///   [`CollectionRef::strip_prefix`] / [`Self::includes_collection`]). Under a single read
-    ///   lock: empty maps return immediately; queries with `self.from.len() > map.len()` fall back
-    ///   to scanning `map.values()` via [`Self::includes_collection`] to bound work on empty/small
-    ///   databases; otherwise direct `&str` probes run with zero `DefaultAtom` interning.
-    /// - Deduplicating `selector.collection_id` across multi-selector `FROM` clauses is required
-    ///   for correctness (not just performance): without it, duplicate selectors would return the
-    ///   same `Arc<Collection>` twice and duplicate query results, diverging from
-    ///   `filter_values_cloned`. Small selector lists (`<= 8`) deduplicate linearly without
-    ///   allocating a `HashSet`.
-    /// - The direct-lookup branches intentionally leave `self.collection_cache` untouched; matched
-    ///   collections are cached lazily if/when [`Self::matches_prefilters`] inspects their
-    ///   documents, avoiding polluting `collection_cache` with unrelated collections.
+    ///   [`Ref::with_child_collection_id`] (the lockstep inverse of [`CollectionRef::strip_prefix`]
+    ///   / [`Self::includes_collection`]). Under a single read lock: empty maps return immediately;
+    ///   otherwise every selector runs a direct `O(1)` `&str` probe (`map.get(key)`) with zero
+    ///   `DefaultAtom` interning, giving strict `O(|from|)` time regardless of `|collections|` or
+    ///   `|from| > |collections|`.
+    /// - Deduplication runs only on matched hits (avoiding premature `Arc::clone` and double
+    ///   hashing on misses) and is required for correctness so duplicate selectors cannot return
+    ///   the same `Arc<Collection>` twice and duplicate query results. When `|from| <= 8 ||
+    ///   |collections| <= 8`, matched hits deduplicate linearly via `Arc::ptr_eq` with zero
+    ///   `HashSet` allocation; otherwise matched hits deduplicate via a hit-only `HashSet<&str>`
+    ///   (`Ref::with_child_collection_id` is injective on `collection_id` for fixed `self.parent`),
+    ///   lazily reserved up to `min(|from|, |collections|, 64)` so 0-hit queries allocate nothing
+    ///   and memory stays `O(matches) <= O(min(|from|, |collections|))`.
+    /// - All non-`all_descendants` direct-lookup paths uniformly leave `self.collection_cache`
+    ///   untouched; matched collections are cached lazily if/when [`Self::matches_prefilters`]
+    ///   inspects their documents, avoiding polluting `collection_cache` with unrelated
+    ///   collections.
     async fn applicable_collections(&mut self, db: &FirestoreDatabase) -> Vec<Arc<Collection>> {
         if self.from.is_empty() || self.parent.root() != &db.name {
             return Vec::new();
@@ -1270,78 +1246,47 @@ impl Query {
                 if map.is_empty() {
                     return Vec::new();
                 }
-                if self.from.len() > map.len() {
-                    return map
-                        .values()
-                        .filter(|col| self.includes_collection(&col.name))
-                        .cloned()
-                        .collect();
-                }
                 if let [selector] = self.from.as_slice() {
-                    return self.with_exact_collection_key(&selector.collection_id, |key| {
-                        map.get(key).cloned().into_iter().collect()
-                    });
+                    return self
+                        .parent
+                        .with_child_collection_id(&selector.collection_id, |key| {
+                            map.get(key).cloned().into_iter().collect()
+                        });
                 }
 
                 const SMALL_FROM_LINEAR_DEDUP_LIMIT: usize = 8;
                 let mut out = Vec::new();
-                if self.from.len() <= SMALL_FROM_LINEAR_DEDUP_LIMIT {
-                    for (idx, selector) in self.from.iter().enumerate() {
-                        let id = selector.collection_id.as_str();
-                        if self.from[..idx].iter().any(|prev| prev.collection_id == id) {
-                            continue;
-                        }
-                        if let Some(col) =
-                            self.with_exact_collection_key(id, |key| map.get(key).cloned())
+                if self.from.len() <= SMALL_FROM_LINEAR_DEDUP_LIMIT
+                    || map.len() <= SMALL_FROM_LINEAR_DEDUP_LIMIT
+                {
+                    for selector in &self.from {
+                        if let Some(col) = self
+                            .parent
+                            .with_child_collection_id(&selector.collection_id, |key| map.get(key))
+                            && !out.iter().any(|existing| Arc::ptr_eq(existing, col))
                         {
-                            out.push(col);
+                            out.push(Arc::clone(col));
                         }
                     }
                     return out;
                 }
 
-                let mut seen = HashSet::with_capacity(self.from.len().min(64));
+                let mut seen = HashSet::new();
                 for selector in &self.from {
                     let id = selector.collection_id.as_str();
-                    if seen.insert(id)
-                        && let Some(col) =
-                            self.with_exact_collection_key(id, |key| map.get(key).cloned())
+                    if let Some(col) = self.parent.with_child_collection_id(id, |key| map.get(key))
                     {
-                        out.push(col);
+                        if seen.is_empty() {
+                            seen.reserve(self.from.len().min(map.len()).min(64));
+                        }
+                        if seen.insert(id) {
+                            out.push(Arc::clone(col));
+                        }
                     }
                 }
                 out
             })
             .await
-    }
-
-    /// Invokes `f` with the exact `FirestoreDatabase::collections` key
-    /// (`CollectionRef.collection_id`) matching `(self.parent, collection_id)` when
-    /// `all_descendants == false`.
-    ///
-    /// This is the lockstep inverse of [`CollectionRef::strip_prefix`] (and therefore
-    /// [`Self::includes_collection`]):
-    /// - `Ref::Root(_)` probes `collection_id` directly (zero copy, zero allocation).
-    /// - `Ref::Document(doc)` joins
-    ///   `"{doc.collection_ref.collection_id}/{doc.document_id}/{collection_id}"`.
-    /// - `Ref::Collection(col)` joins `"{col.collection_id}/{collection_id}"` defensively for exact
-    ///   parity with `CollectionRef::strip_collection_prefix` / `includes_collection`, even though
-    ///   [`Self::validate_inner`] rejects `Ref::Collection` parents on validated queries.
-    fn with_exact_collection_key<R>(&self, collection_id: &str, f: impl FnOnce(&str) -> R) -> R {
-        match &self.parent {
-            Ref::Root(_) => f(collection_id),
-            Ref::Document(doc) => with_joined_collection_key(
-                &[
-                    doc.collection_ref.collection_id.as_str(),
-                    doc.document_id.as_str(),
-                    collection_id,
-                ],
-                f,
-            ),
-            Ref::Collection(col) => {
-                with_joined_collection_key(&[col.collection_id.as_str(), collection_id], f)
-            }
-        }
     }
 
     /// Check whether the given collection matches the FROM clause of the query.
