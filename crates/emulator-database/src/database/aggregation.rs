@@ -267,7 +267,6 @@ impl FirestoreDatabase {
                                     .filter_map(|m| {
                                         query
                                             .effective_numeric_field_value(m, &field_ref)
-                                            .filter(|v| v.is_number())
                                             .map(Cow::into_owned)
                                     })
                                     .peekable();
@@ -295,7 +294,6 @@ impl FirestoreDatabase {
                                     .filter_map(|m| {
                                         query
                                             .effective_numeric_field_value(m, &field_ref)
-                                            .filter(|v| v.is_number())
                                             .map(Cow::into_owned)
                                     })
                                     .collect_vec();

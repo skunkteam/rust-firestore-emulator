@@ -2357,3 +2357,442 @@ async fn standard_find_nearest_handles_non_finite_zero_norm_and_arc_sharing() ->
 
     Ok(())
 }
+
+#[gtest]
+fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<()> {
+    use std::collections::HashMap;
+
+    use super::{FieldReference, QueryMatch, StoredDocumentVersion};
+    use crate::reference::DocumentRef;
+
+    let root: RootRef = "projects/p/databases/(default)".parse()?;
+    let col = CollectionRef::new(root.clone(), "items");
+    let other_col = CollectionRef::new(root.clone(), "other");
+
+    let empty_doc = StoredDocumentVersion {
+        name: DocumentRef::new(col.clone(), "empty"),
+        create_time: Default::default(),
+        update_time: Default::default(),
+        fields: HashMap::new(),
+    };
+    let scored_null = StoredDocumentVersion {
+        name: DocumentRef::new(col.clone(), "scored-null"),
+        create_time: Default::default(),
+        update_time: Default::default(),
+        fields: HashMap::from([("score".to_string(), Value::null())]),
+    };
+    let scored_int = StoredDocumentVersion {
+        name: DocumentRef::new(col.clone(), "scored-int"),
+        create_time: Default::default(),
+        update_time: Default::default(),
+        fields: HashMap::from([("score".to_string(), Value::integer(10))]),
+    };
+    let wrong_col_doc = StoredDocumentVersion {
+        name: DocumentRef::new(other_col, "empty"),
+        create_time: Default::default(),
+        update_time: Default::default(),
+        fields: HashMap::from([("score".to_string(), Value::integer(10))]),
+    };
+
+    // Standard Edition default query synthesizes `ORDER BY __name__ ASC`.
+    let mut std_default = QueryBuilder::from_collection(col.clone()).build()?;
+    assert!(std_default.matches_prefilters(&empty_doc));
+    assert!(std_default.matches_prefilters(&scored_null));
+    assert!(std_default.matches_prefilters(&scored_int));
+    assert!(!std_default.matches_prefilters(&wrong_col_doc));
+
+    // Standard Edition `ORDER BY score DESC` synthesizes `__name__ DESC` and excludes docs
+    // missing `score` while retaining `score: null` and scalar values.
+    let mut std_scored = QueryBuilder::from_collection(col.clone())
+        .order_by("score".parse()?, Direction::Descending)
+        .build()?;
+    assert!(!std_scored.matches_prefilters(&empty_doc));
+    assert!(std_scored.matches_prefilters(&scored_null));
+    assert!(std_scored.matches_prefilters(&scored_int));
+
+    // Explicit `__name__` ordering in both editions includes empty documents.
+    let mut std_name_desc = QueryBuilder::from_collection(col.clone())
+        .order_by(FieldReference::DocumentName, Direction::Descending)
+        .build()?;
+    let mut ent_name_asc = QueryBuilder::from_collection(col.clone())
+        .enterprise_edition(true)
+        .order_by(FieldReference::DocumentName, Direction::Ascending)
+        .build()?;
+    assert!(std_name_desc.matches_prefilters(&empty_doc));
+    assert!(ent_name_asc.matches_prefilters(&empty_doc));
+
+    // `effective_numeric_field_value` enforces a strict numeric-only contract across
+    // `DocumentName`, non-numeric/missing `FieldPath`s, numeric `FieldPath`s, and
+    // `findNearest` `distance_result_field` substitution/shadowing.
+    let typed_doc = Arc::new(StoredDocumentVersion {
+        name: DocumentRef::new(col.clone(), "typed"),
+        create_time: Default::default(),
+        update_time: Default::default(),
+        fields: HashMap::from([
+            ("int_val".to_string(), Value::integer(10)),
+            ("dbl_val".to_string(), Value::double(2.5)),
+            ("nan_val".to_string(), Value::double(f64::NAN)),
+            ("str_val".to_string(), Value::string("42")),
+            ("null_val".to_string(), Value::null()),
+            ("bool_val".to_string(), Value::boolean(true)),
+            (
+                "map_val".to_string(),
+                Value::map(HashMap::from([("nested".to_string(), Value::integer(7))])),
+            ),
+            ("dist".to_string(), Value::string("shadowed-by-distance")),
+        ]),
+    });
+    let qm = QueryMatch {
+        version: Arc::clone(&typed_doc),
+        computed_distance: Some(0.5),
+    };
+    assert_eq!(
+        ent_name_asc.effective_numeric_field_value(&qm, &FieldReference::DocumentName),
+        None
+    );
+    for non_numeric in ["str_val", "null_val", "bool_val", "map_val", "missing"] {
+        let field: FieldReference = non_numeric.parse()?;
+        assert_eq!(
+            ent_name_asc.effective_numeric_field_value(&qm, &field),
+            None,
+            "expected None for non-numeric/missing field `{non_numeric}`"
+        );
+    }
+    assert_eq!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"int_val".parse()?)
+            .as_deref(),
+        Some(&Value::integer(10))
+    );
+    assert_eq!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"dbl_val".parse()?)
+            .as_deref(),
+        Some(&Value::double(2.5))
+    );
+    assert!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"nan_val".parse()?)
+            .is_some_and(|v| v.is_number() && v.is_nan())
+    );
+    assert_eq!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"map_val.nested".parse()?)
+            .as_deref(),
+        Some(&Value::integer(7))
+    );
+
+    let dist_query = QueryBuilder::from_collection(col.clone())
+        .find_nearest(
+            FindNearest::new(
+                "emb".parse()?,
+                vec![1.0, 0.0],
+                DistanceMeasure::Euclidean,
+                5,
+            )
+            .distance_result_field("dist".parse()?),
+        )
+        .build()?;
+    assert_eq!(
+        dist_query
+            .effective_numeric_field_value(&qm, &"dist".parse()?)
+            .as_deref(),
+        Some(&Value::double(0.5))
+    );
+    let qm_nan_dist = QueryMatch {
+        version: Arc::clone(&typed_doc),
+        computed_distance: Some(f64::NAN),
+    };
+    assert!(
+        dist_query
+            .effective_numeric_field_value(&qm_nan_dist, &"dist".parse()?)
+            .is_some_and(|v| v.is_number() && v.is_nan())
+    );
+
+    let nested_dist_query = QueryBuilder::from_collection(col.clone())
+        .find_nearest(
+            FindNearest::new(
+                "emb".parse()?,
+                vec![1.0, 0.0],
+                DistanceMeasure::Euclidean,
+                5,
+            )
+            .distance_result_field("map_val.dist".parse()?),
+        )
+        .build()?;
+    assert_eq!(
+        nested_dist_query
+            .effective_numeric_field_value(&qm, &"map_val.dist".parse()?)
+            .as_deref(),
+        Some(&Value::double(0.5))
+    );
+    assert_eq!(
+        nested_dist_query.effective_numeric_field_value(&qm, &"map_val".parse()?),
+        None
+    );
+    assert_eq!(
+        nested_dist_query.effective_numeric_field_value(&qm, &"map_val.dist.sub".parse()?),
+        None
+    );
+    assert_eq!(
+        nested_dist_query
+            .effective_numeric_field_value(&qm, &"map_val.nested".parse()?)
+            .as_deref(),
+        Some(&Value::integer(7))
+    );
+
+    // Build tricky document names (punctuation, differing lengths, subcollections, Unicode)
+    // and assert ordering parity between `find_nearest_tie_cmp` / `order_by_cmp` and
+    // reference `FieldReference::get_value(a).cmp(&FieldReference::get_value(b))`.
+    let rel_paths = [
+        ("col/doc", Some(Value::integer(1))),
+        ("col/doc/mid/m/sub/x", Some(Value::integer(1))),
+        ("col/doc/sub/x", Some(Value::integer(1))),
+        ("col/doc!1", Some(Value::integer(1))),
+        ("col/doc-1", Some(Value::integer(1))),
+        ("col/doc-1/sub/x", Some(Value::integer(1))),
+        ("col/doc.1", Some(Value::integer(1))),
+        ("col/doc0", Some(Value::integer(1))),
+        ("col/doc10", Some(Value::integer(1))),
+        ("col/doc2", Some(Value::integer(1))),
+        ("col/doc_1", Some(Value::integer(1))),
+        ("col/doc__1", Some(Value::integer(1))),
+        ("col/café", Some(Value::integer(1))),
+        ("col/doc-missing-tie", None),
+        ("col/doc-tie-2", Some(Value::integer(2))),
+    ];
+    let docs: Vec<Arc<StoredDocumentVersion>> = rel_paths
+        .iter()
+        .map(|(rel, tie)| {
+            let name: DocumentRef = format!("{root}/{rel}").parse().unwrap();
+            let fields = tie
+                .as_ref()
+                .map(|v| HashMap::from([("tie".to_string(), v.clone())]))
+                .unwrap_or_default();
+            Arc::new(StoredDocumentVersion {
+                name,
+                create_time: Default::default(),
+                update_time: Default::default(),
+                fields,
+            })
+        })
+        .collect();
+
+    let ent_query = QueryBuilder::from(
+        root.clone().into(),
+        vec![CollectionSelector {
+            collection_id:   "sub".to_string(),
+            all_descendants: true,
+        }],
+    )
+    .enterprise_edition(true)
+    .build()?;
+    let std_asc_query = QueryBuilder::from(
+        root.clone().into(),
+        vec![CollectionSelector {
+            collection_id:   "sub".to_string(),
+            all_descendants: true,
+        }],
+    )
+    .order_by("tie".parse()?, Direction::Ascending)
+    .build()?;
+    let std_desc_query = QueryBuilder::from(
+        root.into(),
+        vec![CollectionSelector {
+            collection_id:   "sub".to_string(),
+            all_descendants: true,
+        }],
+    )
+    .order_by("tie".parse()?, Direction::Descending)
+    .build()?;
+
+    let tie_field: FieldReference = "tie".parse()?;
+    let tie_field_sets: &[&[FieldReference]] = &[
+        &[],
+        &[FieldReference::DocumentName],
+        std::slice::from_ref(&tie_field),
+        &[tie_field.clone(), FieldReference::DocumentName],
+    ];
+
+    for a in &docs {
+        for b in &docs {
+            let name_value_ord = FieldReference::DocumentName
+                .get_value(a)
+                .cmp(&FieldReference::DocumentName.get_value(b));
+            assert_eq!(a.name.cmp(&b.name), name_value_ord);
+
+            for &fields in tie_field_sets {
+                let expected_ent = fields
+                    .iter()
+                    .find_map(|f| {
+                        let ord = f.get_value(a).cmp(&f.get_value(b));
+                        (ord != std::cmp::Ordering::Equal).then_some(ord)
+                    })
+                    .unwrap_or(name_value_ord);
+                assert_eq!(
+                    ent_query.find_nearest_tie_cmp(a, b, fields),
+                    expected_ent,
+                    "Enterprise find_nearest_tie_cmp mismatch for {} vs {} with {fields:?}",
+                    a.name,
+                    b.name
+                );
+            }
+
+            let expected_std_asc = tie_field
+                .get_value(a)
+                .cmp(&tie_field.get_value(b))
+                .then(name_value_ord);
+            assert_eq!(
+                std_asc_query.find_nearest_tie_cmp(a, b, &[]),
+                expected_std_asc
+            );
+            assert_eq!(std_asc_query.order_by_cmp(a, b), expected_std_asc);
+
+            let expected_std_desc = tie_field
+                .get_value(a)
+                .cmp(&tie_field.get_value(b))
+                .reverse()
+                .then(name_value_ord.reverse());
+            assert_eq!(
+                std_desc_query.find_nearest_tie_cmp(a, b, &[]),
+                expected_std_desc
+            );
+            assert_eq!(std_desc_query.order_by_cmp(a, b), expected_std_desc);
+        }
+    }
+
+    Ok(())
+}
+
+#[gtest]
+fn doc_on_left_of_cursor_document_name_matches_value_cmp() -> Result<()> {
+    use std::collections::HashMap;
+
+    use googleapis::google::{firestore::v1::value::ValueType, r#type::LatLng};
+
+    use super::{FieldReference, StoredDocumentVersion};
+    use crate::reference::DocumentRef;
+
+    let root: RootRef = "projects/p/databases/(default)".parse()?;
+
+    let reference_left_of_cursor =
+        |query: &Query, doc: &StoredDocumentVersion, cursor: &Cursor| -> bool {
+            use std::cmp::Ordering::*;
+            for (order, cursor_val) in query.order_by().iter().zip(&cursor.values) {
+                let Some(doc_val) = order.field().get_value(doc) else {
+                    return false;
+                };
+                match (order.direction(), doc_val.as_ref().cmp(cursor_val)) {
+                    (Direction::Ascending, Less) | (Direction::Descending, Greater) => return true,
+                    (Direction::Ascending, Greater) | (Direction::Descending, Less) => {
+                        return false;
+                    }
+                    (_, Equal) => (),
+                }
+            }
+            !cursor.before
+        };
+
+    let docs: Vec<StoredDocumentVersion> = [
+        ("col/doc", Some(Value::integer(10))),
+        ("col/doc/sub/x", Some(Value::integer(10))),
+        ("col/doc-1", Some(Value::integer(10))),
+        ("col/doc_1", Some(Value::integer(20))),
+        ("col/doc-no-score", None),
+    ]
+    .into_iter()
+    .map(|(rel, score)| StoredDocumentVersion {
+        name: format!("{root}/{rel}").parse::<DocumentRef>().unwrap(),
+        create_time: Default::default(),
+        update_time: Default::default(),
+        fields: score
+            .map(|v| HashMap::from([("score".to_string(), v)]))
+            .unwrap_or_default(),
+    })
+    .collect();
+
+    let name_cursor_values = [
+        // Empty, matching, neighboring, subcollection, root, and Datastore sentinel references
+        Value::reference(String::new()),
+        Value::reference(format!("{root}/col/doc")),
+        Value::reference(format!("{root}/col/doc/sub/x")),
+        Value::reference(format!("{root}/col/doc-1")),
+        Value::reference(format!("{root}/col/doc_1")),
+        Value::reference(format!("{root}/col/__id-9223372036854775808__")),
+        Value::reference(format!("{root}/col/__id123__")),
+        Value::reference(root.to_string()),
+        Value::reference("projects/p/databases/(default)".to_string()),
+        // Non-ReferenceValue cursor values (both lower and higher type ranks)
+        Value { value_type: None },
+        Value::null(),
+        Value::boolean(true),
+        Value::double(f64::NAN),
+        Value::integer(1),
+        Value::string("projects/p/databases/(default)/documents/col/doc"),
+        Value::bytes(b"abc".to_vec()),
+        Value {
+            value_type: Some(ValueType::GeoPointValue(LatLng {
+                latitude:  0.0,
+                longitude: 0.0,
+            })),
+        },
+        Value::array(vec![]),
+        Value::vector([1.0, 2.0]),
+        Value::map(HashMap::new()),
+    ];
+
+    for dir in [Direction::Ascending, Direction::Descending] {
+        let name_query = QueryBuilder::from(
+            root.clone().into(),
+            vec![CollectionSelector {
+                collection_id:   "col".to_string(),
+                all_descendants: true,
+            }],
+        )
+        .order_by(FieldReference::DocumentName, dir)
+        .build()?;
+
+        let compound_query = QueryBuilder::from(
+            root.clone().into(),
+            vec![CollectionSelector {
+                collection_id:   "col".to_string(),
+                all_descendants: true,
+            }],
+        )
+        .order_by("score".parse()?, dir)
+        .order_by(FieldReference::DocumentName, dir)
+        .build()?;
+
+        for doc in &docs {
+            for before in [true, false] {
+                for cursor_val in &name_cursor_values {
+                    let cursor = Cursor {
+                        values: vec![cursor_val.clone()],
+                        before,
+                    };
+                    assert_eq!(
+                        name_query.doc_on_left_of_cursor(doc, &cursor),
+                        reference_left_of_cursor(&name_query, doc, &cursor),
+                        "single-field cursor mismatch for dir={dir:?} before={before} doc={} \
+                         val={cursor_val:?}",
+                        doc.name
+                    );
+
+                    let compound_cursor = Cursor {
+                        values: vec![Value::integer(10), cursor_val.clone()],
+                        before,
+                    };
+                    assert_eq!(
+                        compound_query.doc_on_left_of_cursor(doc, &compound_cursor),
+                        reference_left_of_cursor(&compound_query, doc, &compound_cursor),
+                        "compound cursor mismatch for dir={dir:?} before={before} doc={} \
+                         val={cursor_val:?}",
+                        doc.name
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
