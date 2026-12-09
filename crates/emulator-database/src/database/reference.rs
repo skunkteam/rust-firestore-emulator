@@ -356,6 +356,67 @@ impl Ref {
             }
         }
     }
+
+    /// Invokes `f` with the exact `FirestoreDatabase::collections` key
+    /// (`CollectionRef.collection_id`) for a child collection `collection_id` under `self`.
+    ///
+    /// This is the lockstep inverse of [`CollectionRef::strip_prefix`] for collections sharing
+    /// `self.root()` (constructing `CollectionRef::new(self.root().clone(), key)` yields
+    /// `col.strip_prefix(self) == Some(collection_id)`, and conversely any `col` with
+    /// `col.strip_prefix(self) == Some(rem)` has `col.collection_id == key` for `rem`):
+    /// - `Ref::Root(_)` probes `collection_id` directly (zero copy, zero allocation).
+    /// - `Ref::Document(doc)` joins
+    ///   `"{doc.collection_ref.collection_id}/{doc.document_id}/{collection_id}"`.
+    /// - `Ref::Collection(col)` joins `"{col.collection_id}/{collection_id}"` for exact parity with
+    ///   [`CollectionRef::strip_collection_prefix`].
+    pub(crate) fn with_child_collection_id<R>(
+        &self,
+        collection_id: &str,
+        f: impl FnOnce(&str) -> R,
+    ) -> R {
+        match self {
+            Ref::Root(_) => f(collection_id),
+            Ref::Document(doc) => with_joined_collection_key(
+                &[
+                    doc.collection_ref.collection_id.as_str(),
+                    doc.document_id.as_str(),
+                    collection_id,
+                ],
+                f,
+            ),
+            Ref::Collection(col) => {
+                with_joined_collection_key(&[col.collection_id.as_str(), collection_id], f)
+            }
+        }
+    }
+}
+
+/// Joins path segments with `'/'` and passes the resulting `&str` to `f`, using a 256-byte stack
+/// buffer for typical paths and falling back to a heap `String` only when the joined path exceeds
+/// 256 bytes.
+fn with_joined_collection_key<R>(segments: &[&str], f: impl FnOnce(&str) -> R) -> R {
+    const STACK_BUF_LEN: usize = 256;
+    let total_len =
+        segments.iter().map(|s| s.len()).sum::<usize>() + segments.len().saturating_sub(1);
+    if total_len <= STACK_BUF_LEN {
+        let mut buf = [0u8; STACK_BUF_LEN];
+        let mut pos = 0;
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx > 0 {
+                buf[pos] = b'/';
+                pos += 1;
+            }
+            let end = pos + seg.len();
+            buf[pos..end].copy_from_slice(seg.as_bytes());
+            pos = end;
+        }
+        let path = std::str::from_utf8(&buf[..pos])
+            .expect("joining valid UTF-8 &str segments with '/' always produces valid UTF-8");
+        f(path)
+    } else {
+        let path = segments.join("/");
+        f(&path)
+    }
 }
 
 impl Display for Ref {
@@ -553,6 +614,8 @@ impl CollectionRef {
     /// # }
     /// ```
     pub fn strip_prefix(&self, r: &Ref) -> Option<&str> {
+        // Lockstep inverse of `Ref::with_child_collection_id`; keep prefix encoding changes in
+        // sync across both methods.
         match r {
             Ref::Root(root) => self.strip_root_prefix(root),
             Ref::Collection(col) => self.strip_collection_prefix(col),
@@ -824,6 +887,117 @@ mod tests {
                 _
             )))
         );
+    }
+
+    #[gtest]
+    fn with_child_collection_id_roundtrips_with_strip_prefix() {
+        let root = RootRef::new("p", "(default)");
+        let foreign_root = RootRef::new("other", "(default)");
+
+        let doc_255 = "d".repeat(255 - "long/".len() - "/sub".len());
+        let doc_256 = "e".repeat(256 - "long/".len() - "/sub".len());
+        let doc_257 = "f".repeat(257 - "long/".len() - "/sub".len());
+        let utf8_256_pad = "あ".repeat(80); // 240 bytes
+        let utf8_col_256 = format!("üser/{utf8_256_pad}aa/örders"); // 5 + 1 + 242 + 1 + 7 = 256 bytes
+        let utf8_col_257 = format!("üser/{utf8_256_pad}aaa/örders"); // 257 bytes
+
+        let cases: Vec<(Ref, &str, String)> = vec![
+            (Ref::Root(root.clone()), "orders", "orders".to_string()),
+            (Ref::Root(root.clone()), "", String::new()),
+            (
+                Ref::Root(root.clone()),
+                "üser/日本語/örders",
+                "üser/日本語/örders".to_string(),
+            ),
+            (
+                Ref::Document(DocumentRef::new(
+                    CollectionRef::new(root.clone(), "users"),
+                    "u1",
+                )),
+                "orders",
+                "users/u1/orders".to_string(),
+            ),
+            (
+                Ref::Document(DocumentRef::new(
+                    CollectionRef::new(root.clone(), "users"),
+                    "u1",
+                )),
+                "",
+                "users/u1/".to_string(),
+            ),
+            (
+                Ref::Document(DocumentRef::new(
+                    CollectionRef::new(root.clone(), "long"),
+                    doc_255.as_str(),
+                )),
+                "sub",
+                format!("long/{doc_255}/sub"),
+            ),
+            (
+                Ref::Document(DocumentRef::new(
+                    CollectionRef::new(root.clone(), "long"),
+                    doc_256.as_str(),
+                )),
+                "sub",
+                format!("long/{doc_256}/sub"),
+            ),
+            (
+                Ref::Document(DocumentRef::new(
+                    CollectionRef::new(root.clone(), "long"),
+                    doc_257.as_str(),
+                )),
+                "sub",
+                format!("long/{doc_257}/sub"),
+            ),
+            (
+                Ref::Document(DocumentRef::new(
+                    CollectionRef::new(root.clone(), "üser"),
+                    format!("{utf8_256_pad}aa"),
+                )),
+                "örders",
+                utf8_col_256,
+            ),
+            (
+                Ref::Document(DocumentRef::new(
+                    CollectionRef::new(root.clone(), "üser"),
+                    format!("{utf8_256_pad}aaa"),
+                )),
+                "örders",
+                utf8_col_257,
+            ),
+            (
+                Ref::Collection(CollectionRef::new(root.clone(), "users")),
+                "u1/orders",
+                "users/u1/orders".to_string(),
+            ),
+            (
+                Ref::Collection(CollectionRef::new(root.clone(), format!("long/{doc_256}"))),
+                "sub",
+                format!("long/{doc_256}/sub"),
+            ),
+            (
+                Ref::Collection(CollectionRef::new(root.clone(), format!("long/{doc_257}"))),
+                "sub",
+                format!("long/{doc_257}/sub"),
+            ),
+        ];
+
+        assert_eq!(cases[5].2.len(), 255);
+        assert_eq!(cases[6].2.len(), 256);
+        assert_eq!(cases[7].2.len(), 257);
+        assert_eq!(cases[8].2.len(), 256);
+        assert_eq!(cases[9].2.len(), 257);
+
+        for (parent, child_id, expected_key) in &cases {
+            let built_key = parent.with_child_collection_id(child_id, str::to_owned);
+            assert_eq!(&built_key, expected_key);
+
+            let child_col = CollectionRef::new(root.clone(), built_key.as_str());
+            assert_eq!(child_col.strip_prefix(parent), Some(*child_id));
+
+            let foreign_col = CollectionRef::new(foreign_root.clone(), built_key.as_str());
+            assert_eq!(foreign_col.strip_prefix(parent), None);
+        }
     }
 
     #[gtest]
@@ -1499,6 +1673,31 @@ mod tests {
                         prop_assert!(full.parse::<RootRef>().is_err());
                         prop_assert!(full.parse::<CollectionRef>().is_err());
                     }
+                }
+            }
+
+            #[test]
+            fn proptest_with_child_collection_id_strip_prefix_bijection(
+                parent in prop_oneof![
+                    arb_root().prop_map(Ref::Root),
+                    arb_synthetic_col().prop_map(Ref::Collection),
+                    arb_synthetic_doc().prop_map(Ref::Document),
+                ],
+                child_id in prop_oneof![
+                    select(SYNTHETIC_SEG_VOCAB).prop_map(str::to_owned),
+                    Just("üser/日本語/örders".to_string()),
+                    (0usize..=270).prop_map(|len| "a".repeat(len)),
+                ],
+                candidate_segs in prop::collection::vec(select(SYNTHETIC_SEG_VOCAB), 1..=5),
+            ) {
+                let built_key = parent.with_child_collection_id(&child_id, str::to_owned);
+                let col = CollectionRef::new(parent.root().clone(), built_key.as_str());
+                prop_assert_eq!(col.strip_prefix(&parent), Some(child_id.as_str()));
+
+                let candidate = CollectionRef::new(parent.root().clone(), candidate_segs.join("/"));
+                if let Some(rem) = candidate.strip_prefix(&parent) {
+                    let rebuilt = parent.with_child_collection_id(rem, str::to_owned);
+                    prop_assert_eq!(rebuilt.as_str(), candidate.collection_id.as_str());
                 }
             }
 

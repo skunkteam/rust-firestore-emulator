@@ -2357,3 +2357,359 @@ async fn standard_find_nearest_handles_non_finite_zero_norm_and_arc_sharing() ->
 
     Ok(())
 }
+
+async fn seed_collection_doc(db: &Arc<FirestoreDatabase>, col: &str, val: Value) -> Result<()> {
+    let doc_ref: crate::database::DocumentRef = format!("{}/{col}/document-1", db.name).parse()?;
+    db.update_doc(
+        &doc_ref,
+        std::collections::HashMap::from([("v".to_string(), val)]),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn assert_applicable_collections_parity(
+    db: &FirestoreDatabase,
+    template: &Query,
+) -> Vec<String> {
+    let mut fast_q = template.clone();
+    let mut ref_q = template.clone();
+    let fast = fast_q.applicable_collections(db).await;
+    let expected = db
+        .collections
+        .filter_values_cloned(|col| ref_q.includes_collection(&col.name))
+        .await;
+
+    let sorted_ids = |cols: &[Arc<crate::database::collection::Collection>]| {
+        cols.iter()
+            .map(|c| c.name.collection_id.as_str().to_string())
+            .sorted()
+            .collect_vec()
+    };
+    let fast_ids = sorted_ids(&fast);
+    assert_eq!(
+        fast_ids.iter().dedup().count(),
+        fast_ids.len(),
+        "duplicate collections returned for {template:?}"
+    );
+    assert_eq!(
+        fast_ids,
+        sorted_ids(&expected),
+        "parity mismatch for {template:?}"
+    );
+    fast_ids
+}
+
+fn sel(id: impl Into<String>, all_descendants: bool) -> CollectionSelector {
+    CollectionSelector {
+        collection_id: id.into(),
+        all_descendants,
+    }
+}
+
+#[gtest]
+#[tokio::test]
+async fn applicable_collections_parity_and_edge_cases() -> Result<()> {
+    use std::collections::HashMap;
+
+    use crate::{
+        config::{DatabaseEdition, DatabaseSettings},
+        database::{DocumentRef, collection::Collection},
+        reference::Ref,
+    };
+
+    let db = fresh_database()?;
+    for i in 0..30 {
+        seed_collection_doc(&db, &format!("extra-{i:02}"), Value::integer(i)).await?;
+    }
+    for i in 0..10 {
+        seed_collection_doc(&db, &format!("users/u1/sub-{i:02}"), Value::integer(i)).await?;
+    }
+    let long_docs = [255usize, 256, 257].map(|len| "d".repeat(len - "long/".len() - "/sub".len()));
+    let long_cols = long_docs.each_ref().map(|d| format!("long/{d}/sub"));
+    assert_eq!(long_cols.each_ref().map(String::len), [255, 256, 257]);
+    let named = [
+        "alpha",
+        "beta",
+        "orders",
+        "users/u1/orders",
+        "users/u2/orders",
+        "users/u12/orders",
+        "users/u1/orders2",
+        "users/u1/orders/o1/items",
+        "users/u1/sub/d1/orders",
+        "orgs/acme/users/u1/orders",
+        long_cols[0].as_str(),
+        long_cols[1].as_str(),
+        long_cols[2].as_str(),
+        "üser/日本語/örders",
+    ];
+    for col in named {
+        seed_collection_doc(&db, col, Value::string(col)).await?;
+    }
+    let total_collections = db.get_all_collections().await.len();
+    assert_eq!(total_collections, 40 + named.len());
+    let long_257_col = &long_cols[2];
+    let long_missing = "m".repeat(270);
+    let exact = |ids: &[&str]| ids.iter().map(|&id| sel(id, false)).collect_vec();
+
+    let root: Ref = db.name.clone().into();
+    let u1: Ref = format!("{}/users/u1", db.name).parse()?;
+    let org_u1: Ref = format!("{}/orgs/acme/users/u1", db.name).parse()?;
+    let long_refs = long_docs
+        .each_ref()
+        .map(|d| format!("{}/long/{d}", db.name).parse::<Ref>().unwrap());
+    let utf8_ref: Ref = format!("{}/üser/日本語", db.name).parse()?;
+    let foreign_root: RootRef = "projects/foreign/databases/(default)".parse()?;
+    let foreign_doc: DocumentRef = format!("{foreign_root}/users/u1").parse()?;
+
+    let hash_sub_13 = (0..13)
+        .map(|i| match i {
+            0..=8 => sel(format!("sub-{i:02}"), false),
+            9 => sel("sub-00", false),
+            10 => sel("missing-sub-1", false),
+            11 => sel("sub-01", false),
+            _ => sel("missing-sub-2", false),
+        })
+        .collect_vec();
+    let all_miss_12 = (0..12)
+        .map(|i| sel(format!("all-missing-{}", i % 5), false))
+        .collect_vec();
+
+    let table: Vec<(Ref, Vec<CollectionSelector>, Option<usize>)> = vec![
+        // Single top-level, missing, sibling/prefix-collision, and nested subcollections.
+        (root.clone(), exact(&["alpha"]), Some(1)),
+        (root.clone(), exact(&["does-not-exist"]), Some(0)),
+        (u1.clone(), exact(&["orders"]), Some(1)),
+        (u1.clone(), exact(&["missing-sub"]), Some(0)),
+        (org_u1, exact(&["orders"]), Some(1)),
+        // Stack/heap path-length boundaries (255, 256, 257 B) and multi-byte UTF-8.
+        (long_refs[0].clone(), exact(&["sub"]), Some(1)),
+        (long_refs[1].clone(), exact(&["sub"]), Some(1)),
+        (long_refs[2].clone(), exact(&["sub"]), Some(1)),
+        (utf8_ref, exact(&["örders"]), Some(1)),
+        // Empty collection_id, nested paths, and all_descendants (standalone & mixed).
+        (root.clone(), exact(&[""]), Some(0)),
+        (u1.clone(), exact(&[""]), Some(0)),
+        (root.clone(), vec![sel("", true)], None),
+        (u1.clone(), vec![sel("", true)], None),
+        (root.clone(), exact(&["users/u1/orders"]), Some(1)),
+        (u1.clone(), exact(&["sub/d1/orders"]), Some(1)),
+        (root.clone(), vec![sel("orders", true)], Some(6)),
+        (
+            root.clone(),
+            vec![sel("alpha", false), sel("orders", true)],
+            None,
+        ),
+        (
+            u1.clone(),
+            vec![sel("orders2", false), sel("orders", true)],
+            None,
+        ),
+        // Foreign roots & document parents.
+        (foreign_root.clone().into(), exact(&["alpha"]), Some(0)),
+        (foreign_root.into(), vec![sel("orders", true)], Some(0)),
+        (foreign_doc.into(), exact(&["orders"]), Some(0)),
+        // `<= 8` linear hit-only dedup (duplicates & misses, root & doc parents).
+        (
+            root.clone(),
+            exact(&[
+                "alpha", "beta", "alpha", "miss-a", "orders", "beta", "miss-b", "extra-00",
+            ]),
+            Some(4),
+        ),
+        (
+            u1.clone(),
+            exact(&[
+                "sub-00", "sub-01", "sub-00", "miss", "sub-02", "sub-01", "sub-03", "sub-02",
+            ]),
+            Some(4),
+        ),
+        // `> 8` hit-only HashSet dedup: boundary 9, 12 mixed with >256 B key, subcol, all-miss.
+        (
+            root.clone(),
+            exact(&[
+                "extra-00", "extra-01", "extra-02", "extra-00", "miss-1", "extra-03", "extra-04",
+                "extra-01", "extra-05",
+            ]),
+            Some(6),
+        ),
+        (
+            root.clone(),
+            exact(&[
+                "alpha",
+                "beta",
+                "alpha",
+                long_257_col,
+                long_257_col,
+                &long_missing,
+                "extra-00",
+                "extra-01",
+                "extra-00",
+                "miss",
+                "orders",
+                "beta",
+            ]),
+            Some(6),
+        ),
+        (u1, hash_sub_13, Some(9)),
+        (root.clone(), all_miss_12, Some(0)),
+    ];
+
+    for (parent, from, expected_len) in table {
+        let mut query = QueryBuilder::from(parent, from).build()?;
+        let matched = assert_applicable_collections_parity(&db, &query).await;
+        if let Some(len) = expected_len {
+            assert_eq!(matched.len(), len);
+        }
+        assert_eq!(query.once(&db).await?.1.len(), matched.len());
+    }
+    assert_eq!(db.get_all_collections().await.len(), total_collections);
+
+    // Post-validation edge cases: empty `from` and defensive `Ref::Collection` parent.
+    let mut empty_from = QueryBuilder::from(root.clone(), exact(&["alpha"])).build()?;
+    empty_from.from.clear();
+    assert!(
+        assert_applicable_collections_parity(&db, &empty_from)
+            .await
+            .is_empty()
+    );
+
+    for (id, all_desc) in [("u1/orders", false), ("orders", true)] {
+        let mut col_parent = QueryBuilder::from(root.clone(), vec![sel(id, all_desc)]).build()?;
+        col_parent.parent = Ref::Collection(CollectionRef::new(db.name.clone(), "users"));
+        assert_applicable_collections_parity(&db, &col_parent).await;
+    }
+
+    // Synthetic empty-`collection_id` and trailing-slash keys.
+    let project = Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
+    let synth_root: RootRef = "projects/p/databases/synth".parse()?;
+    let synth_cols: HashMap<Box<str>, Arc<Collection>> = ["", "users/u1/"]
+        .into_iter()
+        .map(|k| {
+            (
+                Box::from(k),
+                Arc::new(Collection::new(CollectionRef::new(synth_root.clone(), k))),
+            )
+        })
+        .collect();
+    let synth_db = FirestoreDatabase::new_with_config_and_collections(
+        project,
+        synth_root.clone(),
+        DatabaseSettings::for_edition(DatabaseEdition::Standard),
+        synth_cols,
+    );
+    for parent in [
+        Ref::from(synth_root.clone()),
+        format!("{synth_root}/users/u1").parse()?,
+    ] {
+        let q = QueryBuilder::from(parent, exact(&[""])).build()?;
+        assert_applicable_collections_parity(&synth_db, &q).await;
+    }
+
+    // Empty DB with many selectors (duplicates + >256 B key) short-circuits without creating cols.
+    let empty_db = fresh_database()?;
+    let many_missing = (0..20)
+        .map(|i| {
+            sel(
+                if i == 19 {
+                    long_missing.clone()
+                } else {
+                    format!("miss-{}", i % 7)
+                },
+                false,
+            )
+        })
+        .collect_vec();
+    for parent in [
+        Ref::from(empty_db.name.clone()),
+        format!("{}/users/u1", empty_db.name).parse()?,
+    ] {
+        let q = QueryBuilder::from(parent, many_missing.clone()).build()?;
+        assert!(
+            assert_applicable_collections_parity(&empty_db, &q)
+                .await
+                .is_empty()
+        );
+    }
+    assert!(empty_db.get_all_collections().await.is_empty());
+
+    // `|from| > |collections|` parity for both `|collections| <= 8` (3 cols, linear hit-dedup)
+    // and `|collections| > 8` (10 cols, hit-only HashSet dedup) with 25 selectors.
+    let make_25 = |hits: &[&str]| {
+        (0..25)
+            .map(|i| {
+                let id = if i < hits.len() * 2 {
+                    hits[i % hits.len()].to_string()
+                } else {
+                    format!("miss-{}", i % 9)
+                };
+                sel(id, false)
+            })
+            .collect_vec()
+    };
+    let small_db = fresh_database()?;
+    for col in ["alpha", "users/u1/orders", "users/u1/items"] {
+        seed_collection_doc(&small_db, col, Value::string(col)).await?;
+    }
+    for (parent, from, expected) in [
+        (
+            Ref::from(small_db.name.clone()),
+            make_25(&["alpha"]),
+            vec!["alpha"],
+        ),
+        (
+            format!("{}/users/u1", small_db.name).parse()?,
+            make_25(&["orders", "items"]),
+            vec!["users/u1/items", "users/u1/orders"],
+        ),
+    ] {
+        let mut q = QueryBuilder::from(parent, from).build()?;
+        assert_eq!(
+            assert_applicable_collections_parity(&small_db, &q).await,
+            expected
+        );
+        assert_eq!(q.once(&small_db).await?.1.len(), expected.len());
+    }
+
+    let med_db = fresh_database()?;
+    for i in 0..10 {
+        seed_collection_doc(&med_db, &format!("col-{i:02}"), Value::integer(i)).await?;
+    }
+    let mut med_q = QueryBuilder::from(
+        med_db.name.clone().into(),
+        make_25(&["col-00", "col-01", "col-02", "col-03", "col-04", "col-05"]),
+    )
+    .build()?;
+    assert_eq!(
+        assert_applicable_collections_parity(&med_db, &med_q)
+            .await
+            .len(),
+        6
+    );
+    assert_eq!(med_q.once(&med_db).await?.1.len(), 6);
+
+    // Focused white-box regression check: direct lookups (both single-selector on a large DB and
+    // `|from| > |collections|` with 25 selectors on a 3-collection DB) leave `collection_cache`
+    // empty, and `once()` lazily caches only the matched collection.
+    for (target_db, mut q) in [
+        (
+            &db,
+            QueryBuilder::from_collection(CollectionRef::new(db.name.clone(), "alpha")).build()?,
+        ),
+        (
+            &small_db,
+            QueryBuilder::from(small_db.name.clone().into(), make_25(&["alpha"])).build()?,
+        ),
+    ] {
+        assert_eq!(q.applicable_collections(target_db).await.len(), 1);
+        assert!(q.collection_cache.is_empty());
+        assert_eq!(q.once(target_db).await?.1.len(), 1);
+        assert_eq!(q.collection_cache.len(), 1);
+    }
+
+    Ok(())
+}

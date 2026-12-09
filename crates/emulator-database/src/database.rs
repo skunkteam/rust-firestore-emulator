@@ -12,7 +12,6 @@ use googleapis::google::{
     protobuf::Timestamp,
 };
 use prost::Message as _;
-use string_cache::DefaultAtom;
 use tokio::sync::{
     Mutex,
     broadcast::{self, Receiver},
@@ -114,10 +113,14 @@ pub struct FirestoreDatabase {
     pub name: RootRef,
     settings: AtomicU8,
     cleared: AtomicBool,
-    /// Collection map wrapped in [`SyncWriteMap`] so production callers cannot hold lock guards
-    /// across `.await` points, keeping [`Self::snapshot_collections_blocking`] deadlock-free from
-    /// `spawn_blocking` usage summary scans.
-    collections: SyncWriteMap<DefaultAtom, Arc<Collection>>,
+    /// Collection map keyed by `col.name.collection_id` (as `Box<str>` so read paths can probe
+    /// `&str` directly without `DefaultAtom` interning) for collections with
+    /// `col.name.root_ref == self.name`.
+    ///
+    /// Wrapped in [`SyncWriteMap`] so production callers cannot hold lock guards across `.await`
+    /// points, keeping [`Self::snapshot_collections_blocking`] deadlock-free from `spawn_blocking`
+    /// usage summary scans.
+    collections: SyncWriteMap<Box<str>, Arc<Collection>>,
     pub(crate) locks: Arc<LockManager>,
     transactions: RunningTransactions,
     optimistic_commit_lock: Mutex<()>,
@@ -143,13 +146,11 @@ impl FirestoreDatabase {
         project: &'static FirestoreProject,
         name: RootRef,
         settings: DatabaseSettings,
-        collections: HashMap<DefaultAtom, Arc<Collection>>,
+        collections: HashMap<Box<str>, Arc<Collection>>,
     ) -> Arc<Self> {
-        debug_assert!(
-            collections
-                .iter()
-                .all(|(id, col)| *id == col.name.collection_id && col.name.root_ref == name)
-        );
+        debug_assert!(collections.iter().all(|(id, col)| {
+            id.as_ref() == col.name.collection_id.as_str() && col.name.root_ref == name
+        }));
         let locks = Arc::new(LockManager::with_broadcaster_and_telemetry(
             name.clone(),
             project.timeouts,
@@ -254,7 +255,7 @@ impl FirestoreDatabase {
     async fn get_collection(&self, collection_name: &CollectionRef) -> Arc<Collection> {
         debug_assert_eq!(self.name, collection_name.root_ref);
         self.collections
-            .get_or_insert_cloned(&collection_name.collection_id, || {
+            .get_or_insert_cloned_with(collection_name.collection_id.as_str(), Box::from, || {
                 Arc::new(Collection::new(collection_name.clone()))
             })
             .await
@@ -277,7 +278,7 @@ impl FirestoreDatabase {
         self.ensure_owns_doc(name)?;
         let col = self
             .collections
-            .get_cloned(&name.collection_ref.collection_id)
+            .get_cloned(name.collection_ref.collection_id.as_str())
             .await;
         match col {
             Some(col) => Ok(col.peek_doc(name).await),
@@ -2847,7 +2848,10 @@ mod tests {
             project,
             root.clone(),
             custom_settings,
-            HashMap::from([(sub_col_ref.collection_id.clone(), Arc::clone(&sub_col))]),
+            HashMap::from([(
+                sub_col_ref.collection_id.as_str().into(),
+                Arc::clone(&sub_col),
+            )]),
         );
 
         assert_eq!(db.settings(), custom_settings);

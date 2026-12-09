@@ -1202,9 +1202,90 @@ impl Query {
     }
 
     /// Find all collections that are selected in the FROM clause of the query.
+    ///
+    /// # Direct-lookup invariants
+    ///
+    /// - `FirestoreDatabase::collections` is keyed strictly by `col.name.collection_id` (as
+    ///   `Box<str>`) for collections with `col.name.root_ref == db.name` (asserted in
+    ///   `FirestoreDatabase::new_with_config_and_collections` and
+    ///   `FirestoreDatabase::get_collection`). Checking `self.parent.root() != &db.name` upfront
+    ///   therefore matches the root check in [`Self::includes_collection`].
+    /// - When any selector has `all_descendants == true`, matching requires arbitrary-depth suffix
+    ///   checks across `collection_id`, so we fall back to scanning all collections via
+    ///   [`Self::includes_collection`].
+    /// - When no selector sets `all_descendants`, each selector targets one exact key computed by
+    ///   [`Ref::with_child_collection_id`] (the lockstep inverse of [`CollectionRef::strip_prefix`]
+    ///   / [`Self::includes_collection`]). Under a single read lock: empty maps return immediately;
+    ///   otherwise every selector runs a direct `O(1)` `&str` probe (`map.get(key)`) with zero
+    ///   `DefaultAtom` interning, giving strict `O(|from|)` time regardless of `|collections|` or
+    ///   `|from| > |collections|`.
+    /// - Deduplication runs only on matched hits (avoiding premature `Arc::clone` and double
+    ///   hashing on misses) and is required for correctness so duplicate selectors cannot return
+    ///   the same `Arc<Collection>` twice and duplicate query results. When `|from| <= 8 ||
+    ///   |collections| <= 8`, matched hits deduplicate linearly via `Arc::ptr_eq` with zero
+    ///   `HashSet` allocation; otherwise matched hits deduplicate via a hit-only `HashSet<&str>`
+    ///   (`Ref::with_child_collection_id` is injective on `collection_id` for fixed `self.parent`),
+    ///   lazily reserved up to `min(|from|, |collections|, 64)` so 0-hit queries allocate nothing
+    ///   and memory stays `O(matches) <= O(min(|from|, |collections|))`.
+    /// - All non-`all_descendants` direct-lookup paths uniformly leave `self.collection_cache`
+    ///   untouched; matched collections are cached lazily if/when [`Self::matches_prefilters`]
+    ///   inspects their documents, avoiding polluting `collection_cache` with unrelated
+    ///   collections.
     async fn applicable_collections(&mut self, db: &FirestoreDatabase) -> Vec<Arc<Collection>> {
+        if self.from.is_empty() || self.parent.root() != &db.name {
+            return Vec::new();
+        }
+        if self.from.iter().any(|selector| selector.all_descendants) {
+            return db
+                .collections
+                .filter_values_cloned(|col| self.includes_collection(&col.name))
+                .await;
+        }
         db.collections
-            .filter_values_cloned(|col| self.includes_collection(&col.name))
+            .read_with(|map| {
+                if map.is_empty() {
+                    return Vec::new();
+                }
+                if let [selector] = self.from.as_slice() {
+                    return self
+                        .parent
+                        .with_child_collection_id(&selector.collection_id, |key| {
+                            map.get(key).cloned().into_iter().collect()
+                        });
+                }
+
+                const SMALL_FROM_LINEAR_DEDUP_LIMIT: usize = 8;
+                let mut out = Vec::new();
+                if self.from.len() <= SMALL_FROM_LINEAR_DEDUP_LIMIT
+                    || map.len() <= SMALL_FROM_LINEAR_DEDUP_LIMIT
+                {
+                    for selector in &self.from {
+                        if let Some(col) = self
+                            .parent
+                            .with_child_collection_id(&selector.collection_id, |key| map.get(key))
+                            && !out.iter().any(|existing| Arc::ptr_eq(existing, col))
+                        {
+                            out.push(Arc::clone(col));
+                        }
+                    }
+                    return out;
+                }
+
+                let mut seen = HashSet::new();
+                for selector in &self.from {
+                    let id = selector.collection_id.as_str();
+                    if let Some(col) = self.parent.with_child_collection_id(id, |key| map.get(key))
+                    {
+                        if seen.is_empty() {
+                            seen.reserve(self.from.len().min(map.len()).min(64));
+                        }
+                        if seen.insert(id) {
+                            out.push(Arc::clone(col));
+                        }
+                    }
+                }
+                out
+            })
             .await
     }
 
