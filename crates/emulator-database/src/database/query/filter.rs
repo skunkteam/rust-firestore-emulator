@@ -408,19 +408,21 @@ pub struct UnaryFilter {
 impl UnaryFilter {
     fn eval(&self, version: &StoredDocumentVersion, is_enterprise: bool) -> bool {
         use UnaryOperator::*;
-        if self.field.is_document_name() {
-            // `__name__` is always a present `ReferenceValue` (never `NaN` or `NULL`) in both
-            // Standard and Enterprise editions.
-            return match self.op {
-                IsNan | IsNull => false,
-                IsNotNan | IsNotNull => true,
-            };
-        }
-        let Some(value) = self.field.get_value(version) else {
+        let path = match &self.field {
+            FieldReference::DocumentName => {
+                // `__name__` is always a present `ReferenceValue` (never `NaN` or `NULL`) in both
+                // Standard and Enterprise editions.
+                return match self.op {
+                    IsNan | IsNull => false,
+                    IsNotNan | IsNotNull => true,
+                };
+            }
+            FieldReference::FieldPath(path) => path,
+        };
+        let Some(value) = path.get_value(&version.fields) else {
             // If the field is missing, it only evaluates to true for `!=` in Enterprise Edition
             return is_enterprise && matches!(self.op, IsNotNan | IsNotNull);
         };
-        let value = value.as_ref();
         match self.op {
             IsNan => value.is_nan(),
             IsNull => value.is_null(),

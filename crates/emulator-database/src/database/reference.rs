@@ -663,8 +663,12 @@ impl CollectionRef {
     /// segment-wise reference ordering (including `REFERENCE_NAME_MIN_ID` sentinel normalization)
     /// without allocating a `String`.
     ///
-    /// `document_id` is compared as a single path segment and must not contain `'/'`.
+    /// `project_id`, `database_id`, and `document_id` are compared as single path segments and
+    /// must not contain `'/'`.
     pub(crate) fn cmp_doc_reference_path(&self, document_id: &str, other: &str) -> cmp::Ordering {
+        debug_assert!(!self.root_ref.project_id.contains('/'));
+        debug_assert!(!self.root_ref.database_id.contains('/'));
+        debug_assert!(!document_id.contains('/'));
         let segments = [
             "projects",
             self.root_ref.project_id.as_str(),

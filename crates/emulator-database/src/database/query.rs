@@ -1354,20 +1354,19 @@ impl Query {
             .and_then(|spec| spec.distance_result_field.as_ref())
     }
 
-    /// Returns the candidate field value for `SUM`/`AVG` aggregations, substituting the computed
+    /// Returns the numeric field value for `SUM`/`AVG` aggregations, substituting the computed
     /// `findNearest` distance when `field_ref` targets `distance_result_field`.
     ///
-    /// Short-circuits [`FieldReference::DocumentName`] to `None` to avoid allocating a
-    /// `ReferenceValue` (which is never numeric); non-numeric `FieldPath` values still return
-    /// `Some(Cow::Borrowed(_))` and rely on callers in `aggregation.rs` to filter with
-    /// `Value::is_number()`.
+    /// Returns `None` for [`FieldReference::DocumentName`], missing or shadowed fields, and
+    /// non-numeric [`FieldPath`] values.
     pub(crate) fn effective_numeric_field_value<'a>(
         &self,
         item: &'a QueryMatch,
         field_ref: &FieldReference,
     ) -> Option<Cow<'a, Value>> {
-        let FieldReference::FieldPath(fp) = field_ref else {
-            return None;
+        let fp = match field_ref {
+            FieldReference::DocumentName => return None,
+            FieldReference::FieldPath(fp) => fp,
         };
         if let (Some(dist_path), Some(dist)) =
             (self.distance_result_field(), item.computed_distance)
@@ -1379,7 +1378,9 @@ impl Query {
                 return None;
             }
         }
-        fp.get_value(&item.version.fields).map(Cow::Borrowed)
+        fp.get_value(&item.version.fields)
+            .filter(|v| v.is_number())
+            .map(Cow::Borrowed)
     }
 
     fn order_by_cmp(

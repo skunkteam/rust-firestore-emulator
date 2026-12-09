@@ -2421,14 +2421,124 @@ fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<
     assert!(std_name_desc.matches_prefilters(&empty_doc));
     assert!(ent_name_asc.matches_prefilters(&empty_doc));
 
-    // `effective_numeric_field_value` returns `None` for `__name__`.
+    // `effective_numeric_field_value` enforces a strict numeric-only contract across
+    // `DocumentName`, non-numeric/missing `FieldPath`s, numeric `FieldPath`s, and
+    // `findNearest` `distance_result_field` substitution/shadowing.
+    let typed_doc = Arc::new(StoredDocumentVersion {
+        name: DocumentRef::new(col.clone(), "typed"),
+        create_time: Default::default(),
+        update_time: Default::default(),
+        fields: HashMap::from([
+            ("int_val".to_string(), Value::integer(10)),
+            ("dbl_val".to_string(), Value::double(2.5)),
+            ("nan_val".to_string(), Value::double(f64::NAN)),
+            ("str_val".to_string(), Value::string("42")),
+            ("null_val".to_string(), Value::null()),
+            ("bool_val".to_string(), Value::boolean(true)),
+            (
+                "map_val".to_string(),
+                Value::map(HashMap::from([("nested".to_string(), Value::integer(7))])),
+            ),
+            ("dist".to_string(), Value::string("shadowed-by-distance")),
+        ]),
+    });
     let qm = QueryMatch {
-        version: Arc::new(scored_int),
+        version: Arc::clone(&typed_doc),
         computed_distance: Some(0.5),
     };
     assert_eq!(
         ent_name_asc.effective_numeric_field_value(&qm, &FieldReference::DocumentName),
         None
+    );
+    for non_numeric in ["str_val", "null_val", "bool_val", "map_val", "missing"] {
+        let field: FieldReference = non_numeric.parse()?;
+        assert_eq!(
+            ent_name_asc.effective_numeric_field_value(&qm, &field),
+            None,
+            "expected None for non-numeric/missing field `{non_numeric}`"
+        );
+    }
+    assert_eq!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"int_val".parse()?)
+            .as_deref(),
+        Some(&Value::integer(10))
+    );
+    assert_eq!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"dbl_val".parse()?)
+            .as_deref(),
+        Some(&Value::double(2.5))
+    );
+    assert!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"nan_val".parse()?)
+            .is_some_and(|v| v.is_number() && v.is_nan())
+    );
+    assert_eq!(
+        ent_name_asc
+            .effective_numeric_field_value(&qm, &"map_val.nested".parse()?)
+            .as_deref(),
+        Some(&Value::integer(7))
+    );
+
+    let dist_query = QueryBuilder::from_collection(col.clone())
+        .find_nearest(
+            FindNearest::new(
+                "emb".parse()?,
+                vec![1.0, 0.0],
+                DistanceMeasure::Euclidean,
+                5,
+            )
+            .distance_result_field("dist".parse()?),
+        )
+        .build()?;
+    assert_eq!(
+        dist_query
+            .effective_numeric_field_value(&qm, &"dist".parse()?)
+            .as_deref(),
+        Some(&Value::double(0.5))
+    );
+    let qm_nan_dist = QueryMatch {
+        version: Arc::clone(&typed_doc),
+        computed_distance: Some(f64::NAN),
+    };
+    assert!(
+        dist_query
+            .effective_numeric_field_value(&qm_nan_dist, &"dist".parse()?)
+            .is_some_and(|v| v.is_number() && v.is_nan())
+    );
+
+    let nested_dist_query = QueryBuilder::from_collection(col.clone())
+        .find_nearest(
+            FindNearest::new(
+                "emb".parse()?,
+                vec![1.0, 0.0],
+                DistanceMeasure::Euclidean,
+                5,
+            )
+            .distance_result_field("map_val.dist".parse()?),
+        )
+        .build()?;
+    assert_eq!(
+        nested_dist_query
+            .effective_numeric_field_value(&qm, &"map_val.dist".parse()?)
+            .as_deref(),
+        Some(&Value::double(0.5))
+    );
+    assert_eq!(
+        nested_dist_query.effective_numeric_field_value(&qm, &"map_val".parse()?),
+        None
+    );
+    assert_eq!(
+        nested_dist_query.effective_numeric_field_value(&qm, &"map_val.dist.sub".parse()?),
+        None
+    );
+    assert_eq!(
+        nested_dist_query
+            .effective_numeric_field_value(&qm, &"map_val.nested".parse()?)
+            .as_deref(),
+        Some(&Value::integer(7))
     );
 
     // Build tricky document names (punctuation, differing lengths, subcollections, Unicode)
