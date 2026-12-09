@@ -156,17 +156,22 @@ impl MapValue {
         }
     }
 
+    /// Bit-exact wire-storage equality on compact `Arc<[f64]>` vectors (`Arc::ptr_eq` fast path,
+    /// then length + element-wise `f64::to_bits()`).
+    #[inline]
+    pub(crate) fn vector_storage_eq(a: &Arc<[f64]>, b: &Arc<[f64]>) -> bool {
+        Arc::ptr_eq(a, b)
+            || (a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()))
+    }
+
     pub(crate) fn storage_eq(&self, other: &Self) -> bool {
         self.debug_assert_invariants();
         other.debug_assert_invariants();
         match (&self.inner, &other.inner) {
-            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => {
-                Arc::ptr_eq(a, b)
-                    || (a.len() == b.len()
-                        && a.iter()
-                            .zip(b.iter())
-                            .all(|(x, y)| x.to_bits() == y.to_bits()))
-            }
+            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => Self::vector_storage_eq(a, b),
             (MapValueInner::Fields(a), MapValueInner::Fields(b)) => Value::fields_storage_eq(a, b),
             (MapValueInner::Vector(_), MapValueInner::Fields(_))
             | (MapValueInner::Fields(_), MapValueInner::Vector(_)) => false,
@@ -183,13 +188,7 @@ impl MapValue {
         self.debug_assert_invariants();
         other.debug_assert_invariants();
         match (&self.inner, &other.inner) {
-            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => {
-                Arc::ptr_eq(a, b)
-                    || (a.len() == b.len()
-                        && a.iter()
-                            .zip(b.iter())
-                            .all(|(x, y)| x.to_bits() == y.to_bits()))
-            }
+            (MapValueInner::Vector(a), MapValueInner::Vector(b)) => Self::vector_storage_eq(a, b),
             (MapValueInner::Fields(a), MapValueInner::Fields(b)) => {
                 Value::push_fields_storage_eq(a, b, stack)
             }

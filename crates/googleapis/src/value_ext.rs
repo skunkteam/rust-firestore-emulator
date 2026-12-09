@@ -1,4 +1,4 @@
-use std::{cmp, collections::HashMap, iter::Sum, ops::Add, sync::Arc};
+use std::{cmp, collections::HashMap, iter::Sum, mem, ops::Add, sync::Arc};
 
 use bytes::Bytes;
 use itertools::Itertools;
@@ -10,6 +10,23 @@ use crate::google::{
     protobuf::Timestamp,
     r#type::LatLng,
 };
+
+/// Byte-length threshold (`64 B`, one cache line) at or below which variable-length leaves are
+/// compared inline during Pass 1 of [`Value::fields_storage_eq`] rather than deferred to Pass 2.
+const INLINE_STORAGE_EQ_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldCompareTier {
+    Inline,
+    LargeLeaf,
+    Container,
+}
+
+#[inline]
+fn bytes_eq_fast(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
+}
 
 impl Value {
     pub fn reference(reference: String) -> Self {
@@ -209,6 +226,9 @@ impl Value {
     }
 
     pub fn storage_eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
         if let (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) =
             (self.value_type.as_ref(), other.value_type.as_ref())
         {
@@ -224,26 +244,96 @@ impl Value {
         stack: &mut Vec<(&'a Value, &'a Value)>,
     ) -> bool {
         stack.clear();
+        if std::ptr::eq(self, other) {
+            return true;
+        }
         Self::storage_eq_step(self, other, stack) && Self::drain_storage_eq(stack)
     }
 
     pub fn fields_storage_eq(a: &HashMap<String, Self>, b: &HashMap<String, Self>) -> bool {
+        if std::ptr::eq(a, b) || (a.is_empty() && b.is_empty()) {
+            return true;
+        }
         if a.len() != b.len() {
             return false;
         }
-        if a.is_empty() {
-            return true;
-        }
+
         let mut stack = Vec::new();
+        let (mut has_large_leaves, mut has_containers) = (false, false);
         for (k, v) in a {
             let Some(ov) = b.get(k) else {
                 return false;
             };
-            if !Self::storage_eq_step(v, ov, &mut stack) {
-                return false;
+            match v.field_compare_tier() {
+                FieldCompareTier::Inline if !Self::storage_eq_step(v, ov, &mut stack) => {
+                    return false;
+                }
+                FieldCompareTier::Inline => {}
+                tier => {
+                    if v.value_type.as_ref().map(mem::discriminant)
+                        != ov.value_type.as_ref().map(mem::discriminant)
+                    {
+                        return false;
+                    }
+                    has_large_leaves |= tier == FieldCompareTier::LargeLeaf;
+                    has_containers |= tier == FieldCompareTier::Container;
+                }
             }
         }
-        Self::drain_storage_eq(&mut stack)
+        debug_assert_eq!(stack.capacity(), 0);
+
+        if has_large_leaves
+            && !a
+                .iter()
+                .filter(|(_, v)| v.field_compare_tier() == FieldCompareTier::LargeLeaf)
+                .all(|(k, v)| {
+                    b.get(k)
+                        .is_some_and(|ov| Self::storage_eq_step(v, ov, &mut stack))
+                })
+        {
+            return false;
+        }
+        debug_assert_eq!(stack.capacity(), 0);
+
+        !has_containers
+            || a.iter()
+                .filter(|(_, v)| v.field_compare_tier() == FieldCompareTier::Container)
+                .all(|(k, v)| {
+                    b.get(k).is_some_and(|ov| {
+                        Self::storage_eq_step(v, ov, &mut stack)
+                            && Self::drain_storage_eq(&mut stack)
+                    })
+                })
+    }
+
+    #[inline]
+    fn field_compare_tier(&self) -> FieldCompareTier {
+        use FieldCompareTier::*;
+        use ValueType::*;
+        let Some(vt) = self.value_type.as_ref() else {
+            return Inline;
+        };
+        let leaf = |n| {
+            if n > INLINE_STORAGE_EQ_BYTES {
+                LargeLeaf
+            } else {
+                Inline
+            }
+        };
+        let container = |empty: bool| if empty { Inline } else { Container };
+        match vt {
+            NullValue(_) | BooleanValue(_) | IntegerValue(_) | DoubleValue(_)
+            | TimestampValue(_) | GeoPointValue(_) => Inline,
+            StringValue(s)
+            | ReferenceValue(s)
+            | FieldReferenceValue(s)
+            | VariableReferenceValue(s) => leaf(s.len()),
+            BytesValue(b) => leaf(b.len()),
+            ArrayValue(a) => container(a.values.is_empty()),
+            MapValue(m) => m.as_fields().map_or(LargeLeaf, |f| container(f.is_empty())),
+            FunctionValue(f) => container(f.args.is_empty() && f.options.is_empty()),
+            PipelineValue(p) => container(p.stages.is_empty()),
+        }
     }
 
     pub(crate) fn push_fields_storage_eq<'a>(
@@ -251,6 +341,9 @@ impl Value {
         b: &'a HashMap<String, Self>,
         stack: &mut Vec<(&'a Value, &'a Value)>,
     ) -> bool {
+        if std::ptr::eq(a, b) {
+            return true;
+        }
         if a.len() != b.len() {
             return false;
         }
@@ -263,74 +356,69 @@ impl Value {
         true
     }
 
-    fn push_named_args_options<'a>(
-        name_a: &str,
-        args_a: &'a [Self],
-        options_a: &'a HashMap<String, Self>,
-        name_b: &str,
-        args_b: &'a [Self],
-        options_b: &'a HashMap<String, Self>,
-        stack: &mut Vec<(&'a Value, &'a Value)>,
-    ) -> bool {
-        if name_a != name_b || args_a.len() != args_b.len() {
-            return false;
-        }
-        if !Self::push_fields_storage_eq(options_a, options_b, stack) {
-            return false;
-        }
-        stack.extend(args_a.iter().zip(args_b));
-        true
-    }
-
     fn storage_eq_step<'a>(
         lhs: &'a Self,
         rhs: &'a Self,
         stack: &mut Vec<(&'a Value, &'a Value)>,
     ) -> bool {
-        match (lhs.value_type.as_ref(), rhs.value_type.as_ref()) {
-            (None, None) => true,
-            (Some(ValueType::NullValue(a)), Some(ValueType::NullValue(b))) => a == b,
-            (Some(ValueType::BooleanValue(a)), Some(ValueType::BooleanValue(b))) => a == b,
-            (Some(ValueType::IntegerValue(a)), Some(ValueType::IntegerValue(b))) => a == b,
-            (Some(ValueType::DoubleValue(a)), Some(ValueType::DoubleValue(b))) => {
-                a.to_bits() == b.to_bits()
-            }
-            (Some(ValueType::TimestampValue(a)), Some(ValueType::TimestampValue(b))) => a == b,
-            (Some(ValueType::StringValue(a)), Some(ValueType::StringValue(b))) => a == b,
-            (Some(ValueType::BytesValue(a)), Some(ValueType::BytesValue(b))) => {
-                (a.as_ptr() == b.as_ptr() && a.len() == b.len()) || a == b
-            }
-            (Some(ValueType::ReferenceValue(a)), Some(ValueType::ReferenceValue(b))) => a == b,
-            (Some(ValueType::GeoPointValue(a)), Some(ValueType::GeoPointValue(b))) => {
-                a.latitude.to_bits() == b.latitude.to_bits()
-                    && a.longitude.to_bits() == b.longitude.to_bits()
-            }
-            (Some(ValueType::ArrayValue(a)), Some(ValueType::ArrayValue(b))) => {
+        use ValueType::*;
+        let (Some(lhs), Some(rhs)) = (lhs.value_type.as_ref(), rhs.value_type.as_ref()) else {
+            return lhs.value_type.is_none() && rhs.value_type.is_none();
+        };
+        match lhs {
+            NullValue(a) => matches!(rhs, NullValue(b) if a == b),
+            BooleanValue(a) => matches!(rhs, BooleanValue(b) if a == b),
+            IntegerValue(a) => matches!(rhs, IntegerValue(b) if a == b),
+            DoubleValue(a) => matches!(rhs, DoubleValue(b) if a.to_bits() == b.to_bits()),
+            TimestampValue(a) => matches!(rhs, TimestampValue(b) if a == b),
+            StringValue(a) => matches!(rhs, StringValue(b) if bytes_eq_fast(a, b)),
+            BytesValue(a) => matches!(rhs, BytesValue(b) if bytes_eq_fast(a, b)),
+            ReferenceValue(a) => matches!(rhs, ReferenceValue(b) if bytes_eq_fast(a, b)),
+            GeoPointValue(a) => matches!(
+                rhs,
+                GeoPointValue(b)
+                    if a.latitude.to_bits() == b.latitude.to_bits()
+                        && a.longitude.to_bits() == b.longitude.to_bits()
+            ),
+            ArrayValue(a) => {
+                let ArrayValue(b) = rhs else {
+                    return false;
+                };
                 if a.values.len() != b.values.len() {
                     return false;
                 }
-                stack.extend(a.values.iter().zip(&b.values));
+                if !a.values.is_empty() {
+                    stack.extend(a.values.iter().zip(&b.values));
+                }
                 true
             }
-            (Some(ValueType::MapValue(a)), Some(ValueType::MapValue(b))) => {
-                a.storage_eq_with_stack(b, stack)
+            MapValue(a) => matches!(rhs, MapValue(b) if a.storage_eq_with_stack(b, stack)),
+            FieldReferenceValue(a) => matches!(rhs, FieldReferenceValue(b) if bytes_eq_fast(a, b)),
+            VariableReferenceValue(a) => {
+                matches!(rhs, VariableReferenceValue(b) if bytes_eq_fast(a, b))
             }
-            (Some(ValueType::FieldReferenceValue(a)), Some(ValueType::FieldReferenceValue(b))) => {
-                a == b
+            FunctionValue(a) => {
+                let FunctionValue(b) = rhs else {
+                    return false;
+                };
+                if !bytes_eq_fast(&a.name, &b.name)
+                    || a.args.len() != b.args.len()
+                    || !Self::push_fields_storage_eq(&a.options, &b.options, stack)
+                {
+                    return false;
+                }
+                if !a.args.is_empty() {
+                    stack.extend(a.args.iter().zip(&b.args));
+                }
+                true
             }
-            (
-                Some(ValueType::VariableReferenceValue(a)),
-                Some(ValueType::VariableReferenceValue(b)),
-            ) => a == b,
-            (Some(ValueType::FunctionValue(a)), Some(ValueType::FunctionValue(b))) => {
-                Self::push_named_args_options(
-                    &a.name, &a.args, &a.options, &b.name, &b.args, &b.options, stack,
-                )
-            }
-            (Some(ValueType::PipelineValue(a)), Some(ValueType::PipelineValue(b))) => {
+            PipelineValue(a) => {
+                let PipelineValue(b) = rhs else {
+                    return false;
+                };
                 if a.stages.len() != b.stages.len()
                     || !a.stages.iter().zip(&b.stages).all(|(x, y)| {
-                        x.name == y.name
+                        bytes_eq_fast(&x.name, &y.name)
                             && x.args.len() == y.args.len()
                             && x.options.len() == y.options.len()
                     })
@@ -341,11 +429,12 @@ impl Value {
                     if !Self::push_fields_storage_eq(&x.options, &y.options, stack) {
                         return false;
                     }
-                    stack.extend(x.args.iter().zip(&y.args));
+                    if !x.args.is_empty() {
+                        stack.extend(x.args.iter().zip(&y.args));
+                    }
                 }
                 true
             }
-            _ => false,
         }
     }
 
@@ -1813,6 +1902,369 @@ mod tests {
         expect_eq!(decoded.encoded_len(), 0);
     }
 
+    /// Independent recursive bit-exact storage-equality oracle that does not call
+    /// `Value::storage_eq`, `Value::fields_storage_eq`, or `MapValue::storage_eq`.
+    fn reference_value_storage_eq(lhs: &Value, rhs: &Value) -> bool {
+        use ValueType::*;
+        let (Some(lhs), Some(rhs)) = (lhs.value_type.as_ref(), rhs.value_type.as_ref()) else {
+            return lhs.value_type.is_none() && rhs.value_type.is_none();
+        };
+        let slice_eq = |a: &[Value], b: &[Value]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| reference_value_storage_eq(x, y))
+        };
+        match lhs {
+            NullValue(a) => matches!(rhs, NullValue(b) if a == b),
+            BooleanValue(a) => matches!(rhs, BooleanValue(b) if a == b),
+            IntegerValue(a) => matches!(rhs, IntegerValue(b) if a == b),
+            DoubleValue(a) => matches!(rhs, DoubleValue(b) if a.to_bits() == b.to_bits()),
+            TimestampValue(a) => matches!(rhs, TimestampValue(b) if a == b),
+            StringValue(a) => matches!(rhs, StringValue(b) if a == b),
+            BytesValue(a) => matches!(rhs, BytesValue(b) if a == b),
+            ReferenceValue(a) => matches!(rhs, ReferenceValue(b) if a == b),
+            GeoPointValue(a) => matches!(
+                rhs,
+                GeoPointValue(b)
+                    if a.latitude.to_bits() == b.latitude.to_bits()
+                        && a.longitude.to_bits() == b.longitude.to_bits()
+            ),
+            ArrayValue(a) => matches!(rhs, ArrayValue(b) if slice_eq(&a.values, &b.values)),
+            MapValue(a) => matches!(rhs, MapValue(b) if match (a.as_fields(), b.as_fields()) {
+                (Some(fa), Some(fb)) => reference_fields_storage_eq(fa, fb),
+                (None, None) => matches!((a.as_vector_arc(), b.as_vector_arc()), (Some(va), Some(vb))
+                    if va.len() == vb.len() && va.iter().zip(vb.iter()).all(|(x, y)| x.to_bits() == y.to_bits())),
+                _ => false,
+            }),
+            FieldReferenceValue(a) => matches!(rhs, FieldReferenceValue(b) if a == b),
+            VariableReferenceValue(a) => matches!(rhs, VariableReferenceValue(b) if a == b),
+            FunctionValue(a) => matches!(
+                rhs,
+                FunctionValue(b) if a.name == b.name
+                    && slice_eq(&a.args, &b.args)
+                    && reference_fields_storage_eq(&a.options, &b.options)
+            ),
+            PipelineValue(a) => matches!(
+                rhs,
+                PipelineValue(b) if a.stages.len() == b.stages.len()
+                    && a.stages.iter().zip(&b.stages).all(|(x, y)| {
+                        x.name == y.name
+                            && slice_eq(&x.args, &y.args)
+                            && reference_fields_storage_eq(&x.options, &y.options)
+                    })
+            ),
+        }
+    }
+
+    fn reference_fields_storage_eq(a: &HashMap<String, Value>, b: &HashMap<String, Value>) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .all(|(k, v)| b.get(k).is_some_and(|ov| reference_value_storage_eq(v, ov)))
+    }
+
+    #[gtest]
+    fn fields_storage_eq_matches_oracle_across_all_value_types() {
+        use crate::google::protobuf::Timestamp;
+
+        let check_pair = |label: &str, a: Value, b_eq: Value, b_ne: Value| {
+            let wrap =
+                |v: Value| HashMap::from([("rev".into(), Value::integer(1)), ("v".into(), v)]);
+            let (ma, meq, mne) = (wrap(a.clone()), wrap(b_eq.clone()), wrap(b_ne.clone()));
+            expect_eq!(
+                a.storage_eq(&b_eq),
+                reference_value_storage_eq(&a, &b_eq),
+                "{label} eq"
+            );
+            expect_eq!(
+                a.storage_eq(&b_ne),
+                reference_value_storage_eq(&a, &b_ne),
+                "{label} ne"
+            );
+            expect_true!(Value::fields_storage_eq(&ma, &ma), "{label} self");
+            expect_true!(Value::fields_storage_eq(&ma, &meq), "{label} map eq");
+            expect_true!(Value::fields_storage_eq(&meq, &ma), "{label} map eq sym");
+            expect_false!(Value::fields_storage_eq(&ma, &mne), "{label} map ne");
+            expect_false!(Value::fields_storage_eq(&mne, &ma), "{label} map ne sym");
+        };
+        let check = |label: &str, a: Value, b_ne: Value| check_pair(label, a.clone(), a, b_ne);
+
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0002);
+        let vt = |v: ValueType| Value {
+            value_type: Some(v),
+        };
+        let fn_v = |name: &str, args, options| {
+            vt(ValueType::FunctionValue(Box::new(Function {
+                name: name.into(),
+                args,
+                options,
+            })))
+        };
+        let pipe_v = |stages| vt(ValueType::PipelineValue(Pipeline { stages }));
+        let stage = |name: &str, args, options| Stage {
+            name: name.into(),
+            args,
+            options,
+        };
+        let nan_vec = |nan| {
+            Value::map(HashMap::from([
+                (
+                    VECTOR_MAP_TYPE_KEY.into(),
+                    Value::string(VECTOR_MAP_TYPE_SENTINEL),
+                ),
+                (
+                    VECTOR_MAP_VALUE_KEY.into(),
+                    Value::array(vec![Value::double(nan)]),
+                ),
+            ]))
+        };
+        let bytes = Bytes::from(vec![0x5a_u8; 96]);
+        let mut diff_bytes = vec![0x5a_u8; 96];
+        diff_bytes[95] = 0x5b;
+        let vec_shared = Value::vector([1.0, 2.0, -0.0]);
+        let opt = HashMap::from([("k".into(), Value::integer(1))]);
+        let ts = |nanos| {
+            Value::timestamp(Timestamp {
+                seconds: 100,
+                nanos,
+            })
+        };
+        let geo = |lat| {
+            Value::from(LatLng {
+                latitude:  lat,
+                longitude: pos_nan,
+            })
+        };
+        use ValueType::*;
+        let tail = |c: &str, n: usize, ch: char| format!("{}{ch}", c.repeat(n));
+        let empty = HashMap::new;
+
+        check("none", Value::default(), Value::null());
+        check("null", vt(NullValue(0)), vt(NullValue(1)));
+        check("bool", Value::boolean(true), Value::boolean(false));
+        check("int_vs_double", Value::integer(7), Value::double(7.0));
+        check("double_zero", Value::double(-0.0), Value::double(0.0));
+        check("double_nan", Value::double(pos_nan), Value::double(neg_nan));
+        check("ts", ts(1), ts(2));
+        check("geo", geo(-0.0), geo(0.0));
+        check(
+            "str_64",
+            Value::string("a".repeat(64)),
+            Value::string(tail("a", 63, 'b')),
+        );
+        check(
+            "str_65",
+            Value::string("a".repeat(65)),
+            Value::string(tail("a", 64, 'b')),
+        );
+        check(
+            "bytes_ptr",
+            Value::bytes(bytes.clone()),
+            Value::bytes(bytes.slice(0..95)),
+        );
+        check_pair(
+            "bytes_dist",
+            Value::bytes(bytes),
+            Value::bytes(Bytes::from(vec![0x5a_u8; 96])),
+            Value::bytes(Bytes::from(diff_bytes)),
+        );
+        check(
+            "ref",
+            Value::reference("r".repeat(80)),
+            Value::reference(tail("r", 79, 'x')),
+        );
+        check(
+            "field_ref",
+            vt(FieldReferenceValue("f".repeat(80))),
+            vt(FieldReferenceValue(tail("f", 79, 'x'))),
+        );
+        check(
+            "var_ref",
+            vt(VariableReferenceValue("v".repeat(80))),
+            vt(VariableReferenceValue(tail("v", 79, 'x'))),
+        );
+        check(
+            "arr_empty",
+            Value::array(vec![]),
+            Value::array(vec![Value::null()]),
+        );
+        check(
+            "arr_nested",
+            Value::array(vec![Value::double(-0.0)]),
+            Value::array(vec![Value::double(0.0)]),
+        );
+        check("vec_ptr", vec_shared.clone(), Value::map(empty()));
+        check_pair(
+            "vec_dist",
+            vec_shared,
+            Value::vector([1.0, 2.0, -0.0]),
+            Value::vector([1.0, 2.0, 0.0]),
+        );
+        check("map_empty", Value::map(empty()), Value::map(opt.clone()));
+        check("map_nan_vec", nan_vec(pos_nan), nan_vec(neg_nan));
+        check(
+            "fn_empty",
+            fn_v("now", vec![], empty()),
+            fn_v("end", vec![], empty()),
+        );
+        check(
+            "fn_name",
+            fn_v("add", vec![Value::integer(1)], opt.clone()),
+            fn_v("sub", vec![Value::integer(1)], opt.clone()),
+        );
+        check(
+            "fn_nested",
+            fn_v("add", vec![Value::double(-0.0)], opt.clone()),
+            fn_v("add", vec![Value::double(0.0)], opt.clone()),
+        );
+        check(
+            "pipe_empty",
+            pipe_v(vec![]),
+            pipe_v(vec![stage("limit", vec![], empty())]),
+        );
+        check(
+            "pipe_name",
+            pipe_v(vec![stage("where", vec![], opt.clone())]),
+            pipe_v(vec![stage("limit", vec![], opt.clone())]),
+        );
+        check(
+            "pipe_stages",
+            pipe_v(vec![stage("where", vec![Value::double(-0.0)], opt.clone())]),
+            pipe_v(vec![stage("where", vec![Value::double(0.0)], opt)]),
+        );
+    }
+
+    #[gtest]
+    fn fields_storage_eq_partial_update_mismatches() {
+        let make_doc = |rev: i64, body_tail: char, vec_zero: f64, nested_slot: i64| {
+            let mut body = "b".repeat(16 * 1024 - 1);
+            body.push(body_tail);
+            HashMap::from([
+                ("rev".to_string(), Value::integer(rev)),
+                ("status".to_string(), Value::string("pending")),
+                ("body".to_string(), Value::string(body)),
+                ("vec".to_string(), Value::vector([1.0, 2.0, vec_zero])),
+                ("empty".to_string(), Value::map(HashMap::new())),
+                (
+                    "meta".to_string(),
+                    Value::map(HashMap::from([(
+                        "slot".to_string(),
+                        Value::integer(nested_slot),
+                    )])),
+                ),
+                (
+                    "tags".to_string(),
+                    Value::array(vec![Value::string("mvcc"), Value::integer(nested_slot)]),
+                ),
+            ])
+        };
+
+        let base = make_doc(0, 'x', -0.0, 5);
+        expect_true!(Value::fields_storage_eq(&base, &base));
+        expect_true!(Value::fields_storage_eq(&base, &make_doc(0, 'x', -0.0, 5)));
+
+        // Scalar, large-leaf, vector, and container-only mismatches (both directions).
+        for mut_doc in [
+            make_doc(1, 'x', -0.0, 5),
+            make_doc(0, 'y', -0.0, 5),
+            make_doc(0, 'x', 0.0, 5),
+            make_doc(0, 'x', -0.0, 6),
+        ] {
+            expect_false!(Value::fields_storage_eq(&base, &mut_doc));
+            expect_false!(Value::fields_storage_eq(&mut_doc, &base));
+        }
+
+        // Cross-tier discriminant mismatches (LargeLeaf vs scalar, Container vs Vector, key/len).
+        let mut leaf_to_scalar = base.clone();
+        leaf_to_scalar.insert("body".into(), Value::integer(1));
+        let mut map_to_vec = base.clone();
+        map_to_vec.insert("meta".into(), Value::vector([1.0, 2.0]));
+        let mut diff_key = base.clone();
+        diff_key.remove("status");
+        diff_key.insert("state".into(), Value::string("pending"));
+        let mut extra_key = base.clone();
+        extra_key.insert("extra".into(), Value::null());
+        for altered in [leaf_to_scalar, map_to_vec, diff_key, extra_key] {
+            expect_false!(Value::fields_storage_eq(&base, &altered));
+            expect_false!(Value::fields_storage_eq(&altered, &base));
+        }
+
+        // Equal map with inline fields, large leaves, and empty containers (no Pass 3 containers).
+        let no_cont = |s: &str| {
+            HashMap::from([
+                ("rev".into(), Value::integer(1)),
+                ("body".into(), Value::string(s.repeat(128))),
+                ("vec".into(), Value::vector([1.0, -0.0])),
+                ("empty_arr".into(), Value::array(vec![])),
+                ("empty_map".into(), Value::map(HashMap::new())),
+            ])
+        };
+        expect_true!(Value::fields_storage_eq(&no_cont("q"), &no_cont("q")));
+        expect_false!(Value::fields_storage_eq(&no_cont("q"), &no_cont("r")));
+    }
+
+    #[gtest]
+    fn fields_storage_eq_deep_nesting_does_not_overflow_stack() {
+        const DEPTH: usize = 600;
+        let build_map_arr = |leaf: Value| {
+            (0..DEPTH).fold(leaf, |cur, level| {
+                if level % 2 == 0 {
+                    Value::array(vec![Value::integer(level as i64), cur])
+                } else {
+                    Value::map(HashMap::from([("child".into(), cur)]))
+                }
+            })
+        };
+        let build_fn = |leaf: Value| {
+            (0..DEPTH).fold(leaf, |cur, _| Value {
+                value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                    name:    "wrap".into(),
+                    args:    vec![cur],
+                    options: HashMap::new(),
+                }))),
+            })
+        };
+        let build_pipe = |leaf: Value| {
+            (0..DEPTH).fold(leaf, |cur, _| Value {
+                value_type: Some(ValueType::PipelineValue(Pipeline {
+                    stages: vec![Stage {
+                        name:    "step".into(),
+                        args:    vec![cur],
+                        options: HashMap::new(),
+                    }],
+                })),
+            })
+        };
+        let make = |map_leaf: Value, fn_leaf: Value, pipe_leaf: Value| {
+            HashMap::from([
+                ("rev".into(), Value::integer(1)),
+                ("body".into(), Value::string("p".repeat(128))),
+                ("deep_map".into(), build_map_arr(map_leaf)),
+                ("deep_fn".into(), build_fn(fn_leaf)),
+                ("deep_pipe".into(), build_pipe(pipe_leaf)),
+            ])
+        };
+
+        let a = make(Value::double(-0.0), Value::integer(7), Value::integer(9));
+        expect_true!(Value::fields_storage_eq(
+            &a,
+            &make(Value::double(-0.0), Value::integer(7), Value::integer(9))
+        ));
+        expect_false!(Value::fields_storage_eq(
+            &a,
+            &make(Value::double(0.0), Value::integer(7), Value::integer(9))
+        ));
+        expect_false!(Value::fields_storage_eq(
+            &a,
+            &make(Value::double(-0.0), Value::double(7.0), Value::integer(9))
+        ));
+        expect_false!(Value::fields_storage_eq(
+            &a,
+            &make(Value::double(-0.0), Value::integer(7), Value::double(9.0))
+        ));
+    }
+
     mod proptests {
         use std::{cmp::Ordering, collections::HashMap};
 
@@ -1821,7 +2273,7 @@ mod tests {
 
         use crate::{
             google::{
-                firestore::v1::{Value, value::ValueType},
+                firestore::v1::{Function, Pipeline, Value, pipeline::Stage, value::ValueType},
                 protobuf::Timestamp,
                 r#type::LatLng,
             },
@@ -1926,6 +2378,60 @@ mod tests {
             })
         }
 
+        fn arb_fields_value() -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                arb_value(),
+                prop_oneof![
+                    "[a-z]{65,96}".prop_map(Value::string),
+                    prop::collection::vec(any::<u8>(), 65..96)
+                        .prop_map(|v| Value::bytes(Bytes::from(v))),
+                    "[a-z]{65,96}".prop_map(|s| Value {
+                        value_type: Some(ValueType::FieldReferenceValue(s)),
+                    }),
+                    "[a-z]{65,96}".prop_map(|s| Value {
+                        value_type: Some(ValueType::VariableReferenceValue(s)),
+                    }),
+                    "[a-z]{65,96}".prop_map(Value::reference),
+                    prop::collection::vec(arb_non_nan_f64(), 9..=12).prop_map(Value::vector),
+                ],
+            ];
+            leaf.prop_recursive(2, 16, 4, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..4).prop_map(Value::array),
+                    prop::collection::hash_map("[a-d]{1,2}", inner.clone(), 0..4)
+                        .prop_map(Value::map),
+                    (
+                        prop_oneof!["[a-z]{0,8}", "[a-z]{65,72}"],
+                        prop::collection::vec(inner.clone(), 0..3),
+                        prop::collection::hash_map("[a-c]{1,2}", inner.clone(), 0..3),
+                    )
+                        .prop_map(|(name, args, options)| Value {
+                            value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                                name,
+                                args,
+                                options,
+                            }))),
+                        }),
+                    prop::collection::vec(
+                        (
+                            "[a-z]{1,6}",
+                            prop::collection::vec(inner.clone(), 0..2),
+                            prop::collection::hash_map("[a-c]{1,2}", inner.clone(), 0..2),
+                        )
+                            .prop_map(|(name, args, options)| Stage {
+                                name,
+                                args,
+                                options,
+                            }),
+                        0..3
+                    )
+                    .prop_map(|stages| Value {
+                        value_type: Some(ValueType::PipelineValue(Pipeline { stages })),
+                    }),
+                ]
+            })
+        }
+
         proptest! {
             #[test]
             fn proptest_value_total_order_and_eq_laws(
@@ -1994,6 +2500,36 @@ mod tests {
                         prop_assert!(checked.is_none());
                     }
                 }
+            }
+
+            #[test]
+            fn proptest_fields_storage_eq_matches_reference_oracle(
+                a in prop::collection::hash_map("[a-e]{1,2}", arb_fields_value(), 0..6),
+                b in prop::collection::hash_map("[a-e]{1,2}", arb_fields_value(), 0..6),
+                mutate_key in "[a-e]{1,2}",
+                mutate_val in arb_fields_value(),
+            ) {
+                // Reflexivity & clone identity
+                let a_clone = a.clone();
+                prop_assert!(Value::fields_storage_eq(&a, &a));
+                prop_assert!(Value::fields_storage_eq(&a, &a_clone));
+
+                // Arbitrary pair parity + symmetry against independent recursive oracle
+                let expected_ab = super::reference_fields_storage_eq(&a, &b);
+                prop_assert_eq!(Value::fields_storage_eq(&a, &b), expected_ab);
+                prop_assert_eq!(Value::fields_storage_eq(&b, &a), expected_ab);
+                let map_a = Value::map(a.clone());
+                let map_b = Value::map(b.clone());
+                prop_assert_eq!(map_a.storage_eq(&map_b), expected_ab);
+                let mut stack = Vec::new();
+                prop_assert_eq!(map_a.storage_eq_with_stack(&map_b, &mut stack), expected_ab);
+
+                // Single-field mutation parity + symmetry
+                let mut mutated = a.clone();
+                mutated.insert(mutate_key, mutate_val);
+                let expected_mut = super::reference_fields_storage_eq(&a, &mutated);
+                prop_assert_eq!(Value::fields_storage_eq(&a, &mutated), expected_mut);
+                prop_assert_eq!(Value::fields_storage_eq(&mutated, &a), expected_mut);
             }
         }
     }
