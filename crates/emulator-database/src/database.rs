@@ -729,9 +729,7 @@ impl FirestoreDatabase {
         let mut documents: Vec<Document> = found_docs
             .iter()
             .filter(|v| {
-                cursor_name.is_none_or(|cursor| {
-                    googleapis::cmp_reference_paths(&v.version.name.to_string(), cursor).is_gt()
-                })
+                cursor_name.is_none_or(|cursor| v.version.name.cmp_reference_path(cursor).is_gt())
             })
             .map(|v| query.project(v))
             .collect();
