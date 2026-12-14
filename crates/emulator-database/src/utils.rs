@@ -1,4 +1,4 @@
-use std::{collections::HashMap, hash::Hash};
+use std::{borrow::Borrow, collections::HashMap, hash::Hash};
 
 use tokio::sync::RwLock;
 
@@ -54,10 +54,10 @@ macro_rules! unimplemented_bool {
 /// Encapsulates a `tokio::sync::RwLock<HashMap<K, V>>` whose production API enforces the
 /// **synchronous leaf write-lock invariant** at compile time.
 ///
-/// Production callers only interact with synchronous closures (`FnOnce() -> V + Send`,
-/// `FnMut(&V) -> bool`) and cloned handles (`Arc` wrappers), and never receive an
-/// `RwLockWriteGuard` or `RwLockReadGuard`. Consequently, production code cannot hold a lock guard
-/// across an `.await` point.
+/// Production callers only interact with synchronous closures (`FnOnce(&Q) -> K + Send`,
+/// `FnOnce() -> V + Send`, `FnOnce(&HashMap<K, V>) -> R`, `FnMut(&V) -> bool`) and cloned handles
+/// (`Arc` wrappers), and never receive an `RwLockWriteGuard` or `RwLockReadGuard`. Consequently,
+/// production code cannot hold a lock guard across an `.await` point.
 ///
 /// # Why `tokio::sync::RwLock` Instead of `std::sync::RwLock` (For Now)
 ///
@@ -102,6 +102,22 @@ impl<K, V> SyncWriteMap<K, V> {
         K: Clone + Eq + Hash + Sync + Send,
         V: Clone + Sync + Send,
     {
+        self.get_or_insert_cloned_with(key, K::clone, default).await
+    }
+
+    /// Returns the cloned value for `key` if present (probing under a read lock with zero key
+    /// allocation), or inserts `make_key(key) -> default()` under a write lock if absent.
+    pub(crate) async fn get_or_insert_cloned_with<'a, Q>(
+        &self,
+        key: &'a Q,
+        make_key: impl FnOnce(&'a Q) -> K + Send,
+        default: impl FnOnce() -> V + Send,
+    ) -> V
+    where
+        K: Borrow<Q> + Eq + Hash + Sync + Send,
+        Q: ?Sized + Eq + Hash + Sync,
+        V: Clone + Sync + Send,
+    {
         {
             let guard = self.inner.read().await;
             if let Some(value) = guard.get(key) {
@@ -109,15 +125,28 @@ impl<K, V> SyncWriteMap<K, V> {
             }
         }
         let mut guard = self.inner.write().await;
-        guard.entry(key.clone()).or_insert_with(default).clone()
+        if let Some(value) = guard.get(key) {
+            return value.clone();
+        }
+        let value = default();
+        guard.insert(make_key(key), value.clone());
+        value
     }
 
-    pub(crate) async fn get_cloned(&self, key: &K) -> Option<V>
+    pub(crate) async fn get_cloned<Q>(&self, key: &Q) -> Option<V>
     where
-        K: Eq + Hash,
+        K: Borrow<Q> + Eq + Hash,
+        Q: ?Sized + Eq + Hash,
         V: Clone,
     {
         self.inner.read().await.get(key).cloned()
+    }
+
+    /// Runs a synchronous closure against a shared read view of the underlying map under a single
+    /// read lock, preventing callers from holding the read guard across `.await` points.
+    pub(crate) async fn read_with<R>(&self, f: impl FnOnce(&HashMap<K, V>) -> R) -> R {
+        let guard = self.inner.read().await;
+        f(&guard)
     }
 
     pub(crate) async fn values_cloned(&self) -> Vec<V>
@@ -286,6 +315,42 @@ mod tests {
         assert_eq!(existing, 10);
         assert_eq!(map.get_cloned(&"a").await, Some(10));
         assert_eq!(map.get_or_insert_cloned(&"b", || 20).await, 20);
+        assert_eq!(
+            map.read_with(|inner| (
+                inner.len(),
+                inner.get(&"b").copied(),
+                inner.get(&"missing").copied()
+            ))
+            .await,
+            (2, Some(20), None)
+        );
+
+        let borrowed_map = super::SyncWriteMap::<Box<str>, i32>::default();
+        assert_eq!(borrowed_map.get_cloned("missing").await, None);
+        assert_eq!(
+            borrowed_map
+                .get_or_insert_cloned_with("users/u1/orders", Box::from, || 42)
+                .await,
+            42
+        );
+        // Existing borrowed key hits the read fast path without invoking `make_key` or `default`.
+        assert_eq!(
+            borrowed_map
+                .get_or_insert_cloned_with(
+                    "users/u1/orders",
+                    |_| panic!("unexpected make_key call"),
+                    || panic!("unexpected default call"),
+                )
+                .await,
+            42
+        );
+        assert_eq!(borrowed_map.get_cloned("users/u1/orders").await, Some(42));
+        assert_eq!(
+            borrowed_map
+                .read_with(|inner| inner.get("users/u1/orders").copied())
+                .await,
+            Some(42)
+        );
 
         let mut async_vals = map.values_cloned().await;
         async_vals.sort_unstable();

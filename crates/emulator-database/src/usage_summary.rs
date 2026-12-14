@@ -819,7 +819,6 @@ mod tests {
         protobuf::Timestamp,
         r#type::LatLng,
     };
-    use string_cache::DefaultAtom;
     use tokio::time::advance;
 
     use super::*;
@@ -1501,7 +1500,7 @@ mod tests {
             project,
             root.clone(),
             DatabaseSettings::for_edition(DatabaseEdition::Standard),
-            HashMap::from([(DefaultAtom::from("empty_col"), empty_col)]),
+            HashMap::from([("empty_col".into(), empty_col)]),
         );
         let result = tokio::task::spawn_blocking(move || {
             scan_databases_blocking(vec![db], &AtomicBool::new(false), None)
