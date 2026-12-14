@@ -32,6 +32,18 @@ impl FieldReference {
         }
     }
 
+    /// Returns `true` if the field this [`FieldReference`] points to exists in the given `doc`.
+    ///
+    /// Equivalent to `self.get_value(doc).is_some()` without allocating a `String` for
+    /// [`FieldReference::DocumentName`].
+    #[must_use]
+    pub fn exists_in(&self, doc: &StoredDocumentVersion) -> bool {
+        match self {
+            Self::DocumentName => true,
+            Self::FieldPath(field_path) => field_path.get_value(&doc.fields).is_some(),
+        }
+    }
+
     /// Returns `true` if the field reference is [`DocumentName`].
     ///
     /// [`DocumentName`]: FieldReference::DocumentName
@@ -700,6 +712,87 @@ mod tests {
             FieldPath(vec!["__name__".to_string()]).to_string(),
             "__name__"
         );
+    }
+
+    #[gtest]
+    fn field_reference_exists_in_matches_get_value() {
+        use crate::reference::{CollectionRef, DocumentRef, RootRef};
+
+        let root = RootRef::new("proj", "(default)");
+        let col = CollectionRef::new(root, "items");
+
+        let empty_doc = StoredDocumentVersion {
+            name: DocumentRef::new(col.clone(), "empty"),
+            create_time: Default::default(),
+            update_time: Default::default(),
+            fields: HashMap::new(),
+        };
+
+        let rich_doc = StoredDocumentVersion {
+            name: DocumentRef::new(col, "rich"),
+            create_time: Default::default(),
+            update_time: Default::default(),
+            fields: HashMap::from([
+                ("scalar".to_string(), Value::integer(7)),
+                ("null_field".to_string(), Value::null()),
+                ("embedding".to_string(), Value::vector([1.0, 2.0])),
+                ("arr".to_string(), Value::array(vec![Value::integer(1)])),
+                (
+                    "nested".to_string(),
+                    Value::map(HashMap::from([
+                        ("present".to_string(), Value::string("ok")),
+                        ("null_leaf".to_string(), Value::null()),
+                        ("x.y".to_string(), Value::boolean(true)),
+                    ])),
+                ),
+            ]),
+        };
+
+        let cases: &[(&str, bool, bool)] = &[
+            // (raw_field_ref, expected_in_empty, expected_in_rich)
+            (DOC_NAME, true, true),
+            ("`__name__`", true, true),
+            ("scalar", false, true),
+            ("null_field", false, true),
+            ("embedding", false, true),
+            ("embedding.value", false, false),
+            ("embedding.__type__", false, false),
+            ("arr", false, true),
+            ("nested", false, true),
+            ("nested.present", false, true),
+            ("nested.null_leaf", false, true),
+            ("nested.`x.y`", false, true),
+            ("nested.missing", false, false),
+            ("scalar.child", false, false),
+            ("null_field.child", false, false),
+            ("missing", false, false),
+            ("missing.deep.path", false, false),
+        ];
+
+        for &(raw, expected_empty, expected_rich) in cases {
+            let field_ref: FieldReference = raw.parse().unwrap();
+            assert_eq!(
+                field_ref.exists_in(&empty_doc),
+                expected_empty,
+                "exists_in mismatch on empty_doc for {raw:?}"
+            );
+            assert_eq!(
+                field_ref.exists_in(&empty_doc),
+                field_ref.get_value(&empty_doc).is_some(),
+                "exists_in/get_value parity mismatch on empty_doc for {raw:?}"
+            );
+
+            assert_eq!(
+                field_ref.exists_in(&rich_doc),
+                expected_rich,
+                "exists_in mismatch on rich_doc for {raw:?}"
+            );
+            assert_eq!(
+                field_ref.exists_in(&rich_doc),
+                field_ref.get_value(&rich_doc).is_some(),
+                "exists_in/get_value parity mismatch on rich_doc for {raw:?}"
+            );
+        }
     }
 
     mod proptests {

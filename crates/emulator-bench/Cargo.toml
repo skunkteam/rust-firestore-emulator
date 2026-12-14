@@ -7,7 +7,7 @@ rust-version = { workspace = true }
 license = { workspace = true }
 repository = { workspace = true }
 readme = "README.md"
-publish = false
+publish = { workspace = true }
 autobenches = false
 
 [lib]
