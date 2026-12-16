@@ -153,10 +153,7 @@ struct ProtoMapEntry {
 
 impl Message for ProtoMapEntry {
     fn encode_raw(&self, buf: &mut impl BufMut) {
-        if !self.key.is_empty() {
-            string::encode(MAP_ENTRY_KEY_TAG, &self.key, buf);
-        }
-        message::encode(MAP_ENTRY_VALUE_TAG, &self.value, buf);
+        encode_entry_fields(&self.key, &self.value, buf);
     }
 
     fn merge_field(
@@ -174,12 +171,7 @@ impl Message for ProtoMapEntry {
     }
 
     fn encoded_len(&self) -> usize {
-        let key_bytes = if self.key.is_empty() {
-            0
-        } else {
-            string::encoded_len(MAP_ENTRY_KEY_TAG, &self.key)
-        };
-        key_bytes + message::encoded_len(MAP_ENTRY_VALUE_TAG, &self.value)
+        entry_fields_encoded_len(&self.key, &self.value)
     }
 
     fn clear(&mut self) {
@@ -188,13 +180,20 @@ impl Message for ProtoMapEntry {
     }
 }
 
-fn entry_encoded_len(entry: &FieldEntry) -> usize {
-    let key_bytes = if entry.key.is_empty() {
+fn encode_entry_fields(key: &String, value: &Value, buf: &mut impl BufMut) {
+    if !key.is_empty() {
+        string::encode(MAP_ENTRY_KEY_TAG, key, buf);
+    }
+    message::encode(MAP_ENTRY_VALUE_TAG, value, buf);
+}
+
+fn entry_fields_encoded_len(key: &String, value: &Value) -> usize {
+    let key_bytes = if key.is_empty() {
         0
     } else {
-        string::encoded_len(MAP_ENTRY_KEY_TAG, &entry.key)
+        string::encoded_len(MAP_ENTRY_KEY_TAG, key)
     };
-    key_bytes + message::encoded_len(MAP_ENTRY_VALUE_TAG, &entry.value)
+    key_bytes + message::encoded_len(MAP_ENTRY_VALUE_TAG, value)
 }
 
 fn unwrap_entry(entry: Arc<FieldEntry>) -> (String, Value) {
@@ -495,26 +494,27 @@ impl FieldMap {
                 }
             }
             RemovePlan::LargeDemote => {
-                if let Some(FieldMapData::Large(set_mut)) = Arc::get_mut(arc) {
+                let (removed, mut vec) = if let Some(FieldMapData::Large(set_mut)) =
+                    Arc::get_mut(arc)
+                {
                     let removed = set_mut.take(key).expect("checked entry exists above").0;
-                    let mut vec: Vec<Arc<FieldEntry>> = set_mut.drain().map(|ke| ke.0).collect();
-                    vec.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-                    *arc = Arc::new(FieldMapData::Small(vec));
-                    removed
+                    let vec: Vec<Arc<FieldEntry>> = set_mut.drain().map(|ke| ke.0).collect();
+                    (removed, vec)
                 } else {
                     let FieldMapData::Large(set) = &**arc else {
                         unreachable!("inner remained Large");
                     };
                     let removed = Arc::clone(&set.get(key).expect("checked entry exists above").0);
-                    let mut vec: Vec<Arc<FieldEntry>> = set
+                    let vec: Vec<Arc<FieldEntry>> = set
                         .iter()
                         .filter(|ke| ke.0.key != key)
                         .map(|ke| Arc::clone(&ke.0))
                         .collect();
-                    vec.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-                    *arc = Arc::new(FieldMapData::Small(vec));
-                    removed
-                }
+                    (removed, vec)
+                };
+                vec.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+                *arc = Arc::new(FieldMapData::Small(vec));
+                removed
             }
             RemovePlan::LargeKeep => {
                 let FieldMapData::Large(set_mut) = Arc::make_mut(arc) else {
@@ -723,13 +723,10 @@ impl FieldMap {
     #[doc(hidden)]
     pub fn proto_encode(&self, tag: u32, buf: &mut impl BufMut) {
         for entry in self.iter_entries() {
-            let entry_len = entry_encoded_len(entry);
+            let entry_len = entry_fields_encoded_len(&entry.key, &entry.value);
             encode_key(tag, WireType::LengthDelimited, buf);
             encode_varint(entry_len as u64, buf);
-            if !entry.key.is_empty() {
-                string::encode(MAP_ENTRY_KEY_TAG, &entry.key, buf);
-            }
-            message::encode(MAP_ENTRY_VALUE_TAG, &entry.value, buf);
+            encode_entry_fields(&entry.key, &entry.value, buf);
         }
     }
 
@@ -738,7 +735,7 @@ impl FieldMap {
     pub fn proto_encoded_len(&self, tag: u32) -> usize {
         self.iter_entries()
             .map(|entry| {
-                let entry_len = entry_encoded_len(entry);
+                let entry_len = entry_fields_encoded_len(&entry.key, &entry.value);
                 key_len(tag) + encoded_len_varint(entry_len as u64) + entry_len
             })
             .sum()
@@ -832,9 +829,6 @@ fn dedup_small_vs_small(
                 j += 1;
             }
         }
-    }
-    if i < cur_vec.len() || j < prev_vec.len() {
-        all_equal = false;
     }
     all_equal
 }
@@ -1213,6 +1207,21 @@ mod tests {
         cur
     }
 
+    fn wrap_next_levels(levels: usize, inner: FieldMap) -> FieldMap {
+        let mut cur = inner;
+        for _ in 0..levels {
+            cur = FieldMap::from([("next".to_string(), Value::map(cur))]);
+        }
+        cur
+    }
+
+    fn descend_next(mut map: &FieldMap, hops: usize) -> &FieldMap {
+        for _ in 0..hops {
+            map = map["next"].as_map().unwrap();
+        }
+        map
+    }
+
     #[gtest]
     fn empty_canonical_state_and_constructors() {
         const EMPTY: FieldMap = FieldMap::new();
@@ -1479,6 +1488,33 @@ mod tests {
         drop(it_shared);
         let small2_collected: BTreeMap<String, Value> = small2.into_iter().collect();
         expect_eq!(small2_collected.len(), 4);
+
+        // Exact `.len()` and `.size_hint()` across Empty, Small, and Large for all iterators.
+        fn assert_exact_iter<I: ExactSizeIterator>(mut it: I, expected: usize) {
+            expect_eq!(it.len(), expected);
+            expect_eq!(it.size_hint(), (expected, Some(expected)));
+            for rem in (0..expected).rev() {
+                expect_true!(it.next().is_some());
+                expect_eq!(it.len(), rem);
+                expect_eq!(it.size_hint(), (rem, Some(rem)));
+            }
+            expect_true!(it.next().is_none());
+            expect_eq!(it.len(), 0);
+            expect_eq!(it.size_hint(), (0, Some(0)));
+            expect_true!(it.next().is_none());
+        }
+
+        for map in [
+            FieldMap::new(),
+            make_small_or_large(5, 100),
+            make_small_or_large(40, 0),
+        ] {
+            let n = map.len();
+            assert_exact_iter(map.iter_entries(), n);
+            assert_exact_iter(map.iter(), n);
+            assert_exact_iter(map.keys(), n);
+            assert_exact_iter(map.values(), n);
+        }
     }
 
     #[gtest]
@@ -1548,6 +1584,26 @@ mod tests {
             })
             .unwrap();
         h3.join().unwrap();
+
+        // 4. FunctionValue with empty `args` and 5,000-level MapValue inside `options`.
+        let h4 = thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let mut cur = FieldMap::from([("leaf".to_string(), Value::boolean(true))]);
+                for _ in 0..DEPTH {
+                    let func = Value {
+                        value_type: Some(ValueType::FunctionValue(Box::new(Function {
+                            name:    "f".to_string(),
+                            args:    vec![],
+                            options: HashMap::from([("opt".to_string(), Value::map(cur))]),
+                        }))),
+                    };
+                    cur = FieldMap::from([("wrap".to_string(), func)]);
+                }
+                drop(cur);
+            })
+            .unwrap();
+        h4.join().unwrap();
     }
 
     #[gtest]
@@ -1557,6 +1613,25 @@ mod tests {
         let large_b = make_small_or_large(40, 1);
         expect_ne!(large_a, large_b);
         expect_eq!(large_a.cmp_semantic(&large_b), Ordering::Less);
+
+        // Separately built equal Large (> 32 keys) maps with distinct Arcs & numeric equivalence.
+        let mut large_eq_a = make_small_or_large(40, 0);
+        let mut large_eq_b = make_small_or_large(40, 0);
+        large_eq_a.insert("k_001".to_string(), Value::integer(1));
+        large_eq_b.insert("k_001".to_string(), Value::double(1.0));
+        expect_true!(matches!(
+            large_eq_a.inner.as_deref(),
+            Some(FieldMapData::Large(_))
+        ));
+        expect_true!(matches!(
+            large_eq_b.inner.as_deref(),
+            Some(FieldMapData::Large(_))
+        ));
+        expect_false!(large_eq_a.ptr_eq(&large_eq_b));
+        expect_eq!(large_eq_a, large_eq_b);
+        expect_eq!(large_eq_b, large_eq_a);
+        expect_eq!(large_eq_a.cmp_semantic(&large_eq_b), Ordering::Equal);
+        expect_false!(Value::fields_storage_eq(&large_eq_a, &large_eq_b));
 
         // Cross-tier 17..=32 (Small vs Large) semantic equality & ordering.
         let small_20 = make_small_or_large(20, 0);
@@ -1625,11 +1700,20 @@ mod tests {
         let non_empty = make_small_or_large(2, 0);
         expect_true!(empty.dedup_against(&FieldMap::new()));
         expect_false!(empty.dedup_against(&non_empty));
+        let mut non_empty_unique = make_small_or_large(2, 0);
+        expect_false!(non_empty_unique.dedup_against(&FieldMap::new()));
+        expect_eq!(non_empty_unique.len(), 2);
         let mut non_empty_copy = non_empty.clone();
         expect_true!(non_empty_copy.dedup_against(&non_empty));
         expect_true!(non_empty_copy.ptr_eq(&non_empty));
 
-        // 2. Cross-tier 20-entry Small <-> Large full, partial, and unequal-length dedup.
+        // 2. Small <-> Small and cross-tier 20-entry Small <-> Large full, partial, and
+        //    unequal-length dedup.
+        let small_4 = make_small_or_large(4, 0);
+        let mut small_4_eq = make_small_or_large(4, 0);
+        expect_true!(small_4_eq.dedup_against(&small_4));
+        expect_true!(small_4_eq.ptr_eq(&small_4));
+
         let small_20 = make_small_or_large(20, 0);
         let mut large_20_eq = force_large_map(20, 0);
         expect_true!(large_20_eq.dedup_against(&small_20));
@@ -1711,7 +1795,8 @@ mod tests {
                 .unwrap()
         ));
 
-        // 3. Same-length disjoint keys (Small and Large) must never return true.
+        // 3. Same-length disjoint and partially-overlapping keys (Small and Large) must never
+        //    return true.
         let d1 = FieldMap::from([
             ("a".to_string(), Value::integer(1)),
             ("b".to_string(), Value::integer(2)),
@@ -1721,6 +1806,25 @@ mod tests {
             ("d".to_string(), Value::integer(2)),
         ]);
         expect_false!(d2.dedup_against(&d1));
+        let mut d1_cur = FieldMap::from([
+            ("a".to_string(), Value::integer(1)),
+            ("b".to_string(), Value::integer(2)),
+        ]);
+        expect_false!(d1_cur.dedup_against(&d2));
+
+        let overlap_prev = FieldMap::from([
+            ("b".to_string(), Value::integer(1)),
+            ("c".to_string(), Value::integer(9)),
+        ]);
+        let mut overlap_cur = FieldMap::from([
+            ("a".to_string(), Value::integer(1)),
+            ("c".to_string(), Value::integer(9)),
+        ]);
+        expect_false!(overlap_cur.dedup_against(&overlap_prev));
+        expect_true!(Arc::ptr_eq(
+            overlap_cur.get_entry("c").unwrap(),
+            overlap_prev.get_entry("c").unwrap(),
+        ));
 
         let mut large_disjoint_a = FieldMap::new();
         let mut large_disjoint_b = FieldMap::new();
@@ -1793,6 +1897,44 @@ mod tests {
             branch_cur.get_entry("same").unwrap(),
             branch_prev.get_entry("same").unwrap()
         ));
+
+        // Exact depth = 63 vs depth = 64 boundary for partially equal nested siblings.
+        let make_boundary_leaf = |diff_val: i64| {
+            FieldMap::from([
+                (
+                    "keep".to_string(),
+                    Value::map(FieldMap::from([("v".to_string(), Value::integer(1))])),
+                ),
+                ("diff".to_string(), Value::integer(diff_val)),
+            ])
+        };
+        let prev_63 = wrap_next_levels(63, make_boundary_leaf(1));
+        let mut cur_63 = wrap_next_levels(63, make_boundary_leaf(2));
+        expect_false!(cur_63.dedup_against(&prev_63));
+        expect_true!(Arc::ptr_eq(
+            descend_next(&cur_63, 63).get_entry("keep").unwrap(),
+            descend_next(&prev_63, 63).get_entry("keep").unwrap(),
+        ));
+
+        let prev_64 = wrap_next_levels(64, make_boundary_leaf(1));
+        let mut cur_64 = wrap_next_levels(64, make_boundary_leaf(2));
+        expect_false!(cur_64.dedup_against(&prev_64));
+        expect_false!(Arc::ptr_eq(
+            descend_next(&cur_64, 64).get_entry("keep").unwrap(),
+            descend_next(&prev_64, 64).get_entry("keep").unwrap(),
+        ));
+
+        // Unequal 5,000-level MapValue dedup_against on a 512 KiB worker stack.
+        let deep_dedup_handle = thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let deep_a = make_deep_pure_map(5_000, Value::integer(1));
+                let mut deep_b = make_deep_pure_map(5_000, Value::integer(2));
+                assert!(!deep_b.dedup_against(&deep_a));
+                assert!(!Value::fields_storage_eq(&deep_b, &deep_a));
+            })
+            .unwrap();
+        deep_dedup_handle.join().unwrap();
 
         // 6. strong_count > 1 outer map handle and inner FieldEntry handle.
         let prev_shared = FieldMap::from([
@@ -1898,6 +2040,8 @@ mod tests {
             serde_json::from_str::<FieldMap>(r#"{"k":null}"#),
             err(anything())
         );
+        let type_err = serde_json::from_str::<FieldMap>("[]").unwrap_err();
+        expect_that!(type_err.to_string(), contains_substring("a map"));
 
         // ProtoMapEntry encode_raw, encoded_len, clear, and unknown tag skipping.
         let mut raw_entry = ProtoMapEntry {

@@ -2319,4 +2319,132 @@ mod tests {
         assert!(unshared_adj.unchanged_deep_cloned_logical_bytes > 0);
         assert_adjacent_invariants(unshared_adj, cnt_bytes, cnt_bytes);
     }
+
+    #[tokio::test]
+    async fn pair_state_unequal_length_array_transitions_fall_back_to_unshared() {
+        let project = test_project();
+        let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+
+        // 1. Growing `[1]` -> `[1, "extra"]`: trailing element must not be dropped by `.zip()`.
+        let d_grow: DocumentRef = format!("{root}/arr_grow/d1").parse().unwrap();
+        db.update_doc(
+            &d_grow,
+            FieldMap::from([("arr".to_string(), Value::array(vec![Value::integer(1)]))]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_doc(
+            &d_grow,
+            FieldMap::from([(
+                "arr".to_string(),
+                Value::array(vec![Value::integer(1), Value::string("extra")]),
+            )]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 2. Shrinking `[shared_map, 1]` -> `[shared_map]`: element `[0]` must fall back to
+        //    `PairState::Unshared` rather than pairing as `SharedAncestor`.
+        let shared_map = Value::map(FieldMap::from([("inner".to_string(), Value::integer(42))]));
+        let d_shrink: DocumentRef = format!("{root}/arr_shrink/d1").parse().unwrap();
+        db.update_doc(
+            &d_shrink,
+            FieldMap::from([(
+                "arr".to_string(),
+                Value::array(vec![shared_map.clone(), Value::integer(1)]),
+            )]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_doc(
+            &d_shrink,
+            FieldMap::from([("arr".to_string(), Value::array(vec![shared_map]))]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let summary = project.usage_summary(None).await.unwrap();
+        let db_sum = &summary.live_databases[0];
+        let find_col = |name: &str| {
+            db_sum
+                .collections
+                .iter()
+                .find(|c| c.path_template == name)
+                .unwrap()
+        };
+
+        let grow_col = find_col("arr_grow");
+        let grow_expected_bytes = ("arr".len() + 8 + "extra".len()) as u64;
+        assert_eq!(grow_col.live_payload.field_key_bytes, "arr".len() as u64);
+        assert_eq!(
+            grow_col.live_payload.by_value_type.array,
+            ValueTypeMetrics {
+                count: 1,
+                logical_bytes: 0,
+            }
+        );
+        assert_eq!(
+            grow_col.live_payload.by_value_type.integer,
+            ValueTypeMetrics {
+                count: 1,
+                logical_bytes: 8,
+            }
+        );
+        assert_eq!(
+            grow_col.live_payload.by_value_type.string,
+            ValueTypeMetrics {
+                count: 1,
+                logical_bytes: "extra".len() as u64,
+            }
+        );
+        assert_eq!(
+            grow_col.live_payload.total_logical_bytes,
+            grow_expected_bytes
+        );
+
+        let grow_adj = grow_col.adjacent_version_comparisons;
+        assert_eq!(grow_adj.compared_transitions, 1);
+        assert_eq!(grow_adj.compared_fields, 1);
+        assert_eq!(grow_adj.unchanged_fields, 0);
+        assert_eq!(grow_adj.compared_logical_bytes, grow_expected_bytes);
+        assert_eq!(grow_adj.unchanged_logical_bytes, 0);
+        assert_eq!(
+            grow_adj.compared_deep_cloned_logical_bytes,
+            grow_expected_bytes
+        );
+        assert_eq!(grow_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(grow_adj, grow_expected_bytes, grow_expected_bytes);
+
+        let shrink_col = find_col("arr_shrink");
+        let shrink_expected_bytes = ("arr".len() + "inner".len() + 8) as u64;
+        assert_eq!(
+            shrink_col.live_payload.total_logical_bytes,
+            shrink_expected_bytes
+        );
+        let shrink_adj = shrink_col.adjacent_version_comparisons;
+        assert_eq!(shrink_adj.compared_transitions, 1);
+        assert_eq!(shrink_adj.compared_fields, 1);
+        assert_eq!(shrink_adj.unchanged_fields, 0);
+        assert_eq!(shrink_adj.compared_logical_bytes, shrink_expected_bytes);
+        assert_eq!(shrink_adj.unchanged_logical_bytes, 0);
+        assert_eq!(
+            shrink_adj.compared_deep_cloned_logical_bytes,
+            shrink_expected_bytes
+        );
+        assert_eq!(shrink_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(shrink_adj, shrink_expected_bytes, shrink_expected_bytes);
+    }
 }
