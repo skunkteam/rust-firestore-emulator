@@ -96,7 +96,12 @@ pub async fn seed(
         | ScenarioKey::MvccPointGetLatest
         | ScenarioKey::MvccPointGetReadTime
         | ScenarioKey::MvccPartialUpdateNestedMaps
-        | ScenarioKey::MvccBatchGetSingle => mvcc::seed(key, mode, &db, &mut state).await?,
+        | ScenarioKey::MvccBatchGetSingle
+        | ScenarioKey::MvccPartialUpdateNestedSubfields
+        | ScenarioKey::MvccSetOverwritePartialChange
+        | ScenarioKey::MvccSingleVersionNestedMaps => {
+            mvcc::seed(key, mode, &db, &mut state).await?
+        }
         ScenarioKey::VectorsStoragePartialUpdate
         | ScenarioKey::VectorsFindNearestCosineStandard
         | ScenarioKey::VectorsFindNearestCosineEnterprise
@@ -145,7 +150,10 @@ pub async fn run_measured(
         | ScenarioKey::MvccPointGetLatest
         | ScenarioKey::MvccPointGetReadTime
         | ScenarioKey::MvccPartialUpdateNestedMaps
-        | ScenarioKey::MvccBatchGetSingle => mvcc::run_measured(key, mode, state).await,
+        | ScenarioKey::MvccBatchGetSingle
+        | ScenarioKey::MvccPartialUpdateNestedSubfields
+        | ScenarioKey::MvccSetOverwritePartialChange
+        | ScenarioKey::MvccSingleVersionNestedMaps => mvcc::run_measured(key, mode, state).await,
         ScenarioKey::VectorsStoragePartialUpdate
         | ScenarioKey::VectorsFindNearestCosineStandard
         | ScenarioKey::VectorsFindNearestCosineEnterprise
@@ -217,7 +225,12 @@ pub async fn verify_smoke_scenario(
         | ScenarioKey::MvccPointGetLatest
         | ScenarioKey::MvccPointGetReadTime
         | ScenarioKey::MvccPartialUpdateNestedMaps
-        | ScenarioKey::MvccBatchGetSingle => mvcc::verify_smoke(key, mode, &mut state).await,
+        | ScenarioKey::MvccBatchGetSingle
+        | ScenarioKey::MvccPartialUpdateNestedSubfields
+        | ScenarioKey::MvccSetOverwritePartialChange
+        | ScenarioKey::MvccSingleVersionNestedMaps => {
+            mvcc::verify_smoke(key, mode, &mut state).await
+        }
         ScenarioKey::VectorsStoragePartialUpdate
         | ScenarioKey::VectorsFindNearestCosineStandard
         | ScenarioKey::VectorsFindNearestCosineEnterprise

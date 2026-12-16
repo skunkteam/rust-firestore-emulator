@@ -9,6 +9,9 @@
 > [!NOTE]
 > Extends [`emulator-benchmarking-suite.md`](./emulator-benchmarking-suite.md) and builds on empirical telemetry from [`emulator-live-usage-summary.md`](./emulator-live-usage-summary.md) (`GET /emulator/v1/usage-summary`). All benchmark additions (`22`–`25`) are strictly additive so existing baselines for scenarios `1`–`21` remain directly comparable. `## Empirical Findings` below records the pre-PR-2 `96 B` `Value` baseline; see [Prioritized Optimization Tracks](#prioritized-optimization-tracks) for PR 2's `56 B` update.
 
+> [!NOTE]
+> Further extended by PR 3a in [`mvcc-structural-sharing.md`](./mvcc-structural-sharing.md): additively expands `crates/emulator-bench` from `25` to `28` scenarios (`#26` `mvcc/partial_update_nested_subfields/standard`, `#27` `mvcc/set_overwrite_partial_change/standard`, and `#28` `mvcc/single_version_nested_maps/standard`) while preserving `#1`–`#25` for baseline comparability.
+
 ## Overview
 
 [`emulator-benchmarking-suite.md`](./emulator-benchmarking-suite.md) established `crates/emulator-bench` with 21 synthetic scenarios across five suites (`mvcc`, `vectors`, `queries`, `listeners`, `multi_service`). While those scenarios enabled PR 1 ([`compact-vector-memory.md`](./compact-vector-memory.md)) to replace uncompacted `VectorValue` storage (`Vec<Value>` -> `Arc<[f64]>`), they were authored before empirical telemetry existed for real multi-service application stacks.

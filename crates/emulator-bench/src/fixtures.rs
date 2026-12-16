@@ -58,6 +58,9 @@ pub(crate) const COL_MVCC_UNTOUCHED: &str = "col_mvcc_untouched";
 pub(crate) const COL_MVCC_BLOBS: &str = "col_mvcc_blobs";
 pub(crate) const COL_MVCC_VERSIONS: &str = "col_mvcc_versions";
 pub(crate) const COL_MVCC_NESTED_MAPS: &str = "col_mvcc_nested_maps";
+pub(crate) const COL_MVCC_NESTED_SUBFIELDS: &str = "col_mvcc_nested_subfields";
+pub(crate) const COL_MVCC_SET_OVERWRITE: &str = "col_mvcc_set_overwrite";
+pub(crate) const COL_MVCC_SINGLE_VERSION: &str = "col_mvcc_single_version";
 pub(crate) const COL_VEC_UPDATE: &str = "col_vec_update";
 pub(crate) const COL_VEC_1536: &str = "col_vec_1536";
 pub(crate) const COL_VEC_768: &str = "col_vec_768";
@@ -179,6 +182,13 @@ impl InternedIds {
     }
 }
 
+fn balanced_mvcc_write_docs(key: ScenarioKey) -> usize {
+    match key.descriptor().scale(ScaleMode::Balanced) {
+        ScenarioScale::MvccWrite { docs, .. } => docs,
+        _ => unreachable!(),
+    }
+}
+
 /// Parses and retains [`RootRef`], [`CollectionRef`], and [`DocumentRef`] values for the entire
 /// bounded ID vocabulary across Suites 1–5 without touching `project.database(root)`.
 ///
@@ -191,20 +201,8 @@ impl InternedIds {
 /// parsing (impossible for valid `RootRef` values).
 #[must_use]
 pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
-    let mvcc_untouched_docs = match ScenarioKey::MvccPartialUpdateUntouched
-        .descriptor()
-        .scale(ScaleMode::Balanced)
-    {
-        ScenarioScale::MvccWrite { docs, .. } => docs,
-        _ => unreachable!(),
-    };
-    let mvcc_blobs_docs = match ScenarioKey::MvccMutatedBytes950k
-        .descriptor()
-        .scale(ScaleMode::Balanced)
-    {
-        ScenarioScale::MvccWrite { docs, .. } => docs,
-        _ => unreachable!(),
-    };
+    let mvcc_untouched_docs = balanced_mvcc_write_docs(ScenarioKey::MvccPartialUpdateUntouched);
+    let mvcc_blobs_docs = balanced_mvcc_write_docs(ScenarioKey::MvccMutatedBytes950k);
     let mvcc_versions_docs = [
         ScenarioKey::MvccPointGetLatest,
         ScenarioKey::MvccPointGetReadTime,
@@ -217,11 +215,16 @@ pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
     })
     .max()
     .unwrap_or(0);
-    let mvcc_nested_maps_docs = match ScenarioKey::MvccPartialUpdateNestedMaps
+    let mvcc_nested_maps_docs = balanced_mvcc_write_docs(ScenarioKey::MvccPartialUpdateNestedMaps);
+    let mvcc_nested_subfields_docs =
+        balanced_mvcc_write_docs(ScenarioKey::MvccPartialUpdateNestedSubfields);
+    let mvcc_set_overwrite_docs =
+        balanced_mvcc_write_docs(ScenarioKey::MvccSetOverwritePartialChange);
+    let mvcc_single_version_docs = match ScenarioKey::MvccSingleVersionNestedMaps
         .descriptor()
         .scale(ScaleMode::Balanced)
     {
-        ScenarioScale::MvccWrite { docs, .. } => docs,
+        ScenarioScale::MvccInsert { docs, .. } => docs,
         _ => unreachable!(),
     };
 
@@ -345,7 +348,7 @@ pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
         },
     );
 
-    let total_collections = 10
+    let total_collections = 13
         + 1
         + query_parents
         + 1
@@ -357,6 +360,9 @@ pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
         + mvcc_blobs_docs
         + mvcc_versions_docs
         + mvcc_nested_maps_docs
+        + mvcc_nested_subfields_docs
+        + mvcc_set_overwrite_docs
+        + mvcc_single_version_docs
         + vec_update_docs
         + vec_1536_docs
         + vec_768_docs
@@ -393,6 +399,13 @@ pub fn pre_intern_ids(root: &RootRef) -> InternedIds {
     intern_range(COL_MVCC_BLOBS, mvcc_blobs_docs, doc_id);
     intern_range(COL_MVCC_VERSIONS, mvcc_versions_docs, doc_id);
     intern_range(COL_MVCC_NESTED_MAPS, mvcc_nested_maps_docs, doc_id);
+    intern_range(
+        COL_MVCC_NESTED_SUBFIELDS,
+        mvcc_nested_subfields_docs,
+        doc_id,
+    );
+    intern_range(COL_MVCC_SET_OVERWRITE, mvcc_set_overwrite_docs, doc_id);
+    intern_range(COL_MVCC_SINGLE_VERSION, mvcc_single_version_docs, doc_id);
 
     // Suite 2 (`vectors`)
     intern_range(COL_VEC_UPDATE, vec_update_docs, doc_id);
@@ -796,9 +809,22 @@ pub(crate) fn build_mvcc_nested_maps_seed_writes(
     payload_bytes: usize,
     rng: &mut SplitMix64,
 ) -> Vec<Write> {
+    build_mvcc_nested_maps_seed_writes_in(root, COL_MVCC_NESTED_MAPS, docs, payload_bytes, rng)
+}
+
+/// Builds short-string nested-map task document `Write` operations inside `collection` (~636 B
+/// logical: 10 top-level fields containing 5 nested maps across 2 levels).
+#[must_use]
+pub(crate) fn build_mvcc_nested_maps_seed_writes_in(
+    root: &RootRef,
+    collection: &str,
+    docs: usize,
+    payload_bytes: usize,
+    rng: &mut SplitMix64,
+) -> Vec<Write> {
     (0..docs)
         .map(|idx| {
-            let name = doc_path(root, COL_MVCC_NESTED_MAPS, &doc_id(idx));
+            let name = doc_path(root, collection, &doc_id(idx));
             let task_id = rng.ascii_string(payload_bytes);
             let correlation_id = rng.ascii_string(payload_bytes);
             let trace_id = rng.ascii_string(payload_bytes);
@@ -858,6 +884,169 @@ pub(crate) fn build_mvcc_nested_maps_seed_writes(
         .collect()
 }
 
+/// Builds seed `Write` operations for Suite 1 `mvcc/partial_update_nested_subfields`
+/// (`col_mvcc_nested_subfields`) with nested `state.{code, retry_count, log, meta}` and
+/// 3-level `counters.jobs.{default, other}`.
+#[must_use]
+pub(crate) fn build_mvcc_nested_subfields_seed_writes(
+    root: &RootRef,
+    docs: usize,
+    payload_bytes: usize,
+    rng: &mut SplitMix64,
+) -> Vec<Write> {
+    (0..docs)
+        .map(|idx| {
+            let name = doc_path(root, COL_MVCC_NESTED_SUBFIELDS, &doc_id(idx));
+            let task_id = rng.ascii_string(32);
+            let log = rng.ascii_string(payload_bytes);
+            let fields = fields!({
+                "rev": 0i64,
+                "task_id": task_id,
+                "state": {
+                    "code": "queued",
+                    "retry_count": 0i64,
+                    "log": log,
+                    "meta": {
+                        "worker": format!("worker_{}", idx % 8),
+                        "region": "europe-west4",
+                    },
+                },
+                "counters": {
+                    "jobs": {
+                        "default": {
+                            "runs": 0i64,
+                            "ok": 0i64,
+                        },
+                        "other": {
+                            "runs": 0i64,
+                            "ok": 0i64,
+                        },
+                    },
+                },
+            });
+            update_write(name, fields, None)
+        })
+        .collect()
+}
+
+/// Builds pre-encoded dotted partial-update `CommitRequest` frames
+/// (`update_mask: ["state.code", "state.retry_count", "counters.jobs.default.runs"]`) across
+/// `col_mvcc_nested_subfields`.
+#[must_use]
+pub(crate) fn build_nested_subfields_partial_update_requests(
+    root: &RootRef,
+    docs: usize,
+    updates: usize,
+) -> Vec<RawRequest> {
+    let db = database_name(root);
+    let mut requests = Vec::with_capacity(docs * updates);
+    for rev in 1..=updates {
+        let code = format!("step_{}", rev % 4);
+        let rev_i64 = to_i64(rev);
+        for idx in 0..docs {
+            let name = doc_path(root, COL_MVCC_NESTED_SUBFIELDS, &doc_id(idx));
+            let write = update_write(
+                name,
+                fields!({
+                    "state": {
+                        "code": code.clone(),
+                        "retry_count": rev_i64,
+                    },
+                    "counters": {
+                        "jobs": {
+                            "default": {
+                                "runs": rev_i64,
+                            },
+                        },
+                    },
+                }),
+                Some(vec![
+                    "state.code",
+                    "state.retry_count",
+                    "counters.jobs.default.runs",
+                ]),
+            );
+            requests.push(commit_request(db.clone(), vec![write], Vec::new()));
+        }
+    }
+    requests
+}
+
+/// Builds initial seed `Write`s and full-document `set()` overwrite `CommitRequest`s
+/// (`update_mask: None`) for Suite 1 `mvcc/set_overwrite_partial_change`
+/// (`col_mvcc_set_overwrite`), mutating only `rev` and `state.code` across rounds while
+/// repeating identical `state.log`, `state.meta`, `routing`, and `metadata` subtrees.
+#[must_use]
+pub(crate) fn build_mvcc_set_overwrite_workload(
+    root: &RootRef,
+    docs: usize,
+    updates: usize,
+    payload_bytes: usize,
+    rng: &mut SplitMix64,
+) -> (Vec<Write>, Vec<RawRequest>) {
+    struct DocTemplate {
+        name:     String,
+        log:      String,
+        meta:     Value,
+        routing:  Value,
+        metadata: Value,
+    }
+
+    let make_fields = |tpl: &DocTemplate, rev: i64, code: String| {
+        fields!({
+            "rev": rev,
+            "state": {
+                "code": code,
+                "log": tpl.log.clone(),
+                "meta": tpl.meta.clone(),
+            },
+            "routing": tpl.routing.clone(),
+            "metadata": tpl.metadata.clone(),
+        })
+    };
+
+    let templates: Vec<DocTemplate> = (0..docs)
+        .map(|idx| DocTemplate {
+            name:     doc_path(root, COL_MVCC_SET_OVERWRITE, &doc_id(idx)),
+            log:      rng.ascii_string(payload_bytes),
+            meta:     Value::map(fields!({
+                "worker": format!("worker_{}", idx % 8),
+                "region": "europe-west4",
+            })),
+            routing:  Value::map(fields!({
+                "service": format!("svc_{:02}", idx % 35),
+                "queue": "tasks",
+            })),
+            metadata: Value::map(fields!({
+                "schema": "v1",
+                "tenant": format!("tenant_{}", idx % 8),
+            })),
+        })
+        .collect();
+
+    let seed_writes = templates
+        .iter()
+        .map(|tpl| {
+            let fields = make_fields(tpl, 0, "queued".to_owned());
+            update_write(tpl.name.clone(), fields, None)
+        })
+        .collect();
+
+    let db = database_name(root);
+    let mut requests = Vec::with_capacity(docs * updates);
+    for rev in 1..=updates {
+        let code = format!("step_{}", rev % 4);
+        let rev_i64 = to_i64(rev);
+        for tpl in &templates {
+            let fields = make_fields(tpl, rev_i64, code.clone());
+            let write = update_write(tpl.name.clone(), fields, None);
+            requests.push(commit_request(db.clone(), vec![write], Vec::new()));
+        }
+    }
+
+    (seed_writes, requests)
+}
+
 /// Builds pre-encoded partial-update `CommitRequest` frames (`update_mask: ["rev", "status"]`)
 /// across `col_mvcc_nested_maps`.
 #[must_use]
@@ -899,6 +1088,21 @@ pub(crate) fn build_get_document_request(
         request_options: None,
     };
     RawRequest::new(RPC_GET_DOCUMENT, &req)
+}
+
+/// Builds a pre-encoded unfiltered `RunQueryRequest` scanning `collection`.
+#[must_use]
+pub(crate) fn build_collection_scan_request(root: &RootRef, collection: &str) -> RawRequest {
+    let req = RunQueryRequest {
+        parent: root.to_string(),
+        explain_options: None,
+        query_type: Some(run_query_request::QueryType::StructuredQuery(
+            structured_query(collection, false, None, None, Vec::new(), None, None),
+        )),
+        consistency_selector: None,
+        request_options: None,
+    };
+    RawRequest::new(RPC_RUN_QUERY, &req)
 }
 
 /// Builds a pre-encoded `BatchGetDocumentsRequest` for `documents`.

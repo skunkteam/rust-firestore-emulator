@@ -1,6 +1,6 @@
 //! Canonical benchmark scenario catalog, scale specifications, and Criterion path mapping.
 //!
-//! All 25 benchmark scenarios across the five workload suites are registered once in [`SCENARIOS`],
+//! All 28 benchmark scenarios across the five workload suites are registered once in [`SCENARIOS`],
 //! with strongly typed scale geometry provided by [`ScenarioScale`] so workload generators,
 //! suite runners, snapshot provenance, and human-readable denominators share one source of truth.
 
@@ -182,7 +182,7 @@ impl fmt::Display for SuiteFilter {
     }
 }
 
-/// Canonical identifiers for all 25 benchmark scenarios in inventory order.
+/// Canonical identifiers for all 28 benchmark scenarios in inventory order.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScenarioKey {
@@ -198,6 +198,12 @@ pub enum ScenarioKey {
     MvccPartialUpdateNestedMaps,
     /// `mvcc/batch_get_single/standard`
     MvccBatchGetSingle,
+    /// `mvcc/partial_update_nested_subfields/standard`
+    MvccPartialUpdateNestedSubfields,
+    /// `mvcc/set_overwrite_partial_change/standard`
+    MvccSetOverwritePartialChange,
+    /// `mvcc/single_version_nested_maps/standard`
+    MvccSingleVersionNestedMaps,
     /// `vectors/storage_partial_update/standard`
     VectorsStoragePartialUpdate,
     /// `vectors/find_nearest_cosine/standard`
@@ -249,25 +255,28 @@ impl ScenarioKey {
             Self::MvccPointGetReadTime => &SCENARIOS[3],
             Self::MvccPartialUpdateNestedMaps => &SCENARIOS[4],
             Self::MvccBatchGetSingle => &SCENARIOS[5],
-            Self::VectorsStoragePartialUpdate => &SCENARIOS[6],
-            Self::VectorsFindNearestCosineStandard => &SCENARIOS[7],
-            Self::VectorsFindNearestCosineEnterprise => &SCENARIOS[8],
-            Self::VectorsFindNearestEuclideanPrefilter => &SCENARIOS[9],
-            Self::VectorsFindNearestDotProduct => &SCENARIOS[10],
-            Self::VectorsFindNearestPipeline => &SCENARIOS[11],
-            Self::QueriesStructuredFull => &SCENARIOS[12],
-            Self::QueriesStructuredProjected => &SCENARIOS[13],
-            Self::QueriesAllDescendants => &SCENARIOS[14],
-            Self::QueriesAggregationStandard => &SCENARIOS[15],
-            Self::QueriesAggregationEnterprise => &SCENARIOS[16],
-            Self::QueriesPipelineFilterSortLimit => &SCENARIOS[17],
-            Self::QueriesHighCollectionCount => &SCENARIOS[18],
-            Self::ListenersManyListenersFewDocs => &SCENARIOS[19],
-            Self::ListenersFewListenersManyDocsEnterLeave => &SCENARIOS[20],
-            Self::ListenersFewListenersManyDocsOrderedReset => &SCENARIOS[21],
-            Self::ListenersCrossServiceFanOut => &SCENARIOS[22],
-            Self::MultiServiceSimulatedStackStandard => &SCENARIOS[23],
-            Self::MultiServiceSimulatedStackEnterprise => &SCENARIOS[24],
+            Self::MvccPartialUpdateNestedSubfields => &SCENARIOS[6],
+            Self::MvccSetOverwritePartialChange => &SCENARIOS[7],
+            Self::MvccSingleVersionNestedMaps => &SCENARIOS[8],
+            Self::VectorsStoragePartialUpdate => &SCENARIOS[9],
+            Self::VectorsFindNearestCosineStandard => &SCENARIOS[10],
+            Self::VectorsFindNearestCosineEnterprise => &SCENARIOS[11],
+            Self::VectorsFindNearestEuclideanPrefilter => &SCENARIOS[12],
+            Self::VectorsFindNearestDotProduct => &SCENARIOS[13],
+            Self::VectorsFindNearestPipeline => &SCENARIOS[14],
+            Self::QueriesStructuredFull => &SCENARIOS[15],
+            Self::QueriesStructuredProjected => &SCENARIOS[16],
+            Self::QueriesAllDescendants => &SCENARIOS[17],
+            Self::QueriesAggregationStandard => &SCENARIOS[18],
+            Self::QueriesAggregationEnterprise => &SCENARIOS[19],
+            Self::QueriesPipelineFilterSortLimit => &SCENARIOS[20],
+            Self::QueriesHighCollectionCount => &SCENARIOS[21],
+            Self::ListenersManyListenersFewDocs => &SCENARIOS[22],
+            Self::ListenersFewListenersManyDocsEnterLeave => &SCENARIOS[23],
+            Self::ListenersFewListenersManyDocsOrderedReset => &SCENARIOS[24],
+            Self::ListenersCrossServiceFanOut => &SCENARIOS[25],
+            Self::MultiServiceSimulatedStackStandard => &SCENARIOS[26],
+            Self::MultiServiceSimulatedStackEnterprise => &SCENARIOS[27],
         }
     }
 
@@ -280,13 +289,21 @@ impl ScenarioKey {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ScenarioScale {
     /// Suite 1 write/update workloads (`mvcc/partial_update_untouched`, `mvcc/mutated_bytes_950k`,
-    /// `mvcc/partial_update_nested_maps`).
+    /// `mvcc/partial_update_nested_maps`, `mvcc/partial_update_nested_subfields`,
+    /// `mvcc/set_overwrite_partial_change`).
     MvccWrite {
         /// Number of documents seeded and updated.
         docs: usize,
         /// Number of update rounds per document.
         updates: usize,
         /// Payload string or blob byte length per document.
+        payload_bytes: usize,
+    },
+    /// Suite 1 single-version batched insert workload (`mvcc/single_version_nested_maps`).
+    MvccInsert {
+        /// Number of documents inserted during the measured run.
+        docs: usize,
+        /// Short-string payload byte length per generated field.
         payload_bytes: usize,
     },
     /// Suite 1 versioned point-get workloads (`mvcc/point_get_latest`, `mvcc/point_get_read_time`,
@@ -561,6 +578,41 @@ impl ScenarioDescriptor {
                     payload_bytes: 32,
                 }
             }
+            ScenarioKey::MvccPartialUpdateNestedSubfields => {
+                let (docs, updates) = match mode {
+                    ScaleMode::Balanced => (100, 50),
+                    ScaleMode::Quick => (20, 10),
+                    ScaleMode::Smoke => (2, 2),
+                };
+                ScenarioScale::MvccWrite {
+                    docs,
+                    updates,
+                    payload_bytes: 16 * 1024,
+                }
+            }
+            ScenarioKey::MvccSetOverwritePartialChange => {
+                let (docs, updates) = match mode {
+                    ScaleMode::Balanced => (50, 20),
+                    ScaleMode::Quick => (10, 10),
+                    ScaleMode::Smoke => (2, 2),
+                };
+                ScenarioScale::MvccWrite {
+                    docs,
+                    updates,
+                    payload_bytes: 16 * 1024,
+                }
+            }
+            ScenarioKey::MvccSingleVersionNestedMaps => {
+                let docs = match mode {
+                    ScaleMode::Balanced => 1000,
+                    ScaleMode::Quick => 250,
+                    ScaleMode::Smoke => 4,
+                };
+                ScenarioScale::MvccInsert {
+                    docs,
+                    payload_bytes: 32,
+                }
+            }
             ScenarioKey::VectorsStoragePartialUpdate => {
                 let (docs, updates, dims, category_mod) = match mode {
                     ScaleMode::Balanced => (100, 20, 1536, 10),
@@ -769,6 +821,13 @@ impl ScenarioDescriptor {
                 params.updates_or_rounds = Some(updates);
                 params.dims_or_bytes = Some(payload_bytes);
             }
+            ScenarioScale::MvccInsert {
+                docs,
+                payload_bytes,
+            } => {
+                params.docs = Some(docs);
+                params.dims_or_bytes = Some(payload_bytes);
+            }
             ScenarioScale::MvccPointGet {
                 docs, revisions, ..
             } => {
@@ -880,6 +939,7 @@ impl ScenarioDescriptor {
             | ScenarioScale::VectorWrite { docs, updates, .. } => {
                 format!("per {docs}×{updates} run")
             }
+            ScenarioScale::MvccInsert { docs, .. } => format!("per {docs}-doc insert"),
             ScenarioScale::MvccPointGet { .. } => "per RPC".to_owned(),
             ScenarioScale::VectorSearch { .. } | ScenarioScale::FlatQuery { .. }
                 if matches!(
@@ -915,8 +975,8 @@ impl ScenarioDescriptor {
     }
 }
 
-/// Canonical registry of all 25 scenarios in inventory order.
-pub const SCENARIOS: [ScenarioDescriptor; 25] = [
+/// Canonical registry of all 28 scenarios in inventory order.
+pub const SCENARIOS: [ScenarioDescriptor; 28] = [
     ScenarioDescriptor {
         key: ScenarioKey::MvccPartialUpdateUntouched,
         canonical_id: "mvcc/partial_update_untouched/standard",
@@ -970,6 +1030,33 @@ pub const SCENARIOS: [ScenarioDescriptor; 25] = [
         edition: Edition::Standard,
         dhat_scope: DhatScope::Peak,
         sampling: SamplingStrategy::Iter,
+    },
+    ScenarioDescriptor {
+        key: ScenarioKey::MvccPartialUpdateNestedSubfields,
+        canonical_id: "mvcc/partial_update_nested_subfields/standard",
+        suite: SuiteFilter::Mvcc,
+        scenario_name: "partial_update_nested_subfields",
+        edition: Edition::Standard,
+        dhat_scope: DhatScope::Retention,
+        sampling: SamplingStrategy::IterCustomFlat,
+    },
+    ScenarioDescriptor {
+        key: ScenarioKey::MvccSetOverwritePartialChange,
+        canonical_id: "mvcc/set_overwrite_partial_change/standard",
+        suite: SuiteFilter::Mvcc,
+        scenario_name: "set_overwrite_partial_change",
+        edition: Edition::Standard,
+        dhat_scope: DhatScope::Retention,
+        sampling: SamplingStrategy::IterCustomFlat,
+    },
+    ScenarioDescriptor {
+        key: ScenarioKey::MvccSingleVersionNestedMaps,
+        canonical_id: "mvcc/single_version_nested_maps/standard",
+        suite: SuiteFilter::Mvcc,
+        scenario_name: "single_version_nested_maps",
+        edition: Edition::Standard,
+        dhat_scope: DhatScope::Retention,
+        sampling: SamplingStrategy::IterCustomFlat,
     },
     ScenarioDescriptor {
         key: ScenarioKey::VectorsStoragePartialUpdate,

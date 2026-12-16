@@ -1,4 +1,4 @@
-//! Smoke integration tests verifying all 25 scenarios, catalog invariants, `wire` gRPC
+//! Smoke integration tests verifying all 28 scenarios, catalog invariants, `wire` gRPC
 //! framing/stream handling, `report` safety/rendering, CLI parsing, transaction retry recovery,
 //! and `.cargo/mutants.toml` workspace package sync.
 
@@ -234,10 +234,25 @@ async fn smoke_25_listeners_cross_service_fanout() {
     run_smoke(ScenarioKey::ListenersCrossServiceFanOut).await;
 }
 
+#[tokio::test]
+async fn smoke_26_mvcc_partial_update_nested_subfields() {
+    run_smoke(ScenarioKey::MvccPartialUpdateNestedSubfields).await;
+}
+
+#[tokio::test]
+async fn smoke_27_mvcc_set_overwrite_partial_change() {
+    run_smoke(ScenarioKey::MvccSetOverwritePartialChange).await;
+}
+
+#[tokio::test]
+async fn smoke_28_mvcc_single_version_nested_maps() {
+    run_smoke(ScenarioKey::MvccSingleVersionNestedMaps).await;
+}
+
 #[test]
 fn catalog_invariants_and_mappings() {
     let scenarios = all_scenarios();
-    assert_eq!(scenarios.len(), 25);
+    assert_eq!(scenarios.len(), 28);
 
     let mut canonical_ids = HashSet::new();
     let mut criterion_pairs = HashSet::new();
@@ -261,10 +276,10 @@ fn catalog_invariants_and_mappings() {
     }
     assert!(find_scenario("nonexistent/scenario/standard").is_none());
     let req_err = require_scenario("nonexistent/scenario/standard").unwrap_err();
-    assert!(req_err.contains("25 canonical IDs"));
+    assert!(req_err.contains("28 canonical IDs"));
 
-    assert_eq!(scenarios_for_suite(None).len(), 25);
-    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Mvcc)).len(), 6);
+    assert_eq!(scenarios_for_suite(None).len(), 28);
+    assert_eq!(scenarios_for_suite(Some(SuiteFilter::Mvcc)).len(), 9);
     assert_eq!(scenarios_for_suite(Some(SuiteFilter::Vectors)).len(), 6);
     assert_eq!(scenarios_for_suite(Some(SuiteFilter::Queries)).len(), 7);
     assert_eq!(scenarios_for_suite(Some(SuiteFilter::Listeners)).len(), 4);
@@ -297,6 +312,52 @@ fn catalog_invariants_and_mappings() {
         mvcc_nested.params(ScaleMode::Balanced).dims_or_bytes,
         Some(32)
     );
+
+    let mvcc_subfields = ScenarioKey::MvccPartialUpdateNestedSubfields.descriptor();
+    assert_eq!(
+        mvcc_subfields.denominator(ScaleMode::Balanced),
+        "per 100×50 run"
+    );
+    assert_eq!(
+        mvcc_subfields.denominator(ScaleMode::Quick),
+        "per 20×10 run"
+    );
+    assert_eq!(
+        mvcc_subfields.params(ScaleMode::Balanced).dims_or_bytes,
+        Some(16 * 1024)
+    );
+
+    let mvcc_set_overwrite = ScenarioKey::MvccSetOverwritePartialChange.descriptor();
+    assert_eq!(
+        mvcc_set_overwrite.denominator(ScaleMode::Balanced),
+        "per 50×20 run"
+    );
+    assert_eq!(
+        mvcc_set_overwrite.denominator(ScaleMode::Quick),
+        "per 10×10 run"
+    );
+    assert_eq!(
+        mvcc_set_overwrite.params(ScaleMode::Balanced).dims_or_bytes,
+        Some(16 * 1024)
+    );
+
+    let mvcc_single_ver = ScenarioKey::MvccSingleVersionNestedMaps.descriptor();
+    assert_eq!(
+        mvcc_single_ver.denominator(ScaleMode::Balanced),
+        "per 1000-doc insert"
+    );
+    assert_eq!(
+        mvcc_single_ver.denominator(ScaleMode::Quick),
+        "per 250-doc insert"
+    );
+    assert_eq!(
+        mvcc_single_ver.denominator(ScaleMode::Smoke),
+        "per 4-doc insert"
+    );
+    let single_ver_params = mvcc_single_ver.params(ScaleMode::Balanced);
+    assert_eq!(single_ver_params.docs, Some(1000));
+    assert_eq!(single_ver_params.updates_or_rounds, None);
+    assert_eq!(single_ver_params.dims_or_bytes, Some(32));
 
     let mvcc_batch_get = ScenarioKey::MvccBatchGetSingle.descriptor();
     assert_eq!(mvcc_batch_get.denominator(ScaleMode::Balanced), "per RPC");
@@ -351,13 +412,13 @@ fn pre_intern_ids_covers_all_scenarios_and_modes() {
     let root = bench_root_ref();
     let interned = pre_intern_ids(&root);
     assert_eq!(interned.root(), &root);
-    assert_eq!(interned.collections().len(), 717);
-    assert_eq!(interned.documents().len(), 10_016);
+    assert_eq!(interned.collections().len(), 720);
+    assert_eq!(interned.documents().len(), 11_166);
 
     let col_set: HashSet<&CollectionRef> = interned.collections().iter().collect();
     let doc_set: HashSet<&DocumentRef> = interned.documents().iter().collect();
-    assert_eq!(col_set.len(), 717);
-    assert_eq!(doc_set.len(), 10_016);
+    assert_eq!(col_set.len(), 720);
+    assert_eq!(doc_set.len(), 11_166);
 
     let assert_col_and_docs = |col: &str, count: usize, counter: bool| {
         let col_ref: CollectionRef = format!("{root}/{col}").parse().unwrap();
@@ -384,6 +445,18 @@ fn pre_intern_ids_covers_all_scenarios_and_modes() {
                     ScenarioKey::MvccPartialUpdateNestedMaps,
                     ScenarioScale::MvccWrite { docs, .. },
                 ) => assert_col_and_docs("col_mvcc_nested_maps", docs, false),
+                (
+                    ScenarioKey::MvccPartialUpdateNestedSubfields,
+                    ScenarioScale::MvccWrite { docs, .. },
+                ) => assert_col_and_docs("col_mvcc_nested_subfields", docs, false),
+                (
+                    ScenarioKey::MvccSetOverwritePartialChange,
+                    ScenarioScale::MvccWrite { docs, .. },
+                ) => assert_col_and_docs("col_mvcc_set_overwrite", docs, false),
+                (
+                    ScenarioKey::MvccSingleVersionNestedMaps,
+                    ScenarioScale::MvccInsert { docs, .. },
+                ) => assert_col_and_docs("col_mvcc_single_version", docs, false),
                 (ScenarioKey::MvccMutatedBytes950k, ScenarioScale::MvccWrite { docs, .. }) => {
                     assert_col_and_docs("col_mvcc_blobs", docs, false);
                 }
@@ -1151,36 +1224,32 @@ fn report_markdown_warnings_modes_and_formatting() {
     assert!(md_du.contains("Duplicate scenario record"));
 }
 
-#[test]
-fn report_markdown_21_scenario_base_vs_25_scenario_head() {
-    let new_keys = [
-        ScenarioKey::MvccPartialUpdateNestedMaps,
-        ScenarioKey::MvccBatchGetSingle,
-        ScenarioKey::QueriesHighCollectionCount,
-        ScenarioKey::ListenersCrossServiceFanOut,
-    ];
-    let mode = ScaleMode::Balanced;
-    let full = full_catalog_snapshot("head25", mode);
-    assert_eq!(full.scenarios.len(), 25);
-    let mut base = full.clone();
-    base.provenance.name = "base21".to_owned();
-    base.scenarios.retain(|rec| {
-        !new_keys
+fn retain_without_keys(snapshot: &mut BaselineSnapshot, excluded: &[ScenarioKey]) {
+    snapshot.scenarios.retain(|rec| {
+        !excluded
             .iter()
             .any(|k| k.descriptor().canonical_id == rec.canonical_id)
     });
-    assert_eq!(base.scenarios.len(), 21);
+}
 
-    let md = render_comparison_markdown(&base, &full, None);
+fn assert_migration_comparison_markdown(
+    base: &BaselineSnapshot,
+    head: &BaselineSnapshot,
+    added_keys: &[ScenarioKey],
+    unchanged_key: ScenarioKey,
+    mode: ScaleMode,
+    label: &str,
+) {
+    let md = render_comparison_markdown(base, head, None);
     assert!(
         !md.contains("> [!WARNING]"),
-        "unexpected warnings in 21-vs-25 comparison:\n{md}"
+        "unexpected warnings in {label} comparison:\n{md}"
     );
     assert!(!md.contains("Provenance mismatch"));
     assert!(!md.contains("Scenario parameters mismatch"));
     assert!(!md.contains("Unknown scenario"));
 
-    for key in new_keys {
+    for key in added_keys {
         let desc = key.descriptor();
         let id = desc.canonical_id;
         let denom = desc.denominator(mode);
@@ -1205,12 +1274,71 @@ fn report_markdown_21_scenario_base_vs_25_scenario_head() {
     }
 
     // Pre-existing scenarios still compare `Some -> Some` cleanly.
-    let unchanged = ScenarioKey::MvccPointGetLatest.descriptor();
+    let unchanged = unchanged_key.descriptor();
     assert!(md.contains(&format!(
         "| `{}` | {} | 100 ns → 100 ns (0.0%) | ~noise |",
         unchanged.canonical_id,
         unchanged.denominator(mode)
     )));
+}
+
+#[test]
+fn report_markdown_21_scenario_base_vs_25_scenario_head() {
+    let keys_22_25 = [
+        ScenarioKey::MvccPartialUpdateNestedMaps,
+        ScenarioKey::MvccBatchGetSingle,
+        ScenarioKey::QueriesHighCollectionCount,
+        ScenarioKey::ListenersCrossServiceFanOut,
+    ];
+    let keys_26_28 = [
+        ScenarioKey::MvccPartialUpdateNestedSubfields,
+        ScenarioKey::MvccSetOverwritePartialChange,
+        ScenarioKey::MvccSingleVersionNestedMaps,
+    ];
+    let mode = ScaleMode::Balanced;
+    let mut head25 = full_catalog_snapshot("head25", mode);
+    retain_without_keys(&mut head25, &keys_26_28);
+    assert_eq!(head25.scenarios.len(), 25);
+
+    let mut base21 = head25.clone();
+    base21.provenance.name = "base21".to_owned();
+    retain_without_keys(&mut base21, &keys_22_25);
+    assert_eq!(base21.scenarios.len(), 21);
+
+    assert_migration_comparison_markdown(
+        &base21,
+        &head25,
+        &keys_22_25,
+        ScenarioKey::MvccPointGetLatest,
+        mode,
+        "21-vs-25",
+    );
+}
+
+#[test]
+fn report_markdown_25_scenario_base_vs_28_scenario_head() {
+    let keys_26_28 = [
+        ScenarioKey::MvccPartialUpdateNestedSubfields,
+        ScenarioKey::MvccSetOverwritePartialChange,
+        ScenarioKey::MvccSingleVersionNestedMaps,
+    ];
+    let mode = ScaleMode::Balanced;
+    let full28 = full_catalog_snapshot("head28", mode);
+    assert_eq!(full28.scenarios.len(), 28);
+
+    let mut base25 = full28.clone();
+    base25.provenance.name = "base25".to_owned();
+    retain_without_keys(&mut base25, &keys_26_28);
+    assert_eq!(base25.scenarios.len(), 25);
+
+    assert_migration_comparison_markdown(
+        &base25,
+        &full28,
+        &keys_26_28,
+        ScenarioKey::MvccPartialUpdateNestedMaps,
+        mode,
+        "25-vs-28",
+    );
 }
 
 #[tokio::test]
