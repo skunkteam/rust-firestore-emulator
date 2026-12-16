@@ -1,6 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
-use crate::google::firestore::v1::{MapValue, Value, value::ValueType};
+use crate::{
+    field_map::FieldMap,
+    google::firestore::v1::{MapValue, Value, value::ValueType},
+};
 
 pub const VECTOR_MAP_TYPE_KEY: &str = "__type__";
 pub const VECTOR_MAP_TYPE_SENTINEL: &str = "__vector__";
@@ -32,7 +35,7 @@ impl VectorFormatError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VectorClassification<'a> {
-    NotVectorMap(&'a HashMap<String, Value>),
+    NotVectorMap(&'a FieldMap),
     Valid(&'a [f64]),
     Invalid(VectorFormatError),
 }
@@ -46,7 +49,7 @@ pub(crate) enum RawVectorClassification<'a> {
 
 /// Classifies a raw Firestore `MapValue` field map as a non-vector map, a valid `VectorValue`
 /// slice, or a malformed vector sentinel map with a typed diagnostic.
-pub(crate) fn classify_vector_map(fields: &HashMap<String, Value>) -> RawVectorClassification<'_> {
+pub(crate) fn classify_vector_map(fields: &FieldMap) -> RawVectorClassification<'_> {
     let Some(Value {
         value_type: Some(ValueType::StringValue(ty)),
     }) = fields.get(VECTOR_MAP_TYPE_KEY)
@@ -115,8 +118,6 @@ impl Value {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use googletest::prelude::*;
 
     use super::*;
@@ -153,7 +154,7 @@ mod tests {
         expect_false!(Value::default().is_vector());
         expect_that!(Value::default().as_vector_f64(), none());
 
-        let regular_fields = HashMap::from([("a".to_string(), Value::integer(1))]);
+        let regular_fields = FieldMap::from([("a".to_string(), Value::integer(1))]);
         let regular_map = MapValue::from(regular_fields.clone());
         expect_eq!(
             regular_map.classify_vector(),
@@ -164,14 +165,15 @@ mod tests {
         expect_that!(regular.as_vector_f64(), none());
 
         let other_type =
-            HashMap::from([(VECTOR_MAP_TYPE_KEY.to_string(), Value::string("__other__"))]);
+            FieldMap::from([(VECTOR_MAP_TYPE_KEY.to_string(), Value::string("__other__"))]);
         let other_map = MapValue::from(other_type.clone());
         expect_eq!(
             other_map.classify_vector(),
             VectorClassification::NotVectorMap(&other_type)
         );
 
-        let non_string_type = HashMap::from([(VECTOR_MAP_TYPE_KEY.to_string(), Value::integer(1))]);
+        let non_string_type =
+            FieldMap::from([(VECTOR_MAP_TYPE_KEY.to_string(), Value::integer(1))]);
         let non_string_map = MapValue::from(non_string_type.clone());
         expect_eq!(
             non_string_map.classify_vector(),
@@ -181,7 +183,7 @@ mod tests {
 
     #[gtest]
     fn classifies_all_six_vector_format_errors_with_exact_messages() {
-        let extraneous = HashMap::from([
+        let extraneous = FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -204,7 +206,7 @@ mod tests {
         expect_false!(extraneous_val.is_vector());
         expect_that!(extraneous_val.as_vector_f64(), none());
 
-        let missing_value = HashMap::from([(
+        let missing_value = FieldMap::from([(
             VECTOR_MAP_TYPE_KEY.to_string(),
             Value::string(VECTOR_MAP_TYPE_SENTINEL),
         )]);
@@ -213,7 +215,7 @@ mod tests {
             VectorClassification::Invalid(VectorFormatError::MissingValueArray)
         );
 
-        let non_array_value = HashMap::from([
+        let non_array_value = FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -229,7 +231,7 @@ mod tests {
             "Vector value map is missing 'value' array."
         );
 
-        let empty = HashMap::from([
+        let empty = FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -245,7 +247,7 @@ mod tests {
             "Cannot have a zero length vector."
         );
 
-        let too_many = HashMap::from([
+        let too_many = FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -264,7 +266,7 @@ mod tests {
             "Vectors must be at most 2048 dimensions."
         );
 
-        let non_double = HashMap::from([
+        let non_double = FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -283,7 +285,7 @@ mod tests {
             "Vector must only contain values of type 'double'"
         );
 
-        let nan_elem = HashMap::from([
+        let nan_elem = FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),

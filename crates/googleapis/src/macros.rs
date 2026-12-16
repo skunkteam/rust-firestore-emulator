@@ -47,14 +47,15 @@ macro_rules! val {
     };
 }
 
-/// Constructs a `HashMap<String, Value>` suitable for Firestore `Document::fields` or `MapValue`.
+/// Constructs a [`FieldMap`](crate::FieldMap) suitable for Firestore `Document::fields` or
+/// `MapValue`.
 #[macro_export]
 macro_rules! fields {
-    (@map [$($entries:expr,)*]) => {
-        ::std::collections::HashMap::<
-            ::std::string::String,
-            $crate::google::firestore::v1::Value,
-        >::from([$($entries,)*])
+    (@map []) => {
+        $crate::FieldMap::new()
+    };
+    (@map [$($entries:expr,)+]) => {
+        $crate::FieldMap::from([$($entries,)+])
     };
     (@map [$($entries:expr,)*] $key:tt : null $(, $($rest:tt)*)?) => {
         $crate::fields!(
@@ -146,10 +147,13 @@ mod tests {
     use bytes::Bytes;
     use googletest::prelude::*;
 
-    use crate::google::{
-        firestore::v1::{Document, Value, value::ValueType},
-        protobuf::Timestamp,
-        r#type::LatLng,
+    use crate::{
+        FieldMap,
+        google::{
+            firestore::v1::{Document, Value, value::ValueType},
+            protobuf::Timestamp,
+            r#type::LatLng,
+        },
     };
 
     #[gtest]
@@ -221,7 +225,7 @@ mod tests {
         expect_true!(
             items[14].storage_eq(&Value::array(vec![Value::integer(10), Value::integer(20)]))
         );
-        expect_true!(items[15].storage_eq(&Value::map(HashMap::from([(
+        expect_true!(items[15].storage_eq(&Value::map(FieldMap::from([(
             "nested".to_string(),
             Value::string("ok"),
         )]))));
