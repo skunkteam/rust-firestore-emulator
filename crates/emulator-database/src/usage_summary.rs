@@ -6,7 +6,10 @@ use std::{
     },
 };
 
-use googleapis::google::firestore::v1::{Value, value::ValueType};
+use googleapis::{
+    FieldMap,
+    google::firestore::v1::{Value, value::ValueType},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -478,37 +481,103 @@ impl ScanPayloadContext<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PairState<'v> {
+    Unshared,
+    SharedAncestor,
+    Paired(&'v Value),
+}
+
+impl PairState<'_> {
+    fn leaf_deep_cloned(self, logical: u64) -> u64 {
+        match self {
+            Self::SharedAncestor => 0,
+            Self::Unshared | Self::Paired(_) => logical,
+        }
+    }
+}
+
+fn push_uniform_map_children<'v>(
+    fields: &'v FieldMap,
+    child_state: PairState<'v>,
+    val_stack: &mut Vec<(&'v Value, PairState<'v>)>,
+) -> u64 {
+    let mut key_bytes: u64 = 0;
+    for (child_k, child_v) in fields {
+        key_bytes = key_bytes.saturating_add(child_k.len() as u64);
+        val_stack.push((child_v, child_state));
+    }
+    key_bytes
+}
+
 fn walk_value_iterative<'v>(
     root: &'v Value,
-    val_stack: &mut Vec<&'v Value>,
+    initial_state: PairState<'v>,
+    val_stack: &mut Vec<(&'v Value, PairState<'v>)>,
     ctx: &mut ScanPayloadContext<'_>,
 ) -> (u64, u64) {
     val_stack.clear();
-    val_stack.push(root);
+    val_stack.push((root, initial_state));
     let mut val_logical_bytes: u64 = 0;
-    let mut val_refcounted_bytes: u64 = 0;
+    let mut val_deep_cloned_bytes: u64 = 0;
 
-    while let Some(v) = val_stack.pop() {
-        let (bucket, logical, refcounted) = match &v.value_type {
+    while let Some((v, state)) = val_stack.pop() {
+        let (bucket, logical, deep_cloned) = match &v.value_type {
             None => (ValueBucket::Other, 0, 0),
             Some(ValueType::NullValue(_)) => (ValueBucket::Null, 0, 0),
-            Some(ValueType::BooleanValue(_)) => (ValueBucket::Boolean, 1, 0),
-            Some(ValueType::IntegerValue(_)) => (ValueBucket::Integer, 8, 0),
-            Some(ValueType::DoubleValue(_)) => (ValueBucket::Double, 8, 0),
-            Some(ValueType::TimestampValue(_)) => (ValueBucket::Timestamp, 12, 0),
-            Some(ValueType::GeoPointValue(_)) => (ValueBucket::GeoPoint, 16, 0),
-            Some(ValueType::StringValue(s)) => (ValueBucket::String, s.len() as u64, 0),
+            Some(ValueType::BooleanValue(_)) => {
+                (ValueBucket::Boolean, 1, state.leaf_deep_cloned(1))
+            }
+            Some(ValueType::IntegerValue(_)) => {
+                (ValueBucket::Integer, 8, state.leaf_deep_cloned(8))
+            }
+            Some(ValueType::DoubleValue(_)) => (ValueBucket::Double, 8, state.leaf_deep_cloned(8)),
+            Some(ValueType::TimestampValue(_)) => {
+                (ValueBucket::Timestamp, 12, state.leaf_deep_cloned(12))
+            }
+            Some(ValueType::GeoPointValue(_)) => {
+                (ValueBucket::GeoPoint, 16, state.leaf_deep_cloned(16))
+            }
+            Some(ValueType::StringValue(s)) => {
+                let len = s.len() as u64;
+                (ValueBucket::String, len, state.leaf_deep_cloned(len))
+            }
             Some(ValueType::BytesValue(b)) => {
                 let len = b.len();
                 if len > 0 {
                     ctx.record_bytes_span(b.as_ptr() as usize, len);
                 }
-                let len_u64 = len as u64;
-                (ValueBucket::Bytes, len_u64, len_u64)
+                (ValueBucket::Bytes, len as u64, 0)
             }
-            Some(ValueType::ReferenceValue(r)) => (ValueBucket::Reference, r.len() as u64, 0),
+            Some(ValueType::ReferenceValue(r)) => {
+                let len = r.len() as u64;
+                (ValueBucket::Reference, len, state.leaf_deep_cloned(len))
+            }
             Some(ValueType::ArrayValue(arr)) => {
-                val_stack.extend(arr.values.iter());
+                match state {
+                    PairState::SharedAncestor => {
+                        for elem in &arr.values {
+                            val_stack.push((elem, PairState::SharedAncestor));
+                        }
+                    }
+                    PairState::Paired(prev_val) => match prev_val.as_array() {
+                        Some(prev_arr) if prev_arr.len() == arr.values.len() => {
+                            for (elem, prev_elem) in arr.values.iter().zip(prev_arr) {
+                                val_stack.push((elem, PairState::Paired(prev_elem)));
+                            }
+                        }
+                        _ => {
+                            for elem in &arr.values {
+                                val_stack.push((elem, PairState::Unshared));
+                            }
+                        }
+                    },
+                    PairState::Unshared => {
+                        for elem in &arr.values {
+                            val_stack.push((elem, PairState::Unshared));
+                        }
+                    }
+                }
                 (ValueBucket::Array, 0, 0)
             }
             Some(ValueType::MapValue(map)) => {
@@ -517,14 +586,65 @@ fn walk_value_iterative<'v>(
                     let bytes = (dims as u64).saturating_mul(8);
                     ctx.record_vector_dims(dims);
                     ctx.record_vector_span(coords.as_ptr() as usize, dims);
-                    (ValueBucket::Vector, bytes, bytes)
+                    (ValueBucket::Vector, bytes, 0)
                 } else if let Some(fields) = map.as_fields() {
-                    let mut key_bytes: u64 = 0;
-                    for (child_k, child_v) in fields {
-                        key_bytes = key_bytes.saturating_add(child_k.len() as u64);
-                        val_stack.push(child_v);
-                    }
-                    (ValueBucket::Map, key_bytes, 0)
+                    let (key_bytes, deep_key_bytes) = match state {
+                        PairState::SharedAncestor => {
+                            let kb = push_uniform_map_children(
+                                fields,
+                                PairState::SharedAncestor,
+                                val_stack,
+                            );
+                            (kb, 0)
+                        }
+                        PairState::Paired(prev_val) => match prev_val.as_map() {
+                            Some(prev_fields) if fields.ptr_eq(prev_fields) => {
+                                let kb = push_uniform_map_children(
+                                    fields,
+                                    PairState::SharedAncestor,
+                                    val_stack,
+                                );
+                                (kb, 0)
+                            }
+                            Some(prev_fields) => {
+                                let mut kb: u64 = 0;
+                                let mut deep_kb: u64 = 0;
+                                for child_e in fields.iter_entries() {
+                                    let child_len = child_e.key().len() as u64;
+                                    kb = kb.saturating_add(child_len);
+                                    let child_state = match prev_fields.get_entry(child_e.key()) {
+                                        Some(prev_e) if Arc::ptr_eq(child_e, prev_e) => {
+                                            PairState::SharedAncestor
+                                        }
+                                        Some(prev_e) => {
+                                            deep_kb = deep_kb.saturating_add(child_len);
+                                            PairState::Paired(prev_e.value())
+                                        }
+                                        None => {
+                                            deep_kb = deep_kb.saturating_add(child_len);
+                                            PairState::Unshared
+                                        }
+                                    };
+                                    val_stack.push((child_e.value(), child_state));
+                                }
+                                (kb, deep_kb)
+                            }
+                            None => {
+                                let kb = push_uniform_map_children(
+                                    fields,
+                                    PairState::Unshared,
+                                    val_stack,
+                                );
+                                (kb, kb)
+                            }
+                        },
+                        PairState::Unshared => {
+                            let kb =
+                                push_uniform_map_children(fields, PairState::Unshared, val_stack);
+                            (kb, kb)
+                        }
+                    };
+                    (ValueBucket::Map, key_bytes, deep_key_bytes)
                 } else {
                     (ValueBucket::Other, 0, 0)
                 }
@@ -538,10 +658,10 @@ fn walk_value_iterative<'v>(
         };
         ctx.record_value_type(bucket, logical);
         val_logical_bytes = val_logical_bytes.saturating_add(logical);
-        val_refcounted_bytes = val_refcounted_bytes.saturating_add(refcounted);
+        val_deep_cloned_bytes = val_deep_cloned_bytes.saturating_add(deep_cloned);
     }
 
-    (val_logical_bytes, val_refcounted_bytes)
+    (val_logical_bytes, val_deep_cloned_bytes)
 }
 
 fn scan_databases_blocking(
@@ -647,7 +767,7 @@ fn scan_databases_blocking(
 
                     // Declare traversal stacks inside `for doc` so invariant `&Value` borrows
                     // drop before the next document clears `versions_scratch`.
-                    let mut val_stack: Vec<&Value> = Vec::new();
+                    let mut val_stack: Vec<(&Value, PairState<'_>)> = Vec::new();
                     let mut eq_stack: Vec<(&Value, &Value)> = Vec::new();
 
                     let version_count = versions_scratch.len();
@@ -721,20 +841,49 @@ fn scan_databases_blocking(
                                     is_live,
                                 };
 
-                                for (key, val) in &curr.fields {
+                                let same_root_map = prev_stored
+                                    .is_some_and(|prev| curr.fields.ptr_eq(&prev.fields));
+                                for curr_e in curr.fields.iter_entries() {
+                                    let key = curr_e.key();
+                                    let val = curr_e.value();
                                     let key_bytes = key.len() as u64;
                                     ctx.add_field_key_bytes(key_bytes);
-                                    let (val_logical_bytes, val_refcounted_bytes) =
-                                        walk_value_iterative(val, &mut val_stack, &mut ctx);
 
-                                    if let Some(prev) = prev_stored {
+                                    let (initial_state, top_key_deep_bytes, unchanged) =
+                                        match prev_stored {
+                                            None => (PairState::Unshared, 0, false),
+                                            Some(_) if same_root_map => {
+                                                (PairState::SharedAncestor, 0, true)
+                                            }
+                                            Some(prev) => match prev.fields.get_entry(key) {
+                                                Some(prev_e) if Arc::ptr_eq(curr_e, prev_e) => {
+                                                    (PairState::SharedAncestor, 0, true)
+                                                }
+                                                Some(prev_e) => (
+                                                    PairState::Paired(prev_e.value()),
+                                                    key_bytes,
+                                                    val.storage_eq_with_stack(
+                                                        prev_e.value(),
+                                                        &mut eq_stack,
+                                                    ),
+                                                ),
+                                                None => (PairState::Unshared, key_bytes, false),
+                                            },
+                                        };
+
+                                    let (val_logical_bytes, val_deep_cloned_bytes) =
+                                        walk_value_iterative(
+                                            val,
+                                            initial_state,
+                                            &mut val_stack,
+                                            &mut ctx,
+                                        );
+
+                                    if prev_stored.is_some() {
                                         let entry_bytes =
                                             key_bytes.saturating_add(val_logical_bytes);
-                                        let deep_cloned_bytes =
-                                            entry_bytes.saturating_sub(val_refcounted_bytes);
-                                        let unchanged = prev.fields.get(key).is_some_and(|pv| {
-                                            val.storage_eq_with_stack(pv, &mut eq_stack)
-                                        });
+                                        let deep_cloned_bytes = top_key_deep_bytes
+                                            .saturating_add(val_deep_cloned_bytes);
                                         col_comparisons.record_field(
                                             entry_bytes,
                                             deep_cloned_bytes,
@@ -814,10 +963,13 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use googleapis::google::{
-        firestore::v1::{MapValue, Value, value::ValueType},
-        protobuf::Timestamp,
-        r#type::LatLng,
+    use googleapis::{
+        FieldMap,
+        google::{
+            firestore::v1::{MapValue, Value, value::ValueType},
+            protobuf::Timestamp,
+            r#type::LatLng,
+        },
     };
     use tokio::time::advance;
 
@@ -827,7 +979,7 @@ mod tests {
         config::{DatabaseConcurrencyMode, DatabaseEdition},
         database::{
             collection::Collection,
-            document::DocumentMeta,
+            document::{DocumentMeta, StoredDocumentVersion},
             reference::{CollectionRef, DocumentRef},
         },
     };
@@ -841,7 +993,7 @@ mod tests {
         for level in (0..depth).rev() {
             let key = format!("k{level}");
             cur = Value {
-                value_type: Some(ValueType::MapValue(MapValue::from(HashMap::from([(
+                value_type: Some(ValueType::MapValue(MapValue::from(FieldMap::from([(
                     key, cur,
                 )])))),
             };
@@ -851,10 +1003,69 @@ mod tests {
 
     fn make_vector_value(coords: &[f64]) -> Value {
         let values = coords.iter().copied().map(Value::double).collect();
-        Value::map(HashMap::from([
+        Value::map(FieldMap::from([
             ("__type__".to_string(), Value::string("__vector__")),
             ("value".to_string(), Value::array(values)),
         ]))
+    }
+
+    /// Appends a stored version directly via [`DocumentContents::maybe_add_version`], bypassing
+    /// `stage_stored_version` deduplication so tests can exercise unshared adjacent versions.
+    async fn append_unshared_version(
+        db: &Arc<FirestoreDatabase>,
+        doc_ref: &DocumentRef,
+        fields: FieldMap,
+    ) {
+        let meta = db.get_doc_meta(doc_ref).await.unwrap();
+        let session = db.locks.new_session(
+            None,
+            crate::SessionKind::SingleWrite,
+            crate::database::lock::LockPriority::NextSeq,
+            false,
+            false,
+        );
+        let lease = session.acquire_write(doc_ref).await.unwrap();
+        let seal = session
+            .seal_for_commit(BTreeMap::from([(doc_ref.clone(), lease)]))
+            .unwrap();
+        DocumentMeta::apply_sealed_commit(
+            seal,
+            BTreeMap::from([(doc_ref.clone(), Some(meta))]),
+            |commit_ts, map| {
+                let contents = map.get_mut(doc_ref).unwrap().as_deref_mut().unwrap();
+                let create_time = contents
+                    .latest_version()
+                    .and_then(DocumentVersion::create_time)
+                    .unwrap_or(commit_ts);
+                let version = DocumentVersion::Stored(Arc::new(StoredDocumentVersion {
+                    name: doc_ref.clone(),
+                    create_time,
+                    update_time: commit_ts,
+                    fields,
+                }));
+                contents.maybe_add_version(&version)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    fn assert_adjacent_invariants(
+        adj: AdjacentVersionComparisons,
+        expected_changed_top_level_logical_bytes: u64,
+        expected_unshared_bytes_in_changed_top_level_fields: u64,
+    ) {
+        assert!(adj.unchanged_deep_cloned_logical_bytes <= adj.compared_deep_cloned_logical_bytes);
+        assert!(adj.compared_deep_cloned_logical_bytes <= adj.compared_logical_bytes);
+        assert!(adj.unchanged_deep_cloned_logical_bytes <= adj.unchanged_logical_bytes);
+        assert_eq!(
+            adj.compared_logical_bytes - adj.unchanged_logical_bytes,
+            expected_changed_top_level_logical_bytes
+        );
+        assert_eq!(
+            adj.compared_deep_cloned_logical_bytes - adj.unchanged_deep_cloned_logical_bytes,
+            expected_unshared_bytes_in_changed_top_level_fields
+        );
     }
 
     #[test]
@@ -917,7 +1128,7 @@ mod tests {
             Some(ValueType::MapValue(ref m)) if !m.is_vector() && m.as_fields().is_some()
         ));
 
-        let fields = HashMap::from([
+        let fields = FieldMap::from([
             ("f_null".to_string(), Value::null()),
             ("f_bool".to_string(), Value::boolean(true)),
             ("f_int".to_string(), Value::integer(42)),
@@ -954,7 +1165,7 @@ mod tests {
             ),
             (
                 "f_map".to_string(),
-                Value::map(HashMap::from([("nk".to_string(), Value::boolean(false))])),
+                Value::map(FieldMap::from([("nk".to_string(), Value::boolean(false))])),
             ),
             ("f_vec".to_string(), vec_val),
             ("f_malformed_vec".to_string(), malformed_vec),
@@ -1156,7 +1367,7 @@ mod tests {
         // v1 in t1/d1 (historical): holds hist_only + hist_to_live + distinct_a + empty bytes
         db.update_doc(
             &d1,
-            HashMap::from([
+            FieldMap::from([
                 ("b_hist".to_string(), Value::bytes(shared_hist_only)),
                 (
                     "b_live".to_string(),
@@ -1175,11 +1386,12 @@ mod tests {
         .await
         .unwrap();
 
-        // v2 in t1/d1 (live): drops b_hist/v_hist, keeps b_live/v_live, adds
-        // distinct_b/vec_distinct_b
-        db.update_doc(
+        // v2 in t1/d1 (live): bypasses `set()` dedup via `maybe_add_version` so distinct_b /
+        // vec_distinct_b stay distinct allocations (`4` unique spans).
+        append_unshared_version(
+            &db,
             &d1,
-            HashMap::from([
+            FieldMap::from([
                 (
                     "b_live".to_string(),
                     Value::bytes(shared_hist_to_live.clone()),
@@ -1188,17 +1400,13 @@ mod tests {
                 ("v_live".to_string(), vec_hist_to_live.clone()),
                 ("v_dist".to_string(), vec_distinct_b),
             ]),
-            None,
-            None,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
 
         // v1 in t2/d2 (live): shares shared_hist_to_live and vec_hist_to_live across templates!
         db.update_doc(
             &d2,
-            HashMap::from([
+            FieldMap::from([
                 ("b_live".to_string(), Value::bytes(shared_hist_to_live)),
                 ("v_live".to_string(), vec_hist_to_live),
             ]),
@@ -1260,27 +1468,33 @@ mod tests {
         let arr_blob = Bytes::from(vec![8u8; 128]);
         let vec_map = make_vector_value(&[1.0, 2.0, 3.0, 4.0]); // 32B
         let arr_vec = make_vector_value(&[5.0, 6.0]); // 16B
-        let unchanged_nested = Value::map(HashMap::from([
-            ("txt".to_string(), Value::string("hello")), // 3 + 5 = 8B deep-cloned
-            ("blob".to_string(), Value::bytes(blob)),    // 4 + 512 (4B key deep-cloned)
-            ("vec".to_string(), vec_map),                // 3 + 32 (3B key deep-cloned)
-            (
-                "arr".to_string(),
-                Value::array(vec![Value::bytes(arr_blob), arr_vec]), // 3B key + 128 + 16
-            ),
-        ]));
+        // Build fresh `FieldMap` / `ArrayValue` trees per version so `PairState::Paired` walks
+        // `nested` and all 550 levels of `deep` rather than short-circuiting on `ptr_eq`.
+        let make_unchanged_nested = || {
+            Value::map(FieldMap::from([
+                ("txt".to_string(), Value::string("hello")), // 3 + 5 = 8B deep-cloned
+                ("blob".to_string(), Value::bytes(blob.clone())), // 4 + 512 (4B key deep-cloned)
+                ("vec".to_string(), vec_map.clone()),        // 3 + 32 (3B key deep-cloned)
+                (
+                    "arr".to_string(),
+                    Value::array(vec![Value::bytes(arr_blob.clone()), arr_vec.clone()]), /* 3B key + 128 + 16 */
+                ),
+            ]))
+        };
         // Nested map key bytes = 3+4+3+3 = 13; txt = 5 -> nested deep-cloned = 18;
         // nested refcounted = 512 + 32 + 128 + 16 = 688;
         // top key "nested" = 6 -> entry_bytes = 6 + 18 + 688 = 712, deep_cloned = 24.
 
-        let deep_map = make_deep_nested_map(550, Value::string("leaf"));
         let d_comp: DocumentRef = format!("{root}/comp/d1").parse().unwrap();
 
         db.update_doc(
             &d_comp,
-            HashMap::from([
-                ("nested".to_string(), unchanged_nested.clone()),
-                ("deep".to_string(), deep_map.clone()),
+            FieldMap::from([
+                ("nested".to_string(), make_unchanged_nested()),
+                (
+                    "deep".to_string(),
+                    make_deep_nested_map(550, Value::string("leaf")),
+                ),
                 ("removed".to_string(), Value::string("gone")),
                 ("mutated".to_string(), Value::string("aaa")),
             ]),
@@ -1291,26 +1505,27 @@ mod tests {
         .await
         .unwrap();
 
-        db.update_doc(
+        // Append v2 via `maybe_add_version` (unshared) to exercise 550-level `PairState::Paired`.
+        append_unshared_version(
+            &db,
             &d_comp,
-            HashMap::from([
-                ("nested".to_string(), unchanged_nested),
-                ("deep".to_string(), deep_map),
+            FieldMap::from([
+                ("nested".to_string(), make_unchanged_nested()),
+                (
+                    "deep".to_string(),
+                    make_deep_nested_map(550, Value::string("leaf")),
+                ),
                 ("added".to_string(), Value::string("here!")), // 5 + 5 = 10B
                 ("mutated".to_string(), Value::string("bbbb")), // 7 + 4 = 11B
             ]),
-            None,
-            None,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
 
         // Tombstone-crossing doc: Stored -> Deleted -> Stored => 0 comparedTransitions!
         let d_tomb: DocumentRef = format!("{root}/tomb/d1").parse().unwrap();
         db.update_doc(
             &d_tomb,
-            HashMap::from([("x".to_string(), Value::integer(1))]),
+            FieldMap::from([("x".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1320,7 +1535,7 @@ mod tests {
         db.delete_doc(&d_tomb, None).await.unwrap();
         db.update_doc(
             &d_tomb,
-            HashMap::from([("x".to_string(), Value::integer(1))]),
+            FieldMap::from([("x".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1757,7 +1972,7 @@ mod tests {
                     let (_, ver) = crate::database::document::stage_stored_version(
                         &doc_v,
                         contents.latest_version(),
-                        HashMap::from([("v".to_string(), Value::integer(idx))]),
+                        FieldMap::from([("v".to_string(), Value::integer(idx))]),
                         ts,
                     );
                     contents.maybe_add_version(&ver.unwrap())?;
@@ -1840,5 +2055,396 @@ mod tests {
             }
         }
         assert!(v_recovered);
+    }
+
+    #[tokio::test]
+    async fn set_dedup_collapses_identical_blobs_and_vectors_to_three_spans() {
+        let project = test_project();
+        let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+
+        let shared_hist_only = Bytes::from(vec![1u8; 500]);
+        let shared_hist_to_live = Bytes::from(vec![2u8; 700]);
+        let distinct_a = Bytes::from(vec![3u8; 300]);
+        let distinct_b = Bytes::from(vec![3u8; 300]); // distinct allocation, identical bytes
+
+        let vec_hist_only = make_vector_value(&[1.0, 2.0]); // 16 bytes
+        let vec_hist_to_live = make_vector_value(&[3.0, 4.0, 5.0]); // 24 bytes
+        let vec_distinct_a = make_vector_value(&[9.0]); // 8 bytes
+        let vec_distinct_b = make_vector_value(&[9.0]); // distinct Arc, identical coords
+
+        let d1: DocumentRef = format!("{root}/t1/d1").parse().unwrap();
+        db.update_doc(
+            &d1,
+            FieldMap::from([
+                ("b_hist".to_string(), Value::bytes(shared_hist_only)),
+                (
+                    "b_live".to_string(),
+                    Value::bytes(shared_hist_to_live.clone()),
+                ),
+                ("b_dist".to_string(), Value::bytes(distinct_a)),
+                ("v_hist".to_string(), vec_hist_only),
+                ("v_live".to_string(), vec_hist_to_live.clone()),
+                ("v_dist".to_string(), vec_distinct_a),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Full `set()` overwrite deduplicates identical `b_dist` and `v_dist` back to v1's spans.
+        db.update_doc(
+            &d1,
+            FieldMap::from([
+                ("b_live".to_string(), Value::bytes(shared_hist_to_live)),
+                ("b_dist".to_string(), Value::bytes(distinct_b)),
+                ("v_live".to_string(), vec_hist_to_live),
+                ("v_dist".to_string(), vec_distinct_b),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let summary = project.usage_summary(None).await.unwrap();
+        let t1 = &summary.live_databases[0].collections[0];
+        assert_eq!(t1.all_versions_payload.unique_bytes_blobs, 3);
+        assert_eq!(t1.all_versions_payload.unique_bytes_backing_bytes, 1500);
+        assert_eq!(t1.live_payload.unique_bytes_blobs, 2);
+        assert_eq!(t1.live_payload.unique_bytes_backing_bytes, 1000);
+        assert_eq!(t1.all_versions_payload.unique_vectors, 3);
+        assert_eq!(t1.all_versions_payload.unique_vector_backing_bytes, 48);
+        assert_eq!(t1.live_payload.unique_vectors, 2);
+        assert_eq!(t1.live_payload.unique_vector_backing_bytes, 32);
+        assert_eq!(t1.adjacent_version_comparisons.unchanged_fields, 4);
+        assert_eq!(
+            t1.adjacent_version_comparisons
+                .unchanged_deep_cloned_logical_bytes,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_state_shared_ancestor_mutated_nested_map_unshared_and_mathematical_invariants() {
+        let project = test_project();
+        let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+
+        // 1. 550-level SharedAncestor via `update_doc(..., None)` (`dedup_against` depth >= 64
+        //    fallback swaps handle so unchanged deep tree reports 0 deep-cloned bytes).
+        let deep_map = make_deep_nested_map(550, Value::string("leaf"));
+        let deep_keys_bytes: u64 = (0..550).map(|lvl| format!("k{lvl}").len() as u64).sum();
+        let expected_deep_entry = 4 + deep_keys_bytes + 4;
+        let d_deep: DocumentRef = format!("{root}/deep_shared/d1").parse().unwrap();
+        db.update_doc(
+            &d_deep,
+            FieldMap::from([
+                ("deep".to_string(), deep_map.clone()),
+                ("keep".to_string(), Value::string("stay")),
+                ("rev".to_string(), Value::integer(0)),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_doc(
+            &d_deep,
+            FieldMap::from([
+                ("deep".to_string(), deep_map),
+                ("keep".to_string(), Value::string("stay")),
+                ("rev".to_string(), Value::integer(1)),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 2. Mutated nested map via partial update (`update_mask: ["state.code"]`) + equal-length
+        //    array containing a shared map + untouched top-level field: only changed keys/leaves
+        //    contribute to `compared_deep_cloned_logical_bytes`, while `unchanged_deep_cloned` ==
+        // 0.
+        let shared_arr_map =
+            Value::map(FieldMap::from([("inner".to_string(), Value::integer(42))]));
+        let d_nested: DocumentRef = format!("{root}/mutated_nested/d1").parse().unwrap();
+        db.update_doc(
+            &d_nested,
+            FieldMap::from([
+                ("top_keep".to_string(), Value::string("unchanged-top-str")),
+                (
+                    "state".to_string(),
+                    Value::map(FieldMap::from([
+                        ("code".to_string(), Value::string("queued")),
+                        ("log".to_string(), Value::string("x".repeat(200))),
+                        ("blob".to_string(), Value::bytes(Bytes::from(vec![7u8; 64]))),
+                        ("vec".to_string(), make_vector_value(&[1.0, 2.0])),
+                        (
+                            "meta".to_string(),
+                            Value::map(FieldMap::from([(
+                                "region".to_string(),
+                                Value::string("eu"),
+                            )])),
+                        ),
+                    ])),
+                ),
+                (
+                    "arr".to_string(),
+                    Value::array(vec![shared_arr_map.clone(), Value::integer(1)]),
+                ),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        db.update_doc(
+            &d_nested,
+            FieldMap::from([
+                (
+                    "state".to_string(),
+                    Value::map(FieldMap::from([(
+                        "code".to_string(),
+                        Value::string("done"),
+                    )])),
+                ),
+                (
+                    "arr".to_string(),
+                    Value::array(vec![shared_arr_map, Value::integer(2)]),
+                ),
+            ]),
+            Some(googleapis::google::firestore::v1::DocumentMask {
+                field_paths: vec!["state.code".to_string(), "arr".to_string()],
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 3. Unshared identical fields via `maybe_add_version` report `> 0` deep-cloned bytes,
+        //    whereas a shared partial update reports `0`.
+        let d_unshared: DocumentRef = format!("{root}/unshared_identical/d1").parse().unwrap();
+        db.update_doc(
+            &d_unshared,
+            FieldMap::from([
+                ("keep".to_string(), Value::string("identical-payload")),
+                ("cnt".to_string(), Value::integer(1)),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        append_unshared_version(
+            &db,
+            &d_unshared,
+            FieldMap::from([
+                ("keep".to_string(), Value::string("identical-payload")),
+                ("cnt".to_string(), Value::integer(2)),
+            ]),
+        )
+        .await;
+
+        let summary = project.usage_summary(None).await.unwrap();
+        let db_sum = &summary.live_databases[0];
+        let find_col = |name: &str| {
+            db_sum
+                .collections
+                .iter()
+                .find(|c| c.path_template == name)
+                .unwrap()
+                .adjacent_version_comparisons
+        };
+
+        let deep_adj = find_col("deep_shared");
+        assert_eq!(deep_adj.unchanged_fields, 2);
+        assert_eq!(deep_adj.unchanged_deep_cloned_logical_bytes, 0);
+        let rev_bytes = ("rev".len() + 8) as u64;
+        assert_eq!(deep_adj.compared_deep_cloned_logical_bytes, rev_bytes);
+        assert_eq!(
+            deep_adj.unchanged_logical_bytes,
+            expected_deep_entry + ("keep".len() + "stay".len()) as u64
+        );
+        assert_adjacent_invariants(deep_adj, rev_bytes, rev_bytes);
+
+        let nested_adj = find_col("mutated_nested");
+        assert_eq!(nested_adj.unchanged_fields, 1);
+        assert_eq!(nested_adj.unchanged_deep_cloned_logical_bytes, 0);
+        let state_full_bytes = ("state".len()
+            + "code".len()
+            + "done".len()
+            + "log".len()
+            + 200
+            + "blob".len()
+            + 64
+            + "vec".len()
+            + 16
+            + "meta".len()
+            + "region".len()
+            + "eu".len()) as u64;
+        let arr_full_bytes = ("arr".len() + "inner".len() + 8 + 8) as u64;
+        let expected_changed_logical = state_full_bytes + arr_full_bytes;
+        // Unshared bytes in changed top-level fields:
+        // - `state`: `"state"` (5) + `"code"` (4) + `"done"` (4) = 13 (log/blob/vec/meta are
+        //   SharedAncestor)
+        // - `arr`: `"arr"` (3) + element 0 (`shared_arr_map` has `ptr_eq` FieldMap -> 0!) + element
+        //   1 (8) = 11
+        let expected_changed_unshared =
+            ("state".len() + "code".len() + "done".len() + "arr".len() + 8) as u64;
+        assert_eq!(
+            nested_adj.compared_deep_cloned_logical_bytes,
+            expected_changed_unshared
+        );
+        assert_adjacent_invariants(
+            nested_adj,
+            expected_changed_logical,
+            expected_changed_unshared,
+        );
+
+        let unshared_adj = find_col("unshared_identical");
+        assert_eq!(unshared_adj.unchanged_fields, 1);
+        let keep_bytes = ("keep".len() + "identical-payload".len()) as u64;
+        let cnt_bytes = ("cnt".len() + 8) as u64;
+        assert_eq!(unshared_adj.unchanged_deep_cloned_logical_bytes, keep_bytes);
+        assert!(unshared_adj.unchanged_deep_cloned_logical_bytes > 0);
+        assert_adjacent_invariants(unshared_adj, cnt_bytes, cnt_bytes);
+    }
+
+    #[tokio::test]
+    async fn pair_state_unequal_length_array_transitions_fall_back_to_unshared() {
+        let project = test_project();
+        let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+
+        // 1. Growing `[1]` -> `[1, "extra"]`: trailing element must not be dropped by `.zip()`.
+        let d_grow: DocumentRef = format!("{root}/arr_grow/d1").parse().unwrap();
+        db.update_doc(
+            &d_grow,
+            FieldMap::from([("arr".to_string(), Value::array(vec![Value::integer(1)]))]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_doc(
+            &d_grow,
+            FieldMap::from([(
+                "arr".to_string(),
+                Value::array(vec![Value::integer(1), Value::string("extra")]),
+            )]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 2. Shrinking `[shared_map, 1]` -> `[shared_map]`: element `[0]` must fall back to
+        //    `PairState::Unshared` rather than pairing as `SharedAncestor`.
+        let shared_map = Value::map(FieldMap::from([("inner".to_string(), Value::integer(42))]));
+        let d_shrink: DocumentRef = format!("{root}/arr_shrink/d1").parse().unwrap();
+        db.update_doc(
+            &d_shrink,
+            FieldMap::from([(
+                "arr".to_string(),
+                Value::array(vec![shared_map.clone(), Value::integer(1)]),
+            )]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_doc(
+            &d_shrink,
+            FieldMap::from([("arr".to_string(), Value::array(vec![shared_map]))]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let summary = project.usage_summary(None).await.unwrap();
+        let db_sum = &summary.live_databases[0];
+        let find_col = |name: &str| {
+            db_sum
+                .collections
+                .iter()
+                .find(|c| c.path_template == name)
+                .unwrap()
+        };
+
+        let grow_col = find_col("arr_grow");
+        let grow_expected_bytes = ("arr".len() + 8 + "extra".len()) as u64;
+        assert_eq!(grow_col.live_payload.field_key_bytes, "arr".len() as u64);
+        assert_eq!(
+            grow_col.live_payload.by_value_type.array,
+            ValueTypeMetrics {
+                count: 1,
+                logical_bytes: 0,
+            }
+        );
+        assert_eq!(
+            grow_col.live_payload.by_value_type.integer,
+            ValueTypeMetrics {
+                count: 1,
+                logical_bytes: 8,
+            }
+        );
+        assert_eq!(
+            grow_col.live_payload.by_value_type.string,
+            ValueTypeMetrics {
+                count: 1,
+                logical_bytes: "extra".len() as u64,
+            }
+        );
+        assert_eq!(
+            grow_col.live_payload.total_logical_bytes,
+            grow_expected_bytes
+        );
+
+        let grow_adj = grow_col.adjacent_version_comparisons;
+        assert_eq!(grow_adj.compared_transitions, 1);
+        assert_eq!(grow_adj.compared_fields, 1);
+        assert_eq!(grow_adj.unchanged_fields, 0);
+        assert_eq!(grow_adj.compared_logical_bytes, grow_expected_bytes);
+        assert_eq!(grow_adj.unchanged_logical_bytes, 0);
+        assert_eq!(
+            grow_adj.compared_deep_cloned_logical_bytes,
+            grow_expected_bytes
+        );
+        assert_eq!(grow_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(grow_adj, grow_expected_bytes, grow_expected_bytes);
+
+        let shrink_col = find_col("arr_shrink");
+        let shrink_expected_bytes = ("arr".len() + "inner".len() + 8) as u64;
+        assert_eq!(
+            shrink_col.live_payload.total_logical_bytes,
+            shrink_expected_bytes
+        );
+        let shrink_adj = shrink_col.adjacent_version_comparisons;
+        assert_eq!(shrink_adj.compared_transitions, 1);
+        assert_eq!(shrink_adj.compared_fields, 1);
+        assert_eq!(shrink_adj.unchanged_fields, 0);
+        assert_eq!(shrink_adj.compared_logical_bytes, shrink_expected_bytes);
+        assert_eq!(shrink_adj.unchanged_logical_bytes, 0);
+        assert_eq!(
+            shrink_adj.compared_deep_cloned_logical_bytes,
+            shrink_expected_bytes
+        );
+        assert_eq!(shrink_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(shrink_adj, shrink_expected_bytes, shrink_expected_bytes);
     }
 }

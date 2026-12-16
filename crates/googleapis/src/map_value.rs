@@ -5,11 +5,12 @@ use prost::{
     bytes::{Buf, BufMut},
     encoding::{
         DecodeContext, WireType, check_wire_type, encode_key, encode_varint, encoded_len_varint,
-        hash_map, key_len, message, skip_field, string,
+        key_len, message, skip_field, string,
     },
 };
 
 use crate::{
+    field_map::FieldMap,
     google::firestore::v1::{Value, value::ValueType},
     vector_ext::{
         MAX_VECTOR_DIMENSIONS, RawVectorClassification, VECTOR_MAP_TYPE_KEY,
@@ -44,20 +45,20 @@ pub struct MapValue {
 enum MapValueInner {
     /// Regular map or malformed `__vector__` map.
     /// Invariant: `classify_vector_map(fields)` never returns `RawVectorClassification::Valid`.
-    Fields(HashMap<String, Value>),
+    Fields(FieldMap),
     /// Valid Firestore VectorValue (`1..=MAX_VECTOR_DIMENSIONS` non-`NaN` `f64` coordinates).
     Vector(Arc<[f64]>),
 }
 
-// On 64-bit targets, `size_of::<Value>() == 56` relies on boxing `ValueType::FunctionValue` in
-// `build.rs` (making 48 B `MapValue` the largest variant) plus two layout niches: `MapValueInner`
-// storing its discriminant in `hashbrown::RawTable`'s `NonNull<u8>` niche (keeping `MapValue` at
-// 48 B) and `Option<ValueType>` packing `None` into `ValueType`'s unused discriminant values
-// (48 B payload + 8 B aligned tag).
+// On 64-bit targets, `size_of::<Value>() == 40` relies on boxing `ValueType::FunctionValue` in
+// `build.rs` plus two layout niches: `MapValueInner` storing its discriminant in `FieldMap`'s
+// `NonNull` niche (keeping `MapValue` at 16 B, matching `Vector(Arc<[f64]>)`) and
+// `Option<ValueType>` packing `None` into `ValueType`'s unused discriminant values (32 B
+// `bytes::Bytes` payload + 8 B aligned tag).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(mem::size_of::<MapValue>() == 48);
-    assert!(mem::size_of::<Value>() == 56);
+    assert!(mem::size_of::<MapValue>() == 16);
+    assert!(mem::size_of::<Value>() == 40);
 };
 
 struct CompactOnDrop<'a>(&'a mut MapValue);
@@ -71,18 +72,24 @@ impl Drop for CompactOnDrop<'_> {
 impl Default for MapValue {
     fn default() -> Self {
         Self {
-            inner: MapValueInner::Fields(HashMap::new()),
+            inner: MapValueInner::Fields(FieldMap::new()),
         }
     }
 }
 
-impl From<HashMap<String, Value>> for MapValue {
-    fn from(fields: HashMap<String, Value>) -> Self {
+impl From<FieldMap> for MapValue {
+    fn from(fields: FieldMap) -> Self {
         let mut map = Self {
             inner: MapValueInner::Fields(fields),
         };
         map.try_compact_vector();
         map
+    }
+}
+
+impl From<HashMap<String, Value>> for MapValue {
+    fn from(fields: HashMap<String, Value>) -> Self {
+        Self::from(FieldMap::from(fields))
     }
 }
 
@@ -109,7 +116,7 @@ impl MapValue {
         matches!(self.inner, MapValueInner::Vector(_))
     }
 
-    pub fn as_fields(&self) -> Option<&HashMap<String, Value>> {
+    pub fn as_fields(&self) -> Option<&FieldMap> {
         self.debug_assert_invariants();
         match &self.inner {
             MapValueInner::Fields(fields) => Some(fields),
@@ -139,10 +146,7 @@ impl MapValue {
         }
     }
 
-    pub fn with_fields_mut<R>(
-        &mut self,
-        f: impl FnOnce(&mut HashMap<String, Value>) -> R,
-    ) -> Option<R> {
+    pub fn with_fields_mut<R>(&mut self, f: impl FnOnce(&mut FieldMap) -> R) -> Option<R> {
         self.debug_assert_invariants();
         match &self.inner {
             MapValueInner::Vector(_) => None,
@@ -154,6 +158,29 @@ impl MapValue {
                 Some(f(fields))
             }
         }
+    }
+
+    /// Moves out the inner `FieldMap` for iterative `Drop` without triggering `CompactOnDrop`.
+    pub(crate) fn take_fields_inner(&mut self) -> Option<FieldMap> {
+        match &mut self.inner {
+            MapValueInner::Fields(fields) => Some(mem::take(fields)),
+            MapValueInner::Vector(_) => None,
+        }
+    }
+
+    /// Deduplicates `MapValue::Fields` against `prev` in place without re-running vector
+    /// compaction; replacing equal regular entries cannot manufacture a valid vector sentinel.
+    pub(crate) fn dedup_fields_against(&mut self, prev: &Self, depth: usize) -> bool {
+        self.debug_assert_invariants();
+        prev.debug_assert_invariants();
+        let (MapValueInner::Fields(cur), MapValueInner::Fields(prev_fields)) =
+            (&mut self.inner, &prev.inner)
+        else {
+            return false;
+        };
+        let equal = cur.dedup_against_depth(prev_fields, depth);
+        self.debug_assert_invariants();
+        equal
     }
 
     pub(crate) fn storage_eq(&self, other: &Self) -> bool {
@@ -198,8 +225,8 @@ impl MapValue {
         }
     }
 
-    fn build_vector_fields(values: Vec<Value>) -> HashMap<String, Value> {
-        HashMap::from([
+    fn build_vector_fields(values: Vec<Value>) -> FieldMap {
+        FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -271,7 +298,7 @@ impl MapValue {
                 let MapValueInner::Fields(fields) = &mut _guard.0.inner else {
                     unreachable!("decompact_to_fields always transitions to Fields");
                 };
-                hash_map::merge(string::merge, message::merge, fields, buf, ctx)
+                fields.proto_merge_entry(wire_type, buf, ctx)
             }
             MapValueInner::Fields(fields) if is_canonical_vector_type_only(fields) => {
                 let mut entry = StreamingMapEntry::default();
@@ -292,7 +319,7 @@ impl MapValue {
                 Ok(())
             }
             MapValueInner::Fields(fields) => {
-                hash_map::merge(string::merge, message::merge, fields, buf, ctx)?;
+                fields.proto_merge_entry(wire_type, buf, ctx)?;
                 self.try_compact_vector();
                 Ok(())
             }
@@ -379,15 +406,7 @@ impl Message for MapValue {
     fn encode_raw(&self, buf: &mut impl BufMut) {
         self.debug_assert_invariants();
         match &self.inner {
-            MapValueInner::Fields(fields) => hash_map::encode(
-                string::encode,
-                string::encoded_len,
-                message::encode,
-                message::encoded_len,
-                MAP_VALUE_FIELDS_TAG,
-                fields,
-                buf,
-            ),
+            MapValueInner::Fields(fields) => fields.proto_encode(MAP_VALUE_FIELDS_TAG, buf),
             MapValueInner::Vector(coords) => {
                 let (type_value_len, type_entry_len) = vector_type_entry_wire_lengths();
                 encode_len_delimited_header(MAP_VALUE_FIELDS_TAG, type_entry_len, buf);
@@ -430,12 +449,7 @@ impl Message for MapValue {
     fn encoded_len(&self) -> usize {
         self.debug_assert_invariants();
         match &self.inner {
-            MapValueInner::Fields(fields) => hash_map::encoded_len(
-                string::encoded_len,
-                message::encoded_len,
-                MAP_VALUE_FIELDS_TAG,
-                fields,
-            ),
+            MapValueInner::Fields(fields) => fields.proto_encoded_len(MAP_VALUE_FIELDS_TAG),
             MapValueInner::Vector(coords) => {
                 let (_, type_entry_len) = vector_type_entry_wire_lengths();
                 let (_, _, value_entry_len) = vector_value_entry_wire_lengths(coords.len());
@@ -449,14 +463,14 @@ impl Message for MapValue {
         match &mut self.inner {
             MapValueInner::Fields(fields) => fields.clear(),
             MapValueInner::Vector(_) => {
-                self.inner = MapValueInner::Fields(HashMap::new());
+                self.inner = MapValueInner::Fields(FieldMap::new());
             }
         }
         self.debug_assert_invariants();
     }
 }
 
-fn is_canonical_vector_type_only(fields: &HashMap<String, Value>) -> bool {
+fn is_canonical_vector_type_only(fields: &FieldMap) -> bool {
     fields.len() == 1
         && matches!(
             fields.get(VECTOR_MAP_TYPE_KEY),
@@ -878,7 +892,7 @@ mod tests {
         expect_that!(empty.as_vector_arc(), none());
         expect_eq!(
             empty.classify_vector(),
-            VectorClassification::NotVectorMap(&HashMap::new())
+            VectorClassification::NotVectorMap(&FieldMap::new())
         );
 
         let v1 = MapValue::from_coords(vec![-0.0, 1.5, f64::INFINITY, f64::NEG_INFINITY]);
@@ -1014,7 +1028,7 @@ mod tests {
         expect_eq!(format!("{small:?}"), "Vector { dims: 1, prefix: [4.5] }");
 
         let empty_dbg = format!("{:?}", MapValue::default());
-        expect_eq!(empty_dbg, "MapValue { fields: {} }");
+        expect_eq!(empty_dbg, "MapValue { fields: FieldMap { inner: None } }");
     }
 
     #[gtest]
@@ -1219,20 +1233,20 @@ mod tests {
         use crate::google::firestore::v1::ArrayValue;
 
         // 1. is_canonical_vector_type_only helper
-        expect_true!(is_canonical_vector_type_only(&HashMap::from([(
+        expect_true!(is_canonical_vector_type_only(&FieldMap::from([(
             VECTOR_MAP_TYPE_KEY.to_string(),
             Value::string(VECTOR_MAP_TYPE_SENTINEL),
         )])));
-        expect_false!(is_canonical_vector_type_only(&HashMap::new()));
-        expect_false!(is_canonical_vector_type_only(&HashMap::from([(
+        expect_false!(is_canonical_vector_type_only(&FieldMap::new()));
+        expect_false!(is_canonical_vector_type_only(&FieldMap::from([(
             VECTOR_MAP_TYPE_KEY.to_string(),
             Value::string("__other__"),
         )])));
-        expect_false!(is_canonical_vector_type_only(&HashMap::from([(
+        expect_false!(is_canonical_vector_type_only(&FieldMap::from([(
             VECTOR_MAP_TYPE_KEY.to_string(),
             Value::integer(1),
         )])));
-        expect_false!(is_canonical_vector_type_only(&HashMap::from([
+        expect_false!(is_canonical_vector_type_only(&FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),

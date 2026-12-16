@@ -5,9 +5,12 @@ use std::{
 };
 
 use futures_util::future::join_all;
-use googleapis::google::{
-    firestore::v1::{Value, Write, WriteResult},
-    protobuf::Timestamp,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{Value, Write, WriteResult},
+        protobuf::Timestamp,
+    },
 };
 use tokio::time::Instant;
 use tracing::{Level, Span, debug, field::display, instrument};
@@ -566,23 +569,14 @@ impl FirestoreDatabase {
             } => {
                 debug!(name = %document.name, "Update");
                 let mut fields = if let Some(mask) = update_mask {
-                    apply_updates(
-                        document.current_version().map(|v| &v.fields),
-                        &mask,
-                        &fields,
-                    )
+                    apply_updates(document.current_version().map(|v| &v.fields), &mask, fields)
                 } else {
                     fields
                 };
-                let has_transforms = !update_transforms.is_empty();
                 for tf in update_transforms {
                     transform_results.push(apply_transform(&mut fields, tf, commit_time)?);
                 }
-                if has_transforms {
-                    validation::validate_writable_fields(&fields)?;
-                } else {
-                    debug_assert!(validation::validate_writable_fields(&fields).is_ok());
-                }
+                debug_assert!(validation::validate_writable_fields(&fields).is_ok());
                 document.stage_update(fields, commit_time);
             }
             ValidatedWriteOperation::Delete => {
@@ -636,7 +630,7 @@ impl<'a> StagedDocument<'a> {
         check_version_precondition(&self.name, self.latest_version(), condition)
     }
 
-    fn stage_update(&mut self, fields: HashMap<String, Value>, commit_time: Timestamp) {
+    fn stage_update(&mut self, fields: FieldMap, commit_time: Timestamp) {
         let (_, version) =
             stage_stored_version(&self.name, self.latest_version(), fields, commit_time);
         if let Some(version) = version {
@@ -666,16 +660,24 @@ impl<'a> StagedDocument<'a> {
 }
 
 fn apply_updates(
-    existing_fields: Option<&HashMap<String, Value>>,
+    existing_fields: Option<&FieldMap>,
     mask: &[FieldPath],
-    updated_values: &HashMap<String, Value>,
-) -> HashMap<String, Value> {
+    updated_values: FieldMap,
+) -> FieldMap {
     let mut fields = existing_fields.cloned().unwrap_or_default();
     for field_path in mask {
-        match field_path.get_value(updated_values) {
-            Some(new_value) => field_path.set_value(&mut fields, new_value.clone()),
+        match field_path.get_entry(&updated_values) {
+            Some(new_entry) => {
+                let unchanged = field_path.get_entry(&fields).is_some_and(|cur_entry| {
+                    Arc::ptr_eq(cur_entry, new_entry)
+                        || cur_entry.value().storage_eq(new_entry.value())
+                });
+                if !unchanged {
+                    field_path.set_entry(&mut fields, Arc::clone(new_entry));
+                }
+            }
             None => {
-                field_path.delete_value(&mut fields);
+                field_path.delete(&mut fields);
             }
         }
     }
@@ -683,13 +685,14 @@ fn apply_updates(
 }
 
 fn apply_transform(
-    fields: &mut HashMap<String, Value>,
+    fields: &mut FieldMap,
     transform: ValidatedFieldTransform,
     commit_time: Timestamp,
 ) -> Result<Value> {
     let ValidatedFieldTransform { field_path, op } = transform;
     let result = match op {
         ValidatedTransformOp::SetToRequestTime => {
+            validation::validate_timestamp(&commit_time)?;
             let new_value = Value::timestamp(commit_time);
             field_path.set_value(fields, new_value.clone());
             new_value
@@ -735,20 +738,24 @@ fn apply_transform(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use googleapis::google::{
-        firestore::v1::{
-            Document, DocumentMask, Precondition, TransactionOptions, Value, Write,
-            document_transform::{
-                FieldTransform,
-                field_transform::{ServerValue, TransformType},
+    use googleapis::{
+        FieldMap, MIN_TIMESTAMP_SECONDS,
+        google::{
+            firestore::v1::{
+                Document, DocumentMask, Precondition, TransactionOptions, Value, Write,
+                document_transform::{
+                    FieldTransform,
+                    field_transform::{ServerValue, TransformType},
+                },
+                precondition, transaction_options, write,
             },
-            precondition, transaction_options, write,
+            protobuf::Timestamp,
         },
-        protobuf::Timestamp,
     };
 
+    use super::{ValidatedFieldTransform, ValidatedTransformOp, apply_transform, apply_updates};
     use crate::{
         FirestoreConfig, FirestoreProject, GenericDatabaseError,
         database::read_consistency::ReadConsistency,
@@ -758,7 +765,7 @@ mod tests {
     async fn test_db() -> (
         &'static FirestoreProject,
         RootRef,
-        std::sync::Arc<crate::FirestoreDatabase>,
+        Arc<crate::FirestoreDatabase>,
     ) {
         let project: &'static FirestoreProject =
             Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
@@ -776,7 +783,7 @@ mod tests {
 
         db.update_doc(
             &doc_ref,
-            HashMap::from([
+            FieldMap::from([
                 ("keep".to_string(), Value::string("yes")),
                 ("count".to_string(), Value::integer(10)),
             ]),
@@ -800,7 +807,7 @@ mod tests {
                 }],
                 operation: Some(write::Operation::Update(Document {
                     name: doc_ref.to_string(),
-                    fields: HashMap::from([("ignored".to_string(), Value::integer(999))]),
+                    fields: FieldMap::from([("ignored".to_string(), Value::integer(999))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -817,7 +824,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             after_empty_mask.fields,
-            HashMap::from([
+            FieldMap::from([
                 ("keep".to_string(), Value::string("yes")),
                 ("count".to_string(), Value::integer(15)),
             ])
@@ -833,7 +840,7 @@ mod tests {
                 }],
                 operation: Some(write::Operation::Update(Document {
                     name: doc_ref.to_string(),
-                    fields: HashMap::new(),
+                    fields: FieldMap::new(),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -850,7 +857,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             after_none_mask.fields,
-            HashMap::from([("count".to_string(), Value::integer(1))])
+            FieldMap::from([("count".to_string(), Value::integer(1))])
         );
     }
 
@@ -934,7 +941,7 @@ mod tests {
         // `FailedPrecondition` before `NotImplemented`.
         db.update_doc(
             &doc_ref,
-            HashMap::from([("x".to_string(), Value::integer(5))]),
+            FieldMap::from([("x".to_string(), Value::integer(5))]),
             None,
             None,
             None,
@@ -1013,17 +1020,17 @@ mod tests {
 
         db.update_doc(
             &doc_ref,
-            HashMap::from([
+            FieldMap::from([
                 ("keep".to_string(), Value::boolean(true)),
                 ("emb".to_string(), Value::vector([1.0, 2.0])),
                 (
                     "a".to_string(),
-                    Value::map(HashMap::from([
+                    Value::map(FieldMap::from([
                         ("old".to_string(), Value::integer(1)),
                         ("sib".to_string(), Value::integer(2)),
                         (
                             "b".to_string(),
-                            Value::map(HashMap::from([
+                            Value::map(FieldMap::from([
                                 ("c".to_string(), Value::integer(10)),
                                 ("keep_b".to_string(), Value::integer(20)),
                             ])),
@@ -1044,13 +1051,13 @@ mod tests {
         let updated = db
             .update_doc(
                 &doc_ref,
-                HashMap::from([(
+                FieldMap::from([(
                     "a".to_string(),
-                    Value::map(HashMap::from([
+                    Value::map(FieldMap::from([
                         ("ignored".to_string(), Value::integer(99)),
                         (
                             "b".to_string(),
-                            Value::map(HashMap::from([("c".to_string(), Value::integer(3))])),
+                            Value::map(FieldMap::from([("c".to_string(), Value::integer(3))])),
                         ),
                     ])),
                 )]),
@@ -1070,16 +1077,16 @@ mod tests {
 
         assert_eq!(
             updated.fields,
-            HashMap::from([
+            FieldMap::from([
                 ("keep".to_string(), Value::boolean(true)),
                 ("emb".to_string(), Value::vector([1.0, 2.0])),
                 (
                     "a".to_string(),
-                    Value::map(HashMap::from([
+                    Value::map(FieldMap::from([
                         ("sib".to_string(), Value::integer(2)),
                         (
                             "b".to_string(),
-                            Value::map(HashMap::from([
+                            Value::map(FieldMap::from([
                                 ("c".to_string(), Value::integer(3)),
                                 ("keep_b".to_string(), Value::integer(20)),
                             ])),
@@ -1095,13 +1102,13 @@ mod tests {
         let updated = db
             .update_doc(
                 &doc_ref,
-                HashMap::from([(
+                FieldMap::from([(
                     "a".to_string(),
-                    Value::map(HashMap::from([
+                    Value::map(FieldMap::from([
                         ("new_sib".to_string(), Value::integer(4)),
                         (
                             "b".to_string(),
-                            Value::map(HashMap::from([("c".to_string(), Value::integer(5))])),
+                            Value::map(FieldMap::from([("c".to_string(), Value::integer(5))])),
                         ),
                     ])),
                 )]),
@@ -1121,16 +1128,16 @@ mod tests {
 
         assert_eq!(
             updated.fields,
-            HashMap::from([
+            FieldMap::from([
                 ("keep".to_string(), Value::boolean(true)),
                 ("emb".to_string(), Value::vector([1.0, 2.0])),
                 (
                     "a".to_string(),
-                    Value::map(HashMap::from([
+                    Value::map(FieldMap::from([
                         ("new_sib".to_string(), Value::integer(4)),
                         (
                             "b".to_string(),
-                            Value::map(HashMap::from([("c".to_string(), Value::integer(5))])),
+                            Value::map(FieldMap::from([("c".to_string(), Value::integer(5))])),
                         ),
                     ])),
                 ),
@@ -1143,12 +1150,12 @@ mod tests {
         let updated = db
             .update_doc(
                 &doc_ref,
-                HashMap::from([
+                FieldMap::from([
                     (
                         "a".to_string(),
-                        Value::map(HashMap::from([(
+                        Value::map(FieldMap::from([(
                             "b".to_string(),
-                            Value::map(HashMap::from([("c".to_string(), Value::integer(6))])),
+                            Value::map(FieldMap::from([("c".to_string(), Value::integer(6))])),
                         )])),
                     ),
                     ("emb".to_string(), Value::vector([3.0, 4.0])),
@@ -1171,14 +1178,14 @@ mod tests {
 
         assert_eq!(
             updated.fields,
-            HashMap::from([
+            FieldMap::from([
                 ("keep".to_string(), Value::boolean(true)),
                 ("emb".to_string(), Value::vector([3.0, 4.0])),
                 (
                     "a".to_string(),
-                    Value::map(HashMap::from([(
+                    Value::map(FieldMap::from([(
                         "b".to_string(),
-                        Value::map(HashMap::from([("c".to_string(), Value::integer(6))])),
+                        Value::map(FieldMap::from([("c".to_string(), Value::integer(6))])),
                     )])),
                 ),
             ])
@@ -1189,9 +1196,12 @@ mod tests {
         let updated = db
             .update_doc(
                 &doc_ref,
-                HashMap::from([(
+                FieldMap::from([(
                     "emb".to_string(),
-                    Value::map(HashMap::from([("nested".to_string(), Value::string("ok"))])),
+                    Value::map(FieldMap::from([(
+                        "nested".to_string(),
+                        Value::string("ok"),
+                    )])),
                 )]),
                 Some(DocumentMask {
                     field_paths: vec!["emb.nested".to_string()],
@@ -1204,17 +1214,20 @@ mod tests {
 
         assert_eq!(
             updated.fields,
-            HashMap::from([
+            FieldMap::from([
                 ("keep".to_string(), Value::boolean(true)),
                 (
                     "emb".to_string(),
-                    Value::map(HashMap::from([("nested".to_string(), Value::string("ok"))])),
+                    Value::map(FieldMap::from([(
+                        "nested".to_string(),
+                        Value::string("ok")
+                    )])),
                 ),
                 (
                     "a".to_string(),
-                    Value::map(HashMap::from([(
+                    Value::map(FieldMap::from([(
                         "b".to_string(),
-                        Value::map(HashMap::from([("c".to_string(), Value::integer(6))])),
+                        Value::map(FieldMap::from([("c".to_string(), Value::integer(6))])),
                     )])),
                 ),
             ])
@@ -1234,7 +1247,7 @@ mod tests {
                     Write {
                         operation: Some(write::Operation::Update(Document {
                             name: doc_ref.to_string(),
-                            fields: HashMap::from([("v".to_string(), Value::integer(1))]),
+                            fields: FieldMap::from([("v".to_string(), Value::integer(1))]),
                             ..Default::default()
                         })),
                         ..Default::default()
@@ -1265,7 +1278,7 @@ mod tests {
                         }),
                         operation: Some(write::Operation::Update(Document {
                             name: doc_ref.to_string(),
-                            fields: HashMap::from([("tag".to_string(), Value::string("done"))]),
+                            fields: FieldMap::from([("tag".to_string(), Value::string("done"))]),
                             ..Default::default()
                         })),
                         ..Default::default()
@@ -1291,7 +1304,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             stored.fields,
-            HashMap::from([
+            FieldMap::from([
                 ("v".to_string(), Value::integer(5)),
                 ("ts".to_string(), Value::timestamp(commit_ts)),
                 ("tag".to_string(), Value::string("done")),
@@ -1304,7 +1317,7 @@ mod tests {
         let invalid_write = Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_ref.to_string(),
-                fields: HashMap::from([("__bad__".to_string(), Value::integer(1))]),
+                fields: FieldMap::from([("__bad__".to_string(), Value::integer(1))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1329,7 +1342,7 @@ mod tests {
 
     fn update_write(
         doc_ref: &DocumentRef,
-        fields: HashMap<String, Value>,
+        fields: FieldMap,
         precondition: Option<Precondition>,
     ) -> Write {
         Write {
@@ -1425,7 +1438,7 @@ mod tests {
         let created = db
             .update_doc(
                 &live_ref,
-                HashMap::from([("v".to_string(), Value::integer(1))]),
+                FieldMap::from([("v".to_string(), Value::integer(1))]),
                 None,
                 None,
                 None,
@@ -1539,7 +1552,7 @@ mod tests {
                         }],
                         operation: Some(write::Operation::Update(Document {
                             name: absent_ref.to_string(),
-                            fields: HashMap::from([("v".to_string(), Value::integer(1))]),
+                            fields: FieldMap::from([("v".to_string(), Value::integer(1))]),
                             ..Default::default()
                         })),
                         ..Default::default()
@@ -1568,7 +1581,7 @@ mod tests {
                 vec![
                     update_write(
                         &absent_ref,
-                        HashMap::from([("v".to_string(), Value::integer(1))]),
+                        FieldMap::from([("v".to_string(), Value::integer(1))]),
                         None,
                     ),
                     delete_write(
@@ -1589,7 +1602,7 @@ mod tests {
         //    without growing `versions`, advancing `last_updated()`, or emitting a `DatabaseEvent`.
         db.update_doc(
             &reused_ref,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1607,7 +1620,7 @@ mod tests {
                 vec![
                     update_write(
                         &reused_ref,
-                        HashMap::from([("v".to_string(), Value::integer(2))]),
+                        FieldMap::from([("v".to_string(), Value::integer(2))]),
                         None,
                     ),
                     delete_write(&reused_ref, None),
@@ -1628,7 +1641,7 @@ mod tests {
         // 3. `[Delete(D), Update(D, same_fields)]` on an existing doc MUST still advance
         //    `create_time` and `update_time`, report `Some(recreate_ts)` on both WriteResults, and
         //    emit a `DatabaseEvent`.
-        let same_fields = HashMap::from([("k".to_string(), Value::string("same"))]);
+        let same_fields = FieldMap::from([("k".to_string(), Value::string("same"))]);
         let initial = db
             .update_doc(&existing_ref, same_fields.clone(), None, None, None)
             .await
@@ -1670,7 +1683,7 @@ mod tests {
                 vec![
                     update_write(
                         &existing_ref,
-                        HashMap::from([("k".to_string(), Value::string("diff"))]),
+                        FieldMap::from([("k".to_string(), Value::string("diff"))]),
                         None,
                     ),
                     update_write(&existing_ref, same_fields.clone(), None),
@@ -1744,7 +1757,7 @@ mod tests {
                 vec![
                     update_write(
                         &real_ref,
-                        HashMap::from([("ok".to_string(), Value::boolean(true))]),
+                        FieldMap::from([("ok".to_string(), Value::boolean(true))]),
                         None,
                     ),
                     delete_write(&ghost_ref, None),
@@ -1782,7 +1795,7 @@ mod tests {
         // Prepare an already-deleted document and a live control document.
         db.update_doc(
             &deleted_ref,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1792,7 +1805,7 @@ mod tests {
         db.delete_doc(&deleted_ref, None).await.unwrap();
         db.update_doc(
             &existing_ref,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1822,7 +1835,7 @@ mod tests {
             db.commit(
                 vec![update_write(
                     &other_ref,
-                    HashMap::from([("from".to_string(), Value::string(target_ref.to_string()))]),
+                    FieldMap::from([("from".to_string(), Value::string(target_ref.to_string()))]),
                     None,
                 )],
                 Some(txn_a),
@@ -1843,7 +1856,7 @@ mod tests {
             db.commit(
                 vec![update_write(
                     target_ref,
-                    HashMap::from([("created".to_string(), Value::boolean(true))]),
+                    FieldMap::from([("created".to_string(), Value::boolean(true))]),
                     None,
                 )],
                 Some(txn_b),
@@ -1867,7 +1880,7 @@ mod tests {
         );
         db.update_doc(
             &control_missing,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1878,7 +1891,7 @@ mod tests {
             .commit(
                 vec![update_write(
                     &other_ref,
-                    HashMap::from([("v".to_string(), Value::integer(99))]),
+                    FieldMap::from([("v".to_string(), Value::integer(99))]),
                     None,
                 )],
                 Some(txn_ctrl1),
@@ -1900,7 +1913,7 @@ mod tests {
             .commit(
                 vec![update_write(
                     &other_ref,
-                    HashMap::from([("v".to_string(), Value::integer(100))]),
+                    FieldMap::from([("v".to_string(), Value::integer(100))]),
                     None,
                 )],
                 Some(txn_ctrl2),
@@ -1929,7 +1942,7 @@ mod tests {
 
         db.update_doc(
             &deleted_ref,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1949,7 +1962,7 @@ mod tests {
                     .is_none()
             );
 
-            let db_bg = std::sync::Arc::clone(&db);
+            let db_bg = Arc::clone(&db);
             let del_ref = doc_ref.clone();
             let del_handle = tokio::spawn(async move {
                 db_bg.commit(vec![delete_write(&del_ref, None)], None).await
@@ -1965,7 +1978,7 @@ mod tests {
                 .commit(
                     vec![update_write(
                         doc_ref,
-                        HashMap::from([("v".to_string(), Value::integer(7))]),
+                        FieldMap::from([("v".to_string(), Value::integer(7))]),
                         None,
                     )],
                     Some(txn_a),
@@ -2003,7 +2016,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let db_bg = std::sync::Arc::clone(&db);
+        let db_bg = Arc::clone(&db);
         let d_bg = d_b2_i.clone();
         let b_handle = tokio::spawn(async move {
             db_bg
@@ -2016,7 +2029,7 @@ mod tests {
         db.commit(
             vec![update_write(
                 &d_b2_i,
-                HashMap::from([("winner".to_string(), Value::string("A"))]),
+                FieldMap::from([("winner".to_string(), Value::string("A"))]),
                 None,
             )],
             Some(txn_a),
@@ -2045,7 +2058,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let db_bg = std::sync::Arc::clone(&db);
+        let db_bg = Arc::clone(&db);
         let d_bg = d_b2_ii.clone();
         let b_handle = tokio::spawn(async move {
             db_bg
@@ -2058,7 +2071,7 @@ mod tests {
         db.commit(
             vec![update_write(
                 &unrelated_ref,
-                HashMap::from([("from".to_string(), Value::string("b2_ii"))]),
+                FieldMap::from([("from".to_string(), Value::string("b2_ii"))]),
                 None,
             )],
             Some(txn_a),
@@ -2100,7 +2113,7 @@ mod tests {
             .commit(
                 vec![update_write(
                     &unrelated_ref,
-                    HashMap::from([("from".to_string(), Value::string("b2_iii"))]),
+                    FieldMap::from([("from".to_string(), Value::string("b2_iii"))]),
                     None,
                 )],
                 Some(txn_b),
@@ -2127,7 +2140,7 @@ mod tests {
 
         db.update_doc(
             &c1_doc1,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -2136,7 +2149,7 @@ mod tests {
         .unwrap();
         db.update_doc(
             &c2_doc2,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -2161,7 +2174,7 @@ mod tests {
         let mut a_fut = Box::pin(db.commit(
             vec![update_write(
                 &c2_doc2,
-                HashMap::from([("v".to_string(), Value::integer(2))]),
+                FieldMap::from([("v".to_string(), Value::integer(2))]),
                 None,
             )],
             Some(txn_a),
@@ -2169,13 +2182,13 @@ mod tests {
         assert!(futures_util::poll!(&mut a_fut).is_pending());
 
         let txn_b = db.new_txn(rw_txn_opts()).await.unwrap();
-        let db_b = std::sync::Arc::clone(&db);
+        let db_b = Arc::clone(&db);
         let b_doc = c1_doc1.clone();
         let b_handle = tokio::spawn(async move {
             db_b.commit(
                 vec![update_write(
                     &b_doc,
-                    HashMap::from([("v".to_string(), Value::integer(20))]),
+                    FieldMap::from([("v".to_string(), Value::integer(20))]),
                     None,
                 )],
                 Some(txn_b),
@@ -2248,7 +2261,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &c1_doc1,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -2265,13 +2278,13 @@ mod tests {
         assert_eq!(read_a.fields.get("v"), Some(&Value::integer(1)));
 
         let txn_b = db.new_txn(rw_txn_opts()).await.unwrap();
-        let db_b = std::sync::Arc::clone(&db);
+        let db_b = Arc::clone(&db);
         let b_doc = c1_doc1.clone();
         let b_handle = tokio::spawn(async move {
             db_b.commit(
                 vec![update_write(
                     &b_doc,
-                    HashMap::from([("v".to_string(), Value::integer(2))]),
+                    FieldMap::from([("v".to_string(), Value::integer(2))]),
                     None,
                 )],
                 Some(txn_b),
@@ -2319,7 +2332,7 @@ mod tests {
         assert_eq!(read_opt.fields.get("v"), Some(&Value::integer(2)));
         db.update_doc(
             &c1_doc1,
-            HashMap::from([("v".to_string(), Value::integer(3))]),
+            FieldMap::from([("v".to_string(), Value::integer(3))]),
             None,
             None,
             None,
@@ -2345,7 +2358,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &c1_doc1,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -2354,7 +2367,7 @@ mod tests {
         .unwrap();
         db.update_doc(
             &c2_doc2,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -2374,7 +2387,7 @@ mod tests {
         let mut a_fut = Box::pin(db.commit(
             vec![update_write(
                 &c2_doc2,
-                HashMap::from([("v".to_string(), Value::integer(99))]),
+                FieldMap::from([("v".to_string(), Value::integer(99))]),
                 Some(Precondition {
                     condition_type: Some(precondition::ConditionType::Exists(false)),
                 }),
@@ -2384,13 +2397,13 @@ mod tests {
         assert!(futures_util::poll!(&mut a_fut).is_pending());
 
         let txn_b = db.new_txn(rw_txn_opts()).await.unwrap();
-        let db_b = std::sync::Arc::clone(&db);
+        let db_b = Arc::clone(&db);
         let b_doc = c1_doc1.clone();
         let b_handle = tokio::spawn(async move {
             db_b.commit(
                 vec![update_write(
                     &b_doc,
-                    HashMap::from([("v".to_string(), Value::integer(2))]),
+                    FieldMap::from([("v".to_string(), Value::integer(2))]),
                     None,
                 )],
                 Some(txn_b),
@@ -2446,10 +2459,10 @@ mod tests {
                     current_document: None,
                     operation: None,
                 },
-                update_write(&foreign, HashMap::new(), None),
-                update_write(&doc_a, HashMap::new(), None),
-                update_write(&doc_a, HashMap::new(), None),
-                update_write(&doc_b, HashMap::new(), None),
+                update_write(&foreign, FieldMap::new(), None),
+                update_write(&doc_a, FieldMap::new(), None),
+                update_write(&doc_a, FieldMap::new(), None),
+                update_write(&doc_b, FieldMap::new(), None),
             ])
             .await
             .unwrap_err();
@@ -2464,8 +2477,8 @@ mod tests {
         // Pass 2 rejects cross-db / malformed / missing-op at the request level before Pass 4 runs.
         let cross_err = db
             .batch_write(vec![
-                update_write(&doc_b, HashMap::new(), None),
-                update_write(&foreign, HashMap::new(), None),
+                update_write(&doc_b, FieldMap::new(), None),
+                update_write(&foreign, FieldMap::new(), None),
             ])
             .await
             .unwrap_err();
@@ -2488,5 +2501,263 @@ mod tests {
         project.clear_database(&root).await;
         let cleared_err = db.batch_write(Vec::new()).await.unwrap_err();
         assert!(matches!(cleared_err, GenericDatabaseError::Aborted(_)));
+    }
+
+    #[tokio::test]
+    async fn cow_partial_updates_share_siblings_skip_noop_detaches_and_support_transforms_and_revert()
+     {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let (_project, _root, db) = test_db().await;
+        let doc_ref: DocumentRef = "projects/p/databases/(default)/documents/c/cow"
+            .parse()
+            .unwrap();
+
+        let v1_doc = db
+            .update_doc(
+                &doc_ref,
+                FieldMap::from([
+                    ("untouched".to_string(), Value::string("large-top-level")),
+                    ("count".to_string(), Value::integer(1)),
+                    (
+                        "nested".to_string(),
+                        Value::map(FieldMap::from([
+                            ("keep".to_string(), Value::string("keep-nested")),
+                            ("code".to_string(), Value::string("queued")),
+                            (
+                                "deep".to_string(),
+                                Value::map(FieldMap::from([
+                                    ("ok".to_string(), Value::integer(7)),
+                                    ("runs".to_string(), Value::integer(0)),
+                                ])),
+                            ),
+                        ])),
+                    ),
+                ]),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let v1_ts = v1_doc.update_time.unwrap();
+
+        // 1. Direct `apply_updates`: no-op masked write + missing delete never detach ancestors.
+        let noop_result = apply_updates(
+            Some(&v1_doc.fields),
+            &[
+                "nested.code".parse().unwrap(),
+                "nested.missing".parse().unwrap(),
+            ],
+            FieldMap::from([(
+                "nested".to_string(),
+                Value::map(FieldMap::from([(
+                    "code".to_string(),
+                    Value::string("queued"),
+                )])),
+            )]),
+        );
+        assert!(noop_result.ptr_eq(&v1_doc.fields));
+
+        // 2. Mixed mask (`nested.code` unchanged, `count` changed): `nested` ancestor handle is
+        //    still pointer-shared without detaching.
+        let mixed_result = apply_updates(
+            Some(&v1_doc.fields),
+            &["nested.code".parse().unwrap(), "count".parse().unwrap()],
+            FieldMap::from([
+                ("count".to_string(), Value::integer(2)),
+                (
+                    "nested".to_string(),
+                    Value::map(FieldMap::from([(
+                        "code".to_string(),
+                        Value::string("queued"),
+                    )])),
+                ),
+            ]),
+        );
+        assert!(!mixed_result.ptr_eq(&v1_doc.fields));
+        assert!(Arc::ptr_eq(
+            v1_doc.fields.get_entry("nested").unwrap(),
+            mixed_result.get_entry("nested").unwrap(),
+        ));
+        drop(mixed_result);
+
+        // 3. Partial update + post-update `Increment` and `SetToRequestTime` transforms share
+        //    untouched top-level and nested siblings while mutating `nested` in place.
+        let (t2, t2_results) = db
+            .commit(
+                vec![Write {
+                    update_mask: Some(DocumentMask {
+                        field_paths: vec![
+                            "nested.code".to_string(),
+                            "nested.deep.runs".to_string(),
+                        ],
+                    }),
+                    update_transforms: vec![
+                        FieldTransform {
+                            field_path:     "count".to_string(),
+                            transform_type: Some(TransformType::Increment(Value::integer(4))),
+                        },
+                        FieldTransform {
+                            field_path:     "nested.updated_at".to_string(),
+                            transform_type: Some(TransformType::SetToServerValue(
+                                ServerValue::RequestTime as i32,
+                            )),
+                        },
+                    ],
+                    operation: Some(write::Operation::Update(Document {
+                        name: doc_ref.to_string(),
+                        fields: FieldMap::from([(
+                            "nested".to_string(),
+                            Value::map(FieldMap::from([
+                                ("code".to_string(), Value::string("done")),
+                                (
+                                    "deep".to_string(),
+                                    Value::map(FieldMap::from([(
+                                        "runs".to_string(),
+                                        Value::integer(1),
+                                    )])),
+                                ),
+                            ])),
+                        )]),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(t2 > v1_ts);
+        assert_eq!(
+            t2_results[0].transform_results,
+            vec![Value::integer(5), Value::timestamp(t2)]
+        );
+
+        let v2_doc = db
+            .get_doc(&doc_ref, ReadConsistency::Default)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            v1_doc.fields.get_entry("untouched").unwrap(),
+            v2_doc.fields.get_entry("untouched").unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            v1_doc.fields["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap(),
+            v2_doc.fields["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            v1_doc.fields["nested"].as_map().unwrap()["deep"]
+                .as_map()
+                .unwrap()
+                .get_entry("ok")
+                .unwrap(),
+            v2_doc.fields["nested"].as_map().unwrap()["deep"]
+                .as_map()
+                .unwrap()
+                .get_entry("ok")
+                .unwrap(),
+        ));
+        assert_eq!(
+            v2_doc.fields["nested"].as_map().unwrap()["updated_at"],
+            Value::timestamp(t2)
+        );
+
+        // 4. Same-batch revert on masked partial updates cancels pending write, preserves `t2`, and
+        //    emits no `DatabaseEvent`.
+        let mut events = db.subscribe();
+        let (_, revert_res) = db
+            .commit(
+                vec![
+                    Write {
+                        update_mask: Some(DocumentMask {
+                            field_paths: vec!["nested.code".to_string()],
+                        }),
+                        operation: Some(write::Operation::Update(Document {
+                            name: doc_ref.to_string(),
+                            fields: FieldMap::from([(
+                                "nested".to_string(),
+                                Value::map(FieldMap::from([(
+                                    "code".to_string(),
+                                    Value::string("reverted_tmp"),
+                                )])),
+                            )]),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                    Write {
+                        update_mask: Some(DocumentMask {
+                            field_paths: vec!["nested.code".to_string()],
+                        }),
+                        operation: Some(write::Operation::Update(Document {
+                            name: doc_ref.to_string(),
+                            fields: FieldMap::from([(
+                                "nested".to_string(),
+                                Value::map(FieldMap::from([(
+                                    "code".to_string(),
+                                    Value::string("done"),
+                                )])),
+                            )]),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(revert_res[0].update_time, Some(t2));
+        assert_eq!(revert_res[1].update_time, Some(t2));
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+        let meta = db.peek_doc_meta(&doc_ref).await.unwrap().unwrap();
+        assert_eq!(
+            meta.read_latest_uncontended(|c| (c.version_count(), c.last_updated())),
+            (2, Some(t2))
+        );
+    }
+
+    #[test]
+    fn apply_transform_set_to_request_time_validates_commit_time_before_mutating() {
+        let base = FieldMap::from([
+            ("keep".to_string(), Value::integer(1)),
+            ("ts".to_string(), Value::integer(2)),
+        ]);
+        for bad_ts in [
+            Timestamp {
+                seconds: MIN_TIMESTAMP_SECONDS - 1,
+                nanos:   0,
+            },
+            Timestamp {
+                seconds: 0,
+                nanos:   1_000_000_000,
+            },
+        ] {
+            let mut fields = base.clone();
+            let err = apply_transform(
+                &mut fields,
+                ValidatedFieldTransform {
+                    field_path: "nested.ts".parse().unwrap(),
+                    op: ValidatedTransformOp::SetToRequestTime,
+                },
+                bad_ts,
+            )
+            .unwrap_err();
+            assert!(matches!(err, GenericDatabaseError::InvalidArgument(_)));
+            assert!(
+                fields.ptr_eq(&base),
+                "invalid commit_time must reject before detaching or mutating fields"
+            );
+        }
     }
 }

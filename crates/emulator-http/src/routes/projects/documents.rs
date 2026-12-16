@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Json,
@@ -12,14 +12,17 @@ use emulator_database::{
     read_consistency::ReadConsistency,
     reference::{CollectionRef, DocumentRef, Ref},
 };
-use googleapis::google::{
-    firestore::v1::{
-        AggregationResult, ListCollectionIdsRequest, ListCollectionIdsResponse,
-        ListDocumentsResponse, RunAggregationQueryRequest, RunAggregationQueryResponse,
-        RunQueryRequest, RunQueryResponse, Value, run_aggregation_query_request, run_query_request,
-        structured_aggregation_query,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{
+            AggregationResult, ListCollectionIdsRequest, ListCollectionIdsResponse,
+            ListDocumentsResponse, RunAggregationQueryRequest, RunAggregationQueryResponse,
+            RunQueryRequest, RunQueryResponse, run_aggregation_query_request, run_query_request,
+            structured_aggregation_query,
+        },
+        protobuf::Timestamp,
     },
-    protobuf::Timestamp,
 };
 use serde_json::json;
 use tracing::{Level, Span, instrument};
@@ -147,15 +150,12 @@ async fn handle_list_documents(
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct DocumentWriteBody {
     name: Option<String>,
-    fields: Option<HashMap<String, Value>>,
+    fields: Option<FieldMap>,
     create_time: Option<Timestamp>,
     update_time: Option<Timestamp>,
 }
 
-fn parse_document_write_body(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<(String, HashMap<String, Value>)> {
+fn parse_document_write_body(headers: &HeaderMap, body: &[u8]) -> Result<(String, FieldMap)> {
     let DocumentWriteBody {
         name,
         fields,

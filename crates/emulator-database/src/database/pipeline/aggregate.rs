@@ -1,6 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use googleapis::google::firestore::v1::{Document, Value, pipeline::Stage};
+use googleapis::{
+    FieldMap,
+    google::firestore::v1::{Document, Value, pipeline::Stage},
+};
 
 use super::parse_projection_paths;
 use crate::{
@@ -75,7 +78,7 @@ pub(super) fn execute(
     let mut aggregated_docs = Vec::new();
 
     for (group_key, bucket_docs) in buckets {
-        let mut result_fields = HashMap::new();
+        let mut result_fields = FieldMap::new();
 
         for (i, (path, _)) in group_by_fields.iter().enumerate() {
             path.set_value(&mut result_fields, group_key[i].clone());
@@ -187,6 +190,8 @@ fn collect_numeric_values(expr: &Value, docs: &[Document]) -> Result<Vec<Value>>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use googleapis::google::firestore::v1::{Function, value::ValueType};
 
     use super::*;
@@ -211,7 +216,7 @@ mod tests {
     fn aggregate_parses_field_path_aliases_and_rejects_reserved_or_conflicting_paths() {
         let docs = vec![Document {
             name: "projects/p/databases/(default)/documents/c/d1".to_string(),
-            fields: HashMap::from([
+            fields: FieldMap::from([
                 ("g".to_string(), Value::string("k")),
                 ("n".to_string(), Value::integer(5)),
             ]),
@@ -223,11 +228,11 @@ mod tests {
             Stage {
                 name:    "aggregate".to_string(),
                 args:    vec![
-                    Value::map(HashMap::from([
+                    Value::map(FieldMap::from([
                         ("`a.b`".to_string(), fn_val("count", vec![])),
                         ("stats.sum".to_string(), fn_val("sum", vec![field_ref("n")])),
                     ])),
-                    Value::map(HashMap::from([("grp.key".to_string(), field_ref("g"))])),
+                    Value::map(FieldMap::from([("grp.key".to_string(), field_ref("g"))])),
                 ],
                 options: HashMap::new(),
             },
@@ -257,7 +262,7 @@ mod tests {
         let reserved = execute(
             Stage {
                 name:    "aggregate".to_string(),
-                args:    vec![Value::map(HashMap::from([(
+                args:    vec![Value::map(FieldMap::from([(
                     "__reserved__".to_string(),
                     fn_val("count", vec![]),
                 )]))],
@@ -274,8 +279,8 @@ mod tests {
             Stage {
                 name:    "aggregate".to_string(),
                 args:    vec![
-                    Value::map(HashMap::from([("a".to_string(), fn_val("count", vec![]))])),
-                    Value::map(HashMap::from([("a.b".to_string(), field_ref("g"))])),
+                    Value::map(FieldMap::from([("a".to_string(), fn_val("count", vec![]))])),
+                    Value::map(FieldMap::from([("a.b".to_string(), field_ref("g"))])),
                 ],
                 options: HashMap::new(),
             },

@@ -958,7 +958,7 @@ mod tests {
 
     use emulator_database::{FirestoreConfig, FirestoreDatabase, FirestoreProject};
     use googleapis::{
-        fields,
+        FieldMap, fields,
         google::firestore::v1::{
             BatchGetDocumentsRequest, BatchWriteRequest, CommitRequest, CreateDocumentRequest,
             Document, ExecutePipelineRequest, ListCollectionIdsRequest, ListenRequest, Pipeline,
@@ -1366,7 +1366,7 @@ mod tests {
                 document_id: String::new(),
                 document: Some(Document {
                     name: String::new(),
-                    fields: HashMap::new(),
+                    fields: FieldMap::new(),
                     create_time: None,
                     update_time: None,
                 }),

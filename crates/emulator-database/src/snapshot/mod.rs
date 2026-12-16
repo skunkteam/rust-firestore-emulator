@@ -177,9 +177,7 @@ async fn flush_full_chunks(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use googleapis::google::firestore::v1::Value;
+    use googleapis::{FieldMap, google::firestore::v1::Value};
     use tokio_stream::StreamExt;
 
     use crate::{
@@ -199,7 +197,7 @@ mod tests {
             db.create_doc(
                 &col,
                 &format!("d{i:03}"),
-                HashMap::from([("v".to_string(), Value::integer(i))]),
+                FieldMap::from([("v".to_string(), Value::integer(i))]),
                 None,
             )
             .await

@@ -1,8 +1,11 @@
-use std::{collections::HashMap, fmt::Debug};
+use std::fmt::Debug;
 
-use googleapis::google::{
-    firestore::v1::{Document, Value},
-    protobuf::Timestamp,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{Document, Value},
+        protobuf::Timestamp,
+    },
 };
 use prost::Message;
 use tonic::{Code, Status};
@@ -58,7 +61,7 @@ pub(crate) fn assert_monotonic_timestamps(timestamps: &[Timestamp], strict: bool
 pub(crate) fn assert_doc_wire_eq(
     actual: &Document,
     expected_rel_or_full_name: &str,
-    expected_fields: &HashMap<String, Value>,
+    expected_fields: &FieldMap,
 ) {
     let expected_name = doc_path(expected_rel_or_full_name);
     assert_eq!(actual.name, expected_name);
@@ -85,7 +88,7 @@ pub(crate) fn assert_doc_wire_eq(
 pub(crate) fn assert_doc_semantic_eq(
     actual: &Document,
     expected_rel_or_full_name: &str,
-    expected_fields: &HashMap<String, Value>,
+    expected_fields: &FieldMap,
 ) {
     let expected_name = doc_path(expected_rel_or_full_name);
     assert_eq!(actual.name, expected_name);

@@ -1,6 +1,7 @@
-use std::collections::HashMap;
-
-use googleapis::google::firestore::v1::{Document, pipeline::Stage};
+use googleapis::{
+    FieldMap,
+    google::firestore::v1::{Document, pipeline::Stage},
+};
 
 use super::{expressions, parse_projection_paths, single_map_stage};
 use crate::error::Result;
@@ -14,7 +15,7 @@ pub(super) fn execute(stage: Stage, mut docs: Vec<Document>) -> Result<Vec<Docum
     let targets = parse_projection_paths(projection_map)?;
 
     for doc in docs.iter_mut() {
-        let mut selected_fields = HashMap::new();
+        let mut selected_fields = FieldMap::new();
 
         for (path, expr) in &targets {
             let evaluated_val = expressions::evaluate(expr, doc)?;

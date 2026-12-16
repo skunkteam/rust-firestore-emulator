@@ -15,6 +15,7 @@ use serde::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
+    field_map::FieldMap,
     google::{
         firestore::v1::{
             AggregationResult, ArrayValue, Cursor, Document, ExplainOptions,
@@ -48,7 +49,7 @@ where
     Option::<T>::deserialize(d).map(Option::unwrap_or_default)
 }
 
-pub(crate) fn serialize_sorted_map<S: Serializer>(
+fn serialize_sorted_map<S: Serializer>(
     fields: &HashMap<String, Value>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -352,14 +353,6 @@ impl<'de> Deserialize<'de> for LatLng {
 
 impl Serialize for MapValue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        struct SortedFields<'a>(&'a HashMap<String, Value>);
-
-        impl Serialize for SortedFields<'_> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serialize_sorted_map(self.0, serializer)
-            }
-        }
-
         struct VectorFields<'a>(&'a [f64]);
 
         impl Serialize for VectorFields<'_> {
@@ -425,7 +418,7 @@ impl Serialize for MapValue {
 
         let mut s = serializer.serialize_struct("MapValue", 1)?;
         if let Some(fields) = self.as_fields() {
-            s.serialize_field("fields", &SortedFields(fields))?;
+            s.serialize_field("fields", fields)?;
         } else if let Some(coords) = self.as_vector_arc() {
             s.serialize_field("fields", &VectorFields(coords))?;
         } else {
@@ -441,7 +434,7 @@ impl<'de> Deserialize<'de> for MapValue {
         #[serde(rename_all = "camelCase", default)]
         struct MapValueDe {
             #[serde(deserialize_with = "deserialize_null_default")]
-            fields: HashMap<String, Value>,
+            fields: FieldMap,
         }
         let helper = MapValueDe::deserialize(deserializer)?;
         Ok(MapValue::from(helper.fields))

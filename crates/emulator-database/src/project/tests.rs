@@ -1,6 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
-use googleapis::google::firestore::v1::{Document, Value, Write, write};
+use googleapis::{
+    FieldMap,
+    google::firestore::v1::{Document, Value, Write, write},
+};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::*;
@@ -45,7 +48,7 @@ async fn clear_database_closes_events_and_suppresses_stale_inflight_emissions() 
         .write(Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_ref.to_string(),
-                fields: HashMap::from([("k".to_string(), Value::integer(1))]),
+                fields: FieldMap::from([("k".to_string(), Value::integer(1))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -262,7 +265,7 @@ async fn concurrent_write_mvcc_point_in_time_export() {
     db.create_doc(
         &col,
         "d1",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -270,7 +273,7 @@ async fn concurrent_write_mvcc_point_in_time_export() {
     db.create_doc(
         &col,
         "d2",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -299,7 +302,7 @@ async fn concurrent_write_mvcc_point_in_time_export() {
     db.delete_doc(&d1, None).await.unwrap();
     db.update_doc(
         &d2,
-        HashMap::from([("v".to_string(), Value::integer(99))]),
+        FieldMap::from([("v".to_string(), Value::integer(99))]),
         None,
         None,
         None,
@@ -309,7 +312,7 @@ async fn concurrent_write_mvcc_point_in_time_export() {
     db.create_doc(
         &col,
         "d3",
-        HashMap::from([("v".to_string(), Value::integer(3))]),
+        FieldMap::from([("v".to_string(), Value::integer(3))]),
         None,
     )
     .await
@@ -378,7 +381,7 @@ async fn reconnecting_documents_listener_with_resume_token_while_writes_race_imp
     db1.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -435,7 +438,7 @@ async fn reconnecting_documents_listener_with_resume_token_while_writes_race_imp
     // Live write commits on `db1` during decode with timestamp > `pre_import_token`.
     db1.update_doc(
         &doc_ref,
-        HashMap::from([("v".to_string(), Value::integer(99))]),
+        FieldMap::from([("v".to_string(), Value::integer(99))]),
         None,
         None,
         None,
@@ -532,7 +535,7 @@ async fn selective_overwrite_empty_db_zero_db_and_project_events() {
         .create_doc(
             &format!("{app}/users").parse().unwrap(),
             "u1",
-            HashMap::from([("role".to_string(), Value::string("admin"))]),
+            FieldMap::from([("role".to_string(), Value::string("admin"))]),
             None,
         )
         .await
@@ -541,7 +544,7 @@ async fn selective_overwrite_empty_db_zero_db_and_project_events() {
         .create_doc(
             &format!("{app}/rooms/r1/messages").parse().unwrap(),
             "m1",
-            HashMap::new(),
+            FieldMap::new(),
             None,
         )
         .await
@@ -555,7 +558,7 @@ async fn selective_overwrite_empty_db_zero_db_and_project_events() {
         .create_doc(
             &format!("{scratch}/notes").parse().unwrap(),
             "n1",
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
         )
         .await
@@ -575,7 +578,7 @@ async fn selective_overwrite_empty_db_zero_db_and_project_events() {
         .create_doc(
             &format!("{audit}/leaked").parse().unwrap(),
             "bad",
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
         )
         .await
@@ -584,7 +587,7 @@ async fn selective_overwrite_empty_db_zero_db_and_project_events() {
         .create_doc(
             &format!("{scratch}/notes").parse().unwrap(),
             "n2",
-            HashMap::from([("v".to_string(), Value::integer(2))]),
+            FieldMap::from([("v".to_string(), Value::integer(2))]),
             None,
         )
         .await
@@ -750,7 +753,7 @@ async fn import_lock_rejects_overlaps_and_releases_on_errors_or_cancellation() {
     db.create_doc(
         &col,
         "d1",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -760,7 +763,7 @@ async fn import_lock_rejects_overlaps_and_releases_on_errors_or_cancellation() {
     // Update live state so any failed/cancelled import must leave `v = 2` untouched.
     db.update_doc(
         &doc_ref,
-        HashMap::from([("v".to_string(), Value::integer(2))]),
+        FieldMap::from([("v".to_string(), Value::integer(2))]),
         None,
         None,
         None,
@@ -899,7 +902,7 @@ async fn telemetry_clears_imports_and_config_snapshot_track_lifecycle_safely() {
     db.create_doc(
         &col,
         "d1",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -990,7 +993,7 @@ async fn telemetry_contention_write_skew_and_expiry_survive_clears_and_imports()
     let upsert = |doc_ref: &DocumentRef, v: i64| Write {
         operation: Some(write::Operation::Update(Document {
             name: doc_ref.to_string(),
-            fields: HashMap::from([("v".to_string(), Value::integer(v))]),
+            fields: FieldMap::from([("v".to_string(), Value::integer(v))]),
             ..Default::default()
         })),
         ..Default::default()

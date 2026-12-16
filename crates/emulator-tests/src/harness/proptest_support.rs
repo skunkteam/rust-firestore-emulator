@@ -1,7 +1,7 @@
-use std::{cell::RefCell, collections::HashMap, future::Future};
+use std::{cell::RefCell, future::Future};
 
 use googleapis::{
-    MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS,
+    FieldMap, MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS,
     google::{
         firestore::v1::{
             Value,
@@ -140,7 +140,7 @@ pub(crate) fn arb_value() -> impl Strategy<Value = Value> {
         ],
         0..4,
     )
-    .prop_map(Value::from);
+    .prop_map(Value::map);
 
     let non_array = prop_oneof![
         4 => scalar,
@@ -159,7 +159,7 @@ pub(crate) fn arb_value() -> impl Strategy<Value = Value> {
             ],
             0..4,
         )
-        .prop_map(Value::from),
+        .prop_map(Value::map),
     ]
 }
 
@@ -207,7 +207,7 @@ pub(crate) fn arb_cursor_num() -> impl Strategy<Value = Value> {
     ]
 }
 
-pub(crate) fn arb_doc_fields() -> impl Strategy<Value = HashMap<String, Value>> {
+pub(crate) fn arb_doc_fields() -> impl Strategy<Value = FieldMap> {
     (
         prop::option::of(-50i64..=50i64),
         prop::option::of(select(&TAG_VOCAB[..])),
@@ -215,7 +215,7 @@ pub(crate) fn arb_doc_fields() -> impl Strategy<Value = HashMap<String, Value>> 
         prop::option::of(arb_value()),
     )
         .prop_map(|(num, tag, flag, alpha)| {
-            let mut fields = HashMap::new();
+            let mut fields = FieldMap::new();
             if let Some(n) = num {
                 fields.insert("num".to_string(), Value::from(n));
             }

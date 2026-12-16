@@ -1,12 +1,15 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt::{self, Debug},
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use googleapis::google::{
-    firestore::v1::{Document, Value, precondition},
-    protobuf::Timestamp,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{Document, precondition},
+        protobuf::Timestamp,
+    },
 };
 
 use super::{
@@ -68,7 +71,7 @@ impl DocumentMeta {
 
     pub(crate) fn from_imported_version(
         name: DocumentRef,
-        fields: HashMap<String, Value>,
+        fields: FieldMap,
         import_time: Timestamp,
     ) -> Self {
         let mut contents = DocumentContents::new();
@@ -274,7 +277,7 @@ impl DocumentContents {
     pub(crate) fn maybe_update(
         &mut self,
         name: &DocumentRef,
-        fields: HashMap<String, Value>,
+        fields: FieldMap,
         update_time: Timestamp,
     ) -> Result<(Timestamp, Option<DocumentVersion>)> {
         let (ts, version) = stage_stored_version(name, self.versions.last(), fields, update_time);
@@ -288,11 +291,11 @@ impl DocumentContents {
 pub(crate) fn stage_stored_version(
     name: &DocumentRef,
     latest: Option<&DocumentVersion>,
-    fields: HashMap<String, Value>,
+    mut fields: FieldMap,
     update_time: Timestamp,
 ) -> (Timestamp, Option<DocumentVersion>) {
     if let Some(last) = latest.and_then(DocumentVersion::stored_document)
-        && Value::fields_storage_eq(&last.fields, &fields)
+        && fields.dedup_against(&last.fields)
     {
         return (last.update_time, None);
     }
@@ -411,7 +414,7 @@ pub struct StoredDocumentVersion {
     /// may contain any character. Some characters, including `` ` ``, must be
     /// escaped using a `\`. For example, `` `x&y` `` represents `x&y` and
     /// `` `bak\`tik` `` represents `` bak`tik ``.
-    pub fields: HashMap<String, Value>,
+    pub fields: FieldMap,
 }
 
 impl StoredDocumentVersion {
@@ -453,12 +456,12 @@ impl From<precondition::ConditionType> for DocumentPrecondition {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::Arc,
-    };
+    use std::{collections::BTreeMap, sync::Arc};
 
-    use googleapis::google::{firestore::v1::Value, protobuf::Timestamp};
+    use googleapis::{
+        FieldMap,
+        google::{firestore::v1::Value, protobuf::Timestamp},
+    };
     use googletest::prelude::*;
 
     use super::{DocumentContents, DocumentMeta};
@@ -475,11 +478,11 @@ mod tests {
         let name: DocumentRef = "projects/p/databases/d/documents/col/doc".parse().unwrap();
         let mut contents = DocumentContents::new();
 
-        let initial_fields = HashMap::from([
+        let initial_fields = FieldMap::from([
             ("score".to_string(), Value::integer(1)),
             (
                 "nested".to_string(),
-                Value::map(HashMap::from([(
+                Value::map(FieldMap::from([(
                     "items".to_string(),
                     Value::array(vec![Value::integer(5)]),
                 )])),
@@ -506,11 +509,11 @@ mod tests {
         expect_that!(v2, none());
 
         // Changing top-level integer 1 to double 1.0 creates a new version.
-        let top_level_double = HashMap::from([
+        let top_level_double = FieldMap::from([
             ("score".to_string(), Value::double(1.0)),
             (
                 "nested".to_string(),
-                Value::map(HashMap::from([(
+                Value::map(FieldMap::from([(
                     "items".to_string(),
                     Value::array(vec![Value::integer(5)]),
                 )])),
@@ -526,11 +529,11 @@ mod tests {
         expect_that!(v3, some(anything()));
 
         // Changing nested integer 5 to double 5.0 creates a new version.
-        let nested_double = HashMap::from([
+        let nested_double = FieldMap::from([
             ("score".to_string(), Value::double(1.0)),
             (
                 "nested".to_string(),
-                Value::map(HashMap::from([(
+                Value::map(FieldMap::from([(
                     "items".to_string(),
                     Value::array(vec![Value::double(5.0)]),
                 )])),
@@ -544,6 +547,114 @@ mod tests {
         let (ts, v4) = contents.maybe_update(&name, nested_double, t4).unwrap();
         expect_eq!(ts, t4);
         expect_that!(v4, some(anything()));
+    }
+
+    #[gtest]
+    fn to_document_shares_fields_in_o1_and_set_dedup_shares_unchanged_subtrees() {
+        let name: DocumentRef = "projects/p/databases/d/documents/col/dedup"
+            .parse()
+            .unwrap();
+        let mut contents = DocumentContents::new();
+
+        let t1 = Timestamp {
+            seconds: 201,
+            nanos:   0,
+        };
+        let v1_fields = FieldMap::from([
+            ("rev".to_string(), Value::integer(1)),
+            ("keep".to_string(), Value::string("unchanged-top-level")),
+            ("zero".to_string(), Value::double(-0.0)),
+            (
+                "nested".to_string(),
+                Value::map(FieldMap::from([
+                    ("log".to_string(), Value::string("unchanged-nested-log")),
+                    ("code".to_string(), Value::string("queued")),
+                ])),
+            ),
+        ]);
+        let (_, v1_opt) = contents.maybe_update(&name, v1_fields, t1).unwrap();
+        let v1 = v1_opt.unwrap();
+        let v1_stored = v1.stored_document().unwrap();
+
+        // `to_document()` shares the root `FieldMap` handle in O(1).
+        let doc = v1_stored.to_document();
+        expect_true!(doc.fields.ptr_eq(&v1_stored.fields));
+        drop(doc);
+
+        // Full overwrite (`set()`) changing `rev` and `nested.code` deduplicates `keep`,
+        // `zero` (-0.0), and `nested.log` back to `v1_stored`'s entry handles.
+        let t2 = Timestamp {
+            seconds: 202,
+            nanos:   0,
+        };
+        let v2_fields = FieldMap::from([
+            ("rev".to_string(), Value::integer(2)),
+            ("keep".to_string(), Value::string("unchanged-top-level")),
+            ("zero".to_string(), Value::double(-0.0)),
+            (
+                "nested".to_string(),
+                Value::map(FieldMap::from([
+                    ("log".to_string(), Value::string("unchanged-nested-log")),
+                    ("code".to_string(), Value::string("done")),
+                ])),
+            ),
+        ]);
+        let (_, v2_opt) = contents.maybe_update(&name, v2_fields, t2).unwrap();
+        let v2 = v2_opt.unwrap();
+        let v2_stored = v2.stored_document().unwrap();
+
+        expect_true!(Arc::ptr_eq(
+            v1_stored.fields.get_entry("keep").unwrap(),
+            v2_stored.fields.get_entry("keep").unwrap(),
+        ));
+        expect_true!(Arc::ptr_eq(
+            v1_stored.fields.get_entry("zero").unwrap(),
+            v2_stored.fields.get_entry("zero").unwrap(),
+        ));
+        expect_true!(Arc::ptr_eq(
+            v1_stored.fields["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("log")
+                .unwrap(),
+            v2_stored.fields["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("log")
+                .unwrap(),
+        ));
+
+        // Flipping `-0.0` to `+0.0` creates a new version and preserves `+0.0` bits, and
+        // flipping `Integer(1)` to `Double(1.0)` creates a new version preserving `Double(1.0)`.
+        let t3 = Timestamp {
+            seconds: 203,
+            nanos:   0,
+        };
+        let v3_fields = FieldMap::from([
+            ("rev".to_string(), Value::double(2.0)),
+            ("keep".to_string(), Value::string("unchanged-top-level")),
+            ("zero".to_string(), Value::double(0.0)),
+            (
+                "nested".to_string(),
+                Value::map(FieldMap::from([
+                    ("log".to_string(), Value::string("unchanged-nested-log")),
+                    ("code".to_string(), Value::string("done")),
+                ])),
+            ),
+        ]);
+        let (_, v3_opt) = contents.maybe_update(&name, v3_fields, t3).unwrap();
+        let v3 = v3_opt.unwrap();
+        let v3_stored = v3.stored_document().unwrap();
+        expect_true!(v3_stored.fields["rev"].storage_eq(&Value::double(2.0)));
+        expect_eq!(
+            v3_stored.fields["zero"].as_double().unwrap().to_bits(),
+            0.0_f64.to_bits()
+        );
+        // Untouched `nested` map handle is shared whole-subtree from `v2_stored`!
+        expect_true!(Arc::ptr_eq(
+            v2_stored.fields.get_entry("nested").unwrap(),
+            v3_stored.fields.get_entry("nested").unwrap(),
+        ));
     }
 
     #[gtest]
@@ -587,7 +698,7 @@ mod tests {
             let contents = map.get_mut(&name).unwrap().as_deref_mut().unwrap();
             contents.maybe_update(
                 &name,
-                HashMap::from([("v".to_string(), Value::integer(7))]),
+                FieldMap::from([("v".to_string(), Value::integer(7))]),
                 ts,
             )?;
             Ok(ts)
@@ -629,7 +740,7 @@ mod tests {
         contents
             .maybe_update(
                 &name,
-                HashMap::from([("v".to_string(), Value::integer(1))]),
+                FieldMap::from([("v".to_string(), Value::integer(1))]),
                 t1,
             )
             .unwrap();
@@ -652,14 +763,14 @@ mod tests {
         contents
             .maybe_update(
                 &name,
-                HashMap::from([("v".to_string(), Value::integer(2))]),
+                FieldMap::from([("v".to_string(), Value::integer(2))]),
                 t2,
             )
             .unwrap();
         contents
             .maybe_update(
                 &name,
-                HashMap::from([("v".to_string(), Value::integer(22))]),
+                FieldMap::from([("v".to_string(), Value::integer(22))]),
                 t2,
             )
             .unwrap();
@@ -679,7 +790,7 @@ mod tests {
         contents
             .maybe_update(
                 &name,
-                HashMap::from([("v".to_string(), Value::integer(4))]),
+                FieldMap::from([("v".to_string(), Value::integer(4))]),
                 t4,
             )
             .unwrap();
@@ -828,7 +939,7 @@ mod tests {
             seconds: 500,
             nanos:   25,
         };
-        let fields = HashMap::from([
+        let fields = FieldMap::from([
             ("k".to_string(), Value::string("v")),
             ("n".to_string(), Value::integer(42)),
         ]);
@@ -862,7 +973,7 @@ mod tests {
         let (_, ver) = contents
             .maybe_update(
                 &name,
-                HashMap::from([("k".to_string(), Value::string("updated"))]),
+                FieldMap::from([("k".to_string(), Value::string("updated"))]),
                 later,
             )
             .unwrap();
