@@ -5,7 +5,7 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use crc32fast::Hasher;
-use googleapis::google::{firestore::v1::Value, protobuf::Timestamp};
+use googleapis::{FieldMap, google::protobuf::Timestamp};
 use prost::Message;
 use string_cache::DefaultAtom;
 
@@ -32,7 +32,7 @@ const FRAME_PREFIX_LEN: usize = 1 + size_of::<u32>();
 const TRAILER_LEN: usize = size_of::<u32>() + EOF_MAGIC.len();
 const INITIAL_FRAME_BUF_CAP: usize = 64 * 1024;
 
-type PreparedCollectionDocs = HashMap<DefaultAtom, (DocumentRef, HashMap<String, Value>)>;
+type PreparedCollectionDocs = HashMap<DefaultAtom, (DocumentRef, FieldMap)>;
 
 #[derive(Debug)]
 pub(crate) struct PreparedDatabase {
@@ -148,7 +148,7 @@ impl SnapshotEncoder {
     pub(crate) fn write_document(
         &mut self,
         doc_ref: &DocumentRef,
-        fields: &HashMap<String, Value>,
+        fields: &FieldMap,
     ) -> Result<(), SnapshotError> {
         if self.finished {
             return Err(SnapshotError::InvalidFormat(

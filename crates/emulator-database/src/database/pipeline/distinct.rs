@@ -1,6 +1,9 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
-use googleapis::google::firestore::v1::{Document, Value, pipeline::Stage};
+use googleapis::{
+    FieldMap,
+    google::firestore::v1::{Document, Value, pipeline::Stage},
+};
 
 use super::{expressions, single_map_stage};
 use crate::error::Result;
@@ -20,7 +23,7 @@ pub(super) fn execute(stage: Stage, docs: Vec<Document>) -> Result<Vec<Document>
 
     for doc in docs {
         let mut key = Vec::with_capacity(entries.len());
-        let mut result_fields = HashMap::with_capacity(entries.len());
+        let mut result_fields = FieldMap::new();
 
         for &(alias, expr) in &entries {
             let evaluated = expressions::evaluate(expr, &doc)?;
@@ -44,6 +47,8 @@ pub(super) fn execute(stage: Stage, docs: Vec<Document>) -> Result<Vec<Document>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use googleapis::google::firestore::v1::{Function, value::ValueType};
 
     use super::*;
@@ -62,7 +67,7 @@ mod tests {
     fn doc() -> Document {
         Document {
             name: "projects/p/databases/(default)/documents/c/d1".to_string(),
-            fields: HashMap::new(),
+            fields: FieldMap::new(),
             create_time: None,
             update_time: None,
         }

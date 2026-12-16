@@ -103,7 +103,7 @@ impl QueryBuilder {
 
     /// Optional sub-set of the fields to return.
     ///
-    /// This acts as a [DocumentMask][google.firestore.v1.DocumentMask] over the
+    /// This acts as a [`DocumentMask`](googleapis::google::firestore::v1::DocumentMask) over the
     /// documents returned from a query. When not set, assumes that the caller
     /// wants all fields returned.
     ///
@@ -268,7 +268,7 @@ pub struct Query {
 
     /// Optional sub-set of the fields to return.
     ///
-    /// This acts as a [DocumentMask][google.firestore.v1.DocumentMask] over the
+    /// This acts as a [`DocumentMask`](googleapis::google::firestore::v1::DocumentMask) over the
     /// documents returned from a query. When not set, assumes that the caller
     /// wants all fields returned.
     select: Option<Projection>,
@@ -1361,7 +1361,7 @@ impl Query {
     fn evaluate_find_nearest_candidate(
         &self,
         spec: &FindNearest,
-        fields: &HashMap<String, Value>,
+        fields: &googleapis::FieldMap,
     ) -> Result<Option<f64>> {
         let Some(coords) = spec
             .vector_field

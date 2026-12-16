@@ -1,17 +1,20 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use googleapis::google::{
-    firestore::v1::{
-        Document, ListenRequest, ListenResponse, Precondition, StructuredQuery, Target, Value,
-        Write, listen_request,
-        listen_response::ResponseType,
-        precondition,
-        structured_query::CollectionSelector,
-        target::{self, DocumentsTarget, QueryTarget as ProtoQueryTarget, query_target},
-        target_change::TargetChangeType,
-        write,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{
+            Document, ListenRequest, ListenResponse, Precondition, StructuredQuery, Target, Value,
+            Write, listen_request,
+            listen_response::ResponseType,
+            precondition,
+            structured_query::CollectionSelector,
+            target::{self, DocumentsTarget, QueryTarget as ProtoQueryTarget, query_target},
+            target_change::TargetChangeType,
+            write,
+        },
+        protobuf::Timestamp,
     },
-    protobuf::Timestamp,
 };
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
@@ -80,7 +83,7 @@ fn stored_doc_event(
     database: &Arc<FirestoreDatabase>,
     doc_ref: DocumentRef,
     update_time: Timestamp,
-    fields: HashMap<String, Value>,
+    fields: FieldMap,
 ) -> DatabaseEvent {
     DatabaseEvent {
         database: Arc::downgrade(database),
@@ -134,7 +137,7 @@ async fn replace_database_via_import(
     project: &'static FirestoreProject,
     root: &RootRef,
     settings: DatabaseSettings,
-    docs: &[(&DocumentRef, &HashMap<String, Value>)],
+    docs: &[(&DocumentRef, &FieldMap)],
 ) -> ImportSummary {
     let bytes = encode_single_db_bytes(root, settings, docs);
     project
@@ -329,7 +332,7 @@ async fn buffered_pre_clear_events_are_ignored_on_compatible_listeners() {
         &db1,
         doc_ref.clone(),
         ts_event,
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
     );
     project.clear_database(&root).await;
     assert!(listener.process_event(&buffered_event).await.is_ok());
@@ -345,7 +348,7 @@ async fn buffered_pre_clear_events_are_ignored_on_compatible_listeners() {
         .create_doc(
             &col,
             "doc1",
-            HashMap::from([("v".to_string(), Value::integer(10))]),
+            FieldMap::from([("v".to_string(), Value::integer(10))]),
             None,
         )
         .await
@@ -365,14 +368,14 @@ async fn buffered_pre_clear_events_are_ignored_on_compatible_listeners() {
     db_live
         .update_doc(
             &doc_ref,
-            HashMap::from([("v".to_string(), Value::integer(20))]),
+            FieldMap::from([("v".to_string(), Value::integer(20))]),
             None,
             None,
             None,
         )
         .await
         .unwrap();
-    let replacement_fields = HashMap::from([("v".to_string(), Value::integer(30))]);
+    let replacement_fields = FieldMap::from([("v".to_string(), Value::integer(30))]);
     replace_database_via_import(
         project,
         &root,
@@ -410,7 +413,7 @@ async fn lagged_resubscribes_before_reset_and_converges_in_single_reset() {
     db1.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -439,7 +442,7 @@ async fn lagged_resubscribes_before_reset_and_converges_in_single_reset() {
             updates:     HashMap::new(),
         });
     }
-    let replacement_fields = HashMap::from([("v".to_string(), Value::integer(2))]);
+    let replacement_fields = FieldMap::from([("v".to_string(), Value::integer(2))]);
     replace_database_via_import(
         project,
         &root,
@@ -466,7 +469,7 @@ async fn lagged_resubscribes_before_reset_and_converges_in_single_reset() {
     // Verify the listener's subscription now tracks `db2` (not the dropped `db1`).
     db2.update_doc(
         &doc_ref,
-        HashMap::from([("v".to_string(), Value::integer(3))]),
+        FieldMap::from([("v".to_string(), Value::integer(3))]),
         None,
         None,
         None,
@@ -499,7 +502,7 @@ async fn toctou_clear_retries_during_set_document_set_query_and_reset() {
     db2.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(42))]),
+        FieldMap::from([("v".to_string(), Value::integer(42))]),
         None,
     )
     .await
@@ -539,7 +542,7 @@ async fn toctou_clear_retries_during_set_document_set_query_and_reset() {
     db3.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(77))]),
+        FieldMap::from([("v".to_string(), Value::integer(77))]),
         None,
     )
     .await
@@ -569,7 +572,7 @@ async fn toctou_clear_retries_during_set_document_set_query_and_reset() {
     db4.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(99))]),
+        FieldMap::from([("v".to_string(), Value::integer(99))]),
         None,
     )
     .await
@@ -654,7 +657,7 @@ async fn single_reset_convergence_for_compatible_document_listener() {
     db1.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -673,7 +676,7 @@ async fn single_reset_convergence_for_compatible_document_listener() {
 
     let _initial = drain_until_no_change(&mut resp_stream).await;
 
-    let replacement_fields = HashMap::from([("v".to_string(), Value::integer(2))]);
+    let replacement_fields = FieldMap::from([("v".to_string(), Value::integer(2))]);
     replace_database_via_import(
         project,
         &root,
@@ -851,7 +854,7 @@ async fn set_query_with_resume_type_retries_cleared_db_with_reset_and_rejects_ed
     db1.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(1))]),
+        FieldMap::from([("v".to_string(), Value::integer(1))]),
         None,
     )
     .await
@@ -864,7 +867,7 @@ async fn set_query_with_resume_type_retries_cleared_db_with_reset_and_rejects_ed
     db2.create_doc(
         &col,
         "doc1",
-        HashMap::from([("v".to_string(), Value::integer(2))]),
+        FieldMap::from([("v".to_string(), Value::integer(2))]),
         None,
     )
     .await
@@ -1025,7 +1028,7 @@ async fn query_target_resume_tracks_suppressed_docs_and_avoids_reset() {
         db.write(Write {
             operation: Some(write::Operation::Update(Document {
                 name: format!("{root}/col/{id}"),
-                fields: HashMap::from([("v".to_string(), Value::integer(v))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(v))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1040,7 +1043,7 @@ async fn query_target_resume_tracks_suppressed_docs_and_avoids_reset() {
     db.write(Write {
         operation: Some(write::Operation::Update(Document {
             name: format!("{root}/col/doc2"),
-            fields: HashMap::from([("v".to_string(), Value::integer(20))]),
+            fields: FieldMap::from([("v".to_string(), Value::integer(20))]),
             ..Default::default()
         })),
         ..Default::default()
@@ -1087,7 +1090,7 @@ async fn query_target_resume_tracks_suppressed_docs_and_avoids_reset() {
         &db,
         doc1_ref.clone(),
         resume_read_time,
-        HashMap::from([("v".to_string(), Value::integer(99))]),
+        FieldMap::from([("v".to_string(), Value::integer(99))]),
     );
     let (_, skipped) = target.process_event(&db, &stale_event).await.unwrap();
     assert!(skipped.is_empty());
@@ -1098,7 +1101,7 @@ async fn query_target_resume_tracks_suppressed_docs_and_avoids_reset() {
         &db,
         doc1_ref,
         live_time,
-        HashMap::from([("v".to_string(), Value::integer(10))]),
+        FieldMap::from([("v".to_string(), Value::integer(10))]),
     );
     let (event_time, live_msgs) = target.process_event(&db, &live_event).await.unwrap();
     assert_eq!(event_time, live_time);
@@ -1124,7 +1127,7 @@ async fn query_target_resume_falls_back_to_reset_on_historical_error_and_stays_a
     db.write(Write {
         operation: Some(write::Operation::Update(Document {
             name: format!("{root}/vec/good"),
-            fields: HashMap::from([("emb".to_string(), Value::vector([1.0, 0.0]))]),
+            fields: FieldMap::from([("emb".to_string(), Value::vector([1.0, 0.0]))]),
             ..Default::default()
         })),
         ..Default::default()
@@ -1134,7 +1137,7 @@ async fn query_target_resume_falls_back_to_reset_on_historical_error_and_stays_a
     db.write(Write {
         operation: Some(write::Operation::Update(Document {
             name: format!("{root}/vec/bad"),
-            fields: HashMap::from([("emb".to_string(), Value::vector([0.0, 0.0]))]),
+            fields: FieldMap::from([("emb".to_string(), Value::vector([0.0, 0.0]))]),
             ..Default::default()
         })),
         ..Default::default()

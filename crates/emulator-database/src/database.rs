@@ -7,9 +7,12 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use googleapis::google::{
-    firestore::v1::{structured_query::CollectionSelector, *},
-    protobuf::Timestamp,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{structured_query::CollectionSelector, *},
+        protobuf::Timestamp,
+    },
 };
 use prost::Message as _;
 use tokio::sync::{
@@ -428,7 +431,7 @@ impl FirestoreDatabase {
         self: &Arc<Self>,
         parent: &CollectionRef,
         document_id: &str,
-        fields: HashMap<String, Value>,
+        fields: impl Into<FieldMap>,
         mask: Option<DocumentMask>,
     ) -> Result<Document> {
         self.create_doc_with_id_gen(
@@ -445,10 +448,11 @@ impl FirestoreDatabase {
         self: &Arc<Self>,
         parent: &CollectionRef,
         document_id: &str,
-        fields: HashMap<String, Value>,
+        fields: impl Into<FieldMap>,
         mask: Option<DocumentMask>,
         mut gen_id: impl FnMut() -> String,
     ) -> Result<Document> {
+        let fields = fields.into();
         self.ensure_owns_root(&parent.root_ref)?;
         if !document_id.is_empty() {
             reference::validate_document_id_segment(document_id)?;
@@ -485,7 +489,7 @@ impl FirestoreDatabase {
     async fn try_create_doc_once(
         self: &Arc<Self>,
         doc_ref: &DocumentRef,
-        fields: HashMap<String, Value>,
+        fields: FieldMap,
     ) -> Result<Arc<StoredDocumentVersion>> {
         let (_, stored) = self
             .write_with_version(Write {
@@ -513,7 +517,7 @@ impl FirestoreDatabase {
     pub async fn update_doc(
         self: &Arc<Self>,
         doc_ref: &DocumentRef,
-        fields: HashMap<String, Value>,
+        fields: impl Into<FieldMap>,
         update_mask: Option<DocumentMask>,
         current_document: Option<Precondition>,
         mask: Option<DocumentMask>,
@@ -526,7 +530,7 @@ impl FirestoreDatabase {
                 current_document,
                 operation: Some(write::Operation::Update(Document {
                     name: doc_ref.to_string(),
-                    fields,
+                    fields: fields.into(),
                     create_time: None,
                     update_time: None,
                 })),
@@ -1226,7 +1230,10 @@ impl Drop for FirestoreDatabase {
 mod tests {
     use std::collections::HashMap;
 
-    use googleapis::google::firestore::v1::{Document, TransactionOptions, Value, Write, write};
+    use googleapis::{
+        FieldMap,
+        google::firestore::v1::{Document, TransactionOptions, Value, Write, write},
+    };
 
     use super::*;
     use crate::{FirestoreConfig, FirestoreProject, reference::CollectionRef};
@@ -1260,7 +1267,7 @@ mod tests {
                 .create_doc(
                     &col,
                     bad_id,
-                    HashMap::from([("v".to_string(), Value::integer(1))]),
+                    FieldMap::from([("v".to_string(), Value::integer(1))]),
                     None,
                 )
                 .await
@@ -1287,7 +1294,7 @@ mod tests {
                 .create_doc(
                     &col,
                     good_id,
-                    HashMap::from([("v".to_string(), Value::integer(1))]),
+                    FieldMap::from([("v".to_string(), Value::integer(1))]),
                     None,
                 )
                 .await
@@ -1315,7 +1322,7 @@ mod tests {
             .create_doc(
                 &col,
                 "",
-                HashMap::from([
+                FieldMap::from([
                     ("a".to_string(), Value::integer(1)),
                     ("b".to_string(), Value::string("secret")),
                 ]),
@@ -1344,7 +1351,7 @@ mod tests {
         assert_eq!(persisted.fields["b"].as_string(), Some("secret"));
 
         let sub_doc = db
-            .create_doc(&sub_col, "", HashMap::new(), None)
+            .create_doc(&sub_col, "", FieldMap::new(), None)
             .await
             .unwrap();
         let sub_ref: DocumentRef = sub_doc.name.parse().unwrap();
@@ -1357,7 +1364,7 @@ mod tests {
         db.create_doc(
             &col,
             "collide1",
-            HashMap::from([("keep".to_string(), Value::integer(10))]),
+            FieldMap::from([("keep".to_string(), Value::integer(10))]),
             None,
         )
         .await
@@ -1365,7 +1372,7 @@ mod tests {
         db.create_doc(
             &col,
             "collide2",
-            HashMap::from([("keep".to_string(), Value::integer(20))]),
+            FieldMap::from([("keep".to_string(), Value::integer(20))]),
             None,
         )
         .await
@@ -1376,7 +1383,7 @@ mod tests {
             .create_doc_with_id_gen(
                 &col,
                 "",
-                HashMap::from([("keep".to_string(), Value::integer(30))]),
+                FieldMap::from([("keep".to_string(), Value::integer(30))]),
                 None,
                 || candidates.next().expect("unused candidate").to_string(),
             )
@@ -1399,7 +1406,7 @@ mod tests {
         // 3. Explicit non-empty document_id NEVER retries on AlreadyExists.
         let mut explicit_gen_calls = 0usize;
         let explicit_err = db
-            .create_doc_with_id_gen(&col, "collide1", HashMap::new(), None, || {
+            .create_doc_with_id_gen(&col, "collide1", FieldMap::new(), None, || {
                 explicit_gen_calls += 1;
                 "should_not_be_called".to_string()
             })
@@ -1414,7 +1421,7 @@ mod tests {
             .unwrap();
         let mut gen_calls = 0usize;
         let foreign_err = db
-            .create_doc_with_id_gen(&foreign_col, "", HashMap::new(), None, || {
+            .create_doc_with_id_gen(&foreign_col, "", FieldMap::new(), None, || {
                 gen_calls += 1;
                 "unused".to_string()
             })
@@ -1427,7 +1434,7 @@ mod tests {
             .create_doc_with_id_gen(
                 &col,
                 "",
-                HashMap::new(),
+                FieldMap::new(),
                 Some(DocumentMask {
                     field_paths: vec!["".to_string()],
                 }),
@@ -1445,7 +1452,7 @@ mod tests {
             .create_doc_with_id_gen(
                 &col,
                 "",
-                HashMap::from([("__reserved__".to_string(), Value::integer(1))]),
+                FieldMap::from([("__reserved__".to_string(), Value::integer(1))]),
                 None,
                 || {
                     gen_calls += 1;
@@ -1460,7 +1467,7 @@ mod tests {
         // 5. Bounded retry exhaustion: never loops forever when every generated ID collides.
         let mut exhausted_calls = 0usize;
         let exhausted_err = db
-            .create_doc_with_id_gen(&col, "", HashMap::new(), None, || {
+            .create_doc_with_id_gen(&col, "", FieldMap::new(), None, || {
                 exhausted_calls += 1;
                 "collide1".to_string()
             })
@@ -1548,7 +1555,7 @@ mod tests {
         let make_write = |doc: &DocumentRef, v: i64| Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(v))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(v))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1584,7 +1591,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &doc_a,
-            HashMap::from([("v".to_string(), Value::integer(0))]),
+            FieldMap::from([("v".to_string(), Value::integer(0))]),
             None,
             None,
             None,
@@ -1607,7 +1614,7 @@ mod tests {
         let make_write = |doc: &DocumentRef, v: i64| Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(v))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(v))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1651,7 +1658,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &doc_a,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1671,7 +1678,7 @@ mod tests {
         let write = Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_a.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(2))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(2))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1724,7 +1731,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &doc_a,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1736,7 +1743,7 @@ mod tests {
             Write {
                 operation: Some(write::Operation::Update(Document {
                     name: doc_a.to_string(),
-                    fields: HashMap::from([("__bad__".to_string(), Value::integer(1))]),
+                    fields: FieldMap::from([("__bad__".to_string(), Value::integer(1))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1752,7 +1759,7 @@ mod tests {
                 }],
                 operation: Some(write::Operation::Update(Document {
                     name: doc_a.to_string(),
-                    fields: HashMap::from([("v".to_string(), Value::integer(9))]),
+                    fields: FieldMap::from([("v".to_string(), Value::integer(9))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1766,7 +1773,7 @@ mod tests {
                 }],
                 operation: Some(write::Operation::Update(Document {
                     name: doc_a.to_string(),
-                    fields: HashMap::from([("v".to_string(), Value::integer(9))]),
+                    fields: FieldMap::from([("v".to_string(), Value::integer(9))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1780,7 +1787,7 @@ mod tests {
                 }),
                 operation: Some(write::Operation::Update(Document {
                     name: doc_a.to_string(),
-                    fields: HashMap::from([("v".to_string(), Value::integer(9))]),
+                    fields: FieldMap::from([("v".to_string(), Value::integer(9))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1794,7 +1801,7 @@ mod tests {
                 }),
                 operation: Some(write::Operation::Update(Document {
                     name: doc_a.to_string(),
-                    fields: HashMap::from([("v".to_string(), Value::integer(9))]),
+                    fields: FieldMap::from([("v".to_string(), Value::integer(9))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1824,7 +1831,7 @@ mod tests {
         let valid_write = Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_a.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(2))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(2))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1870,7 +1877,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &doc_a,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1892,7 +1899,7 @@ mod tests {
             }),
             operation: Some(write::Operation::Update(Document {
                 name: doc_a.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(2))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(2))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1918,7 +1925,7 @@ mod tests {
             let w = Write {
                 operation: Some(write::Operation::Update(Document {
                     name: doc_a.to_string(),
-                    fields: HashMap::from([("v".to_string(), Value::integer(i as i64))]),
+                    fields: FieldMap::from([("v".to_string(), Value::integer(i as i64))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1959,7 +1966,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &doc_a,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1983,7 +1990,7 @@ mod tests {
         let write = Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_a.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(42))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(42))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -2027,7 +2034,7 @@ mod tests {
             .create_doc(
                 &col,
                 "d1",
-                HashMap::from([("v".to_string(), Value::integer(1))]),
+                FieldMap::from([("v".to_string(), Value::integer(1))]),
                 None,
             )
             .await
@@ -2048,7 +2055,7 @@ mod tests {
         let make_write = |v: i64| Write {
             operation: Some(write::Operation::Update(Document {
                 name: d1.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(v))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(v))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -2130,7 +2137,7 @@ mod tests {
         let mk_write = |doc_ref: &DocumentRef, val: i64| Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_ref.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(val))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(val))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -2299,7 +2306,7 @@ mod tests {
         let mk_write = |doc_ref: &DocumentRef, val: i64| Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_ref.to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(val))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(val))]),
                 ..Default::default()
             })),
             ..Default::default()
@@ -2416,7 +2423,7 @@ mod tests {
                     .unwrap();
             db.update_doc(
                 &doc_ref,
-                HashMap::from([
+                FieldMap::from([
                     ("rank".to_string(), Value::integer(rank)),
                     ("other".to_string(), Value::integer(other)),
                 ]),
@@ -2576,7 +2583,7 @@ mod tests {
         for doc_ref in [&d0_ref, &d1_sub_ref, &d2_ref, &d3_sub_ref] {
             db.update_doc(
                 doc_ref,
-                HashMap::from([("v".to_string(), Value::integer(1))]),
+                FieldMap::from([("v".to_string(), Value::integer(1))]),
                 None,
                 None,
                 None,
@@ -2664,7 +2671,7 @@ mod tests {
                     .unwrap();
             db.update_doc(
                 &doc_ref,
-                HashMap::from([("n".to_string(), Value::string(col_name))]),
+                FieldMap::from([("n".to_string(), Value::string(col_name))]),
                 None,
                 None,
                 None,
@@ -2677,7 +2684,7 @@ mod tests {
             .unwrap();
         db.update_doc(
             &other_sub,
-            HashMap::from([("n".to_string(), Value::string("other"))]),
+            FieldMap::from([("n".to_string(), Value::string("other"))]),
             None,
             None,
             None,
@@ -2933,7 +2940,7 @@ mod tests {
         let doc1: DocumentRef = "projects/p/databases/db1/documents/c/d1".parse().unwrap();
         db1.update_doc(
             &doc1,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -2968,7 +2975,7 @@ mod tests {
         let doc2: DocumentRef = "projects/p/databases/db1/documents/c/d2".parse().unwrap();
         db1.update_doc(
             &doc2,
-            HashMap::from([("v".to_string(), Value::integer(2))]),
+            FieldMap::from([("v".to_string(), Value::integer(2))]),
             None,
             None,
             None,
