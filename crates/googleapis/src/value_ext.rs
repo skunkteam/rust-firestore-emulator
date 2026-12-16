@@ -3,12 +3,15 @@ use std::{cmp, collections::HashMap, iter::Sum, ops::Add, sync::Arc};
 use bytes::Bytes;
 use itertools::Itertools;
 
-use crate::google::{
-    firestore::v1::{
-        ArrayValue, Function, MapValue, Pipeline, Value, pipeline::Stage, value::ValueType,
+use crate::{
+    field_map::FieldMap,
+    google::{
+        firestore::v1::{
+            ArrayValue, Function, MapValue, Pipeline, Value, pipeline::Stage, value::ValueType,
+        },
+        protobuf::Timestamp,
+        r#type::LatLng,
     },
-    protobuf::Timestamp,
-    r#type::LatLng,
 };
 
 impl Value {
@@ -24,9 +27,9 @@ impl Value {
         }
     }
 
-    pub fn map(fields: HashMap<String, Self>) -> Self {
+    pub fn map(fields: impl Into<FieldMap>) -> Self {
         Self {
-            value_type: Some(ValueType::MapValue(MapValue::from(fields))),
+            value_type: Some(ValueType::MapValue(MapValue::from(fields.into()))),
         }
     }
 
@@ -93,17 +96,14 @@ impl Value {
         }
     }
 
-    pub fn as_map(&self) -> Option<&HashMap<String, Self>> {
+    pub fn as_map(&self) -> Option<&FieldMap> {
         match self.value_type.as_ref() {
             Some(ValueType::MapValue(map)) => map.as_fields(),
             _ => None,
         }
     }
 
-    pub fn with_map_mut<R>(
-        &mut self,
-        f: impl FnOnce(&mut HashMap<String, Self>) -> R,
-    ) -> Option<R> {
+    pub fn with_map_mut<R>(&mut self, f: impl FnOnce(&mut FieldMap) -> R) -> Option<R> {
         match self.value_type.as_mut() {
             Some(ValueType::MapValue(map)) => map.with_fields_mut(f),
             _ => None,
@@ -227,7 +227,55 @@ impl Value {
         Self::storage_eq_step(self, other, stack) && Self::drain_storage_eq(stack)
     }
 
-    pub fn fields_storage_eq(a: &HashMap<String, Self>, b: &HashMap<String, Self>) -> bool {
+    pub fn fields_storage_eq(a: &FieldMap, b: &FieldMap) -> bool {
+        if a.ptr_eq(b) {
+            return true;
+        }
+        if a.len() != b.len() {
+            return false;
+        }
+        if a.is_empty() {
+            return true;
+        }
+        let mut stack = Vec::new();
+        for ea in a.iter_entries() {
+            let Some(eb) = b.get_entry(ea.key()) else {
+                return false;
+            };
+            if !Arc::ptr_eq(ea, eb) && !Self::storage_eq_step(ea.value(), eb.value(), &mut stack) {
+                return false;
+            }
+        }
+        Self::drain_storage_eq(&mut stack)
+    }
+
+    pub(crate) fn push_fields_storage_eq<'a>(
+        a: &'a FieldMap,
+        b: &'a FieldMap,
+        stack: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        if a.ptr_eq(b) {
+            return true;
+        }
+        if a.len() != b.len() {
+            return false;
+        }
+        for ea in a.iter_entries() {
+            let Some(eb) = b.get_entry(ea.key()) else {
+                return false;
+            };
+            if !Arc::ptr_eq(ea, eb) {
+                stack.push((ea.value(), eb.value()));
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hash_map_storage_eq(
+        a: &HashMap<String, Self>,
+        b: &HashMap<String, Self>,
+    ) -> bool {
         if a.len() != b.len() {
             return false;
         }
@@ -246,7 +294,7 @@ impl Value {
         Self::drain_storage_eq(&mut stack)
     }
 
-    pub(crate) fn push_fields_storage_eq<'a>(
+    fn push_hash_map_storage_eq<'a>(
         a: &'a HashMap<String, Self>,
         b: &'a HashMap<String, Self>,
         stack: &mut Vec<(&'a Value, &'a Value)>,
@@ -275,7 +323,7 @@ impl Value {
         if name_a != name_b || args_a.len() != args_b.len() {
             return false;
         }
-        if !Self::push_fields_storage_eq(options_a, options_b, stack) {
+        if !Self::push_hash_map_storage_eq(options_a, options_b, stack) {
             return false;
         }
         stack.extend(args_a.iter().zip(args_b));
@@ -338,7 +386,7 @@ impl Value {
                     return false;
                 }
                 for (x, y) in a.stages.iter().zip(&b.stages) {
-                    if !Self::push_fields_storage_eq(&x.options, &y.options, stack) {
+                    if !Self::push_hash_map_storage_eq(&x.options, &y.options, stack) {
                         return false;
                     }
                     stack.extend(x.args.iter().zip(&y.args));
@@ -508,7 +556,7 @@ fn cmp_value_type(a: &ValueType, b: &ValueType) -> cmp::Ordering {
                     (None, None) => {
                         let fa = a.as_fields().expect("non-vector MapValue must hold Fields");
                         let fb = b.as_fields().expect("non-vector MapValue must hold Fields");
-                        fa.iter().sorted().cmp(fb.iter().sorted())
+                        fa.cmp_semantic(fb)
                     }
                     _ => unreachable!("logic error in Ord implementation of Value"),
                 }
@@ -826,6 +874,12 @@ impl From<Vec<Value>> for Value {
     }
 }
 
+impl From<FieldMap> for Value {
+    fn from(fields: FieldMap) -> Self {
+        Self::map(fields)
+    }
+}
+
 impl From<HashMap<String, Value>> for Value {
     fn from(fields: HashMap<String, Value>) -> Self {
         Self::map(fields)
@@ -851,6 +905,7 @@ mod tests {
 
     use super::{cmp_reference_paths, cmp_reference_segments};
     use crate::{
+        FieldMap,
         google::{
             firestore::v1::{Function, Pipeline, Value, pipeline::Stage, value::ValueType},
             r#type::LatLng,
@@ -1093,12 +1148,22 @@ mod tests {
 
         // Nested array and map
         let map_int =
-            HashMap::from([("nested".to_string(), Value::array(vec![Value::integer(5)]))]);
+            FieldMap::from([("nested".to_string(), Value::array(vec![Value::integer(5)]))]);
         let map_double =
-            HashMap::from([("nested".to_string(), Value::array(vec![Value::double(5.0)]))]);
+            FieldMap::from([("nested".to_string(), Value::array(vec![Value::double(5.0)]))]);
         expect_that!(map_int == map_double, eq(true));
         expect_that!(Value::fields_storage_eq(&map_int, &map_double), eq(false));
         expect_that!(Value::fields_storage_eq(&map_int, &map_int), eq(true));
+
+        let hm_int = HashMap::from([("nested".to_string(), Value::array(vec![Value::integer(5)]))]);
+        let hm_double =
+            HashMap::from([("nested".to_string(), Value::array(vec![Value::double(5.0)]))]);
+        expect_that!(Value::hash_map_storage_eq(&hm_int, &hm_double), eq(false));
+        expect_that!(Value::hash_map_storage_eq(&hm_int, &hm_int), eq(true));
+        expect_that!(
+            Value::hash_map_storage_eq(&HashMap::new(), &HashMap::new()),
+            eq(true)
+        );
 
         // ReferenceValue with sentinel vs empty segment
         let ref_sentinel = Value::reference(
@@ -1197,12 +1262,12 @@ mod tests {
             expect_true!(stack.is_empty());
         }
 
-        let fields_a = HashMap::from([("root".to_string(), deep_a)]);
-        let fields_a_copy = HashMap::from([("root".to_string(), deep_a_copy)]);
-        let fields_b_diff = HashMap::from([("root".to_string(), deep_b_diff_type)]);
+        let fields_a = FieldMap::from([("root".to_string(), deep_a)]);
+        let fields_a_copy = FieldMap::from([("root".to_string(), deep_a_copy)]);
+        let fields_b_diff = FieldMap::from([("root".to_string(), deep_b_diff_type)]);
         expect_true!(Value::fields_storage_eq(&fields_a, &fields_a_copy));
         expect_false!(Value::fields_storage_eq(&fields_a, &fields_b_diff));
-        expect_true!(Value::fields_storage_eq(&HashMap::new(), &HashMap::new()));
+        expect_true!(Value::fields_storage_eq(&FieldMap::new(), &FieldMap::new()));
 
         // Deeply nested FunctionValue / PipelineValue chains also run iteratively.
         let mut stack = Vec::new();
@@ -1438,6 +1503,8 @@ mod tests {
         );
         let map = HashMap::from([("k".to_string(), Value::from("v"))]);
         expect_true!(Value::from(map.clone()).storage_eq(&Value::map(map)));
+        let field_map = FieldMap::from([("k".to_string(), Value::from("v"))]);
+        expect_true!(Value::from(field_map.clone()).storage_eq(&Value::map(field_map)));
         expect_true!(Value::from(None::<i64>).storage_eq(&Value::null()));
         expect_true!(Value::from(Some(7_i32)).storage_eq(&Value::integer(7)));
     }

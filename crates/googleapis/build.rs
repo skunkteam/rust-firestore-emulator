@@ -25,20 +25,24 @@ fn strip_partial_eq_derives(path: &Path, replacements: &[(&str, &str)]) {
     fs::write(path, contents).unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
 }
 
-/// Asserts that `prost-build` omitted `MapValue` (replaced via `.extern_path`) and re-exports
-/// `crate::map_value::MapValue` so `google::firestore::v1::MapValue` and glob imports stay intact.
-fn reexport_extern_map_value(path: &Path) {
+/// Asserts that `prost-build` omitted each `.extern_path` struct declaration and re-exports the
+/// replacement Rust type in `google.firestore.v1` so generated paths and glob imports stay intact.
+fn reexport_extern_types(path: &Path, externs: &[(&str, &str)]) {
     let mut contents = fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    assert!(
-        !contents.contains("pub struct MapValue"),
-        "expected prost-build to omit `pub struct MapValue` in {} via .extern_path",
-        path.display()
-    );
-    if !contents.ends_with('\n') {
-        contents.push('\n');
+    for &(struct_name, rust_path) in externs {
+        let braced = format!("pub struct {struct_name} {{");
+        let unit = format!("pub struct {struct_name};");
+        assert!(
+            !contents.contains(&braced) && !contents.contains(&unit),
+            "expected prost-build to omit `pub struct {struct_name}` in {} via .extern_path",
+            path.display()
+        );
+        if !contents.ends_with('\n') {
+            contents.push('\n');
+        }
+        contents.push_str(&format!("pub use {rust_path};\n"));
     }
-    contents.push_str("pub use crate::map_value::MapValue;\n");
     fs::write(path, contents).unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
 }
 
@@ -69,6 +73,7 @@ fn main() {
         .compile_well_known_types(true)
         .bytes("bytes_value")
         .boxed(".google.firestore.v1.Value.value_type.function_value")
+        .extern_path(".google.firestore.v1.Document", "crate::document::Document")
         .extern_path(
             ".google.firestore.v1.MapValue",
             "crate::map_value::MapValue",
@@ -78,25 +83,6 @@ fn main() {
         .field_attribute(
             ".google.firestore.v1.ArrayValue.values",
             deserialize_null_default,
-        )
-        .type_attribute(".google.firestore.v1.Document", serde_camel_default)
-        .field_attribute(
-            ".google.firestore.v1.Document.name",
-            deserialize_null_default,
-        )
-        .field_attribute(
-            ".google.firestore.v1.Document.fields",
-            "#[serde(skip_serializing_if = \"std::collections::HashMap::is_empty\", \
-             serialize_with = \"crate::ser::serialize_sorted_map\", deserialize_with = \
-             \"crate::ser::deserialize_null_default\")]",
-        )
-        .field_attribute(
-            ".google.firestore.v1.Document.create_time",
-            "#[serde(skip_serializing_if = \"Option::is_none\")]",
-        )
-        .field_attribute(
-            ".google.firestore.v1.Document.update_time",
-            "#[serde(skip_serializing_if = \"Option::is_none\")]",
         )
         .type_attribute(".google.firestore.v1.DocumentMask", serde_camel_default)
         .field_attribute(
@@ -187,7 +173,13 @@ fn main() {
             ),
         ],
     );
-    reexport_extern_map_value(&v1_path);
+    reexport_extern_types(
+        &v1_path,
+        &[
+            ("Document", "crate::document::Document"),
+            ("MapValue", "crate::map_value::MapValue"),
+        ],
+    );
     assert_boxed_function_value(&v1_path);
     strip_partial_eq_derives(
         &out_dir.join("google.r#type.rs"),
