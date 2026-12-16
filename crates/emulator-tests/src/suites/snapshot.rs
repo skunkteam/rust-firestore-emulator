@@ -1,9 +1,9 @@
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use axum::body::Body;
 use bytes::Bytes;
 use googleapis::{
-    fields,
+    FieldMap, fields,
     google::{
         firestore::v1::{Value, structured_query::field_filter::Operator, target},
         protobuf::Timestamp,
@@ -69,8 +69,8 @@ async fn import_http_snapshot_chunked(
     (status, json)
 }
 
-fn all_eleven_value_types_fields() -> HashMap<String, Value> {
-    HashMap::from([
+fn all_eleven_value_types_fields() -> FieldMap {
+    FieldMap::from([
         ("null_val".to_string(), Value::null()),
         ("bool_true".to_string(), Value::boolean(true)),
         ("int_min".to_string(), Value::integer(i64::MIN)),
@@ -113,7 +113,7 @@ fn all_eleven_value_types_fields() -> HashMap<String, Value> {
         ),
         (
             "map_val".to_string(),
-            Value::map(HashMap::from([(
+            Value::map(FieldMap::from([(
                 "nested".to_string(),
                 Value::vector([1.0, 2.0, 3.0]),
             )])),
@@ -133,7 +133,7 @@ async fn streaming_http_export_and_import_preserves_all_types_empty_dbs_and_sett
         .await;
     let rich_fields = all_eleven_value_types_fields();
     src.put("all/doc1", rich_fields.clone()).await.unwrap();
-    src.put("flags/ready", HashMap::new()).await.unwrap();
+    src.put("flags/ready", FieldMap::new()).await.unwrap();
     src.put("rooms/r1/messages/m1", fields!({ "text": "hello" }))
         .await
         .unwrap();
@@ -197,7 +197,7 @@ async fn streaming_http_export_and_import_preserves_all_types_empty_dbs_and_sett
 
     let got_zero = dst.get("flags/ready").await.unwrap();
     assert!(got_zero.fields.is_empty());
-    assert_doc_wire_eq(&got_zero, "flags/ready", &HashMap::new());
+    assert_doc_wire_eq(&got_zero, "flags/ready", &FieldMap::new());
 
     let got_sub = dst.get("rooms/r1/messages/m1").await.unwrap();
     assert_doc_wire_eq(

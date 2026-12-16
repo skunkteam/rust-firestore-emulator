@@ -2026,7 +2026,10 @@ async fn test_contention_get_delete_and_database_query_validation() -> Result<()
         read_consistency::ReadConsistency,
         reference::{DocumentRef, RootRef},
     };
-    use googleapis::google::firestore::v1::{Document, TransactionOptions, Value, Write, write};
+    use googleapis::{
+        FieldMap,
+        google::firestore::v1::{Document, TransactionOptions, Value, Write, write},
+    };
 
     let project = Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
     let router = RouterBuilder::new(project).build();
@@ -2118,10 +2121,7 @@ async fn test_contention_get_delete_and_database_query_validation() -> Result<()
                 vec![Write {
                     operation: Some(write::Operation::Update(Document {
                         name: doc_b.to_string(),
-                        fields: std::collections::HashMap::from([(
-                            "k".to_string(),
-                            Value::integer(1),
-                        )]),
+                        fields: FieldMap::from([("k".to_string(), Value::integer(1))]),
                         ..Default::default()
                     })),
                     ..Default::default()
@@ -2151,10 +2151,7 @@ async fn test_contention_get_delete_and_database_query_validation() -> Result<()
                 vec![Write {
                     operation: Some(write::Operation::Update(Document {
                         name: doc_a.to_string(),
-                        fields: std::collections::HashMap::from([(
-                            "k".to_string(),
-                            Value::integer(1),
-                        )]),
+                        fields: FieldMap::from([("k".to_string(), Value::integer(1))]),
                         ..Default::default()
                     })),
                     ..Default::default()
@@ -2182,10 +2179,7 @@ async fn test_contention_get_delete_and_database_query_validation() -> Result<()
                 vec![Write {
                     operation: Some(write::Operation::Update(Document {
                         name: doc_a.to_string(),
-                        fields: std::collections::HashMap::from([(
-                            "k".to_string(),
-                            Value::integer(2),
-                        )]),
+                        fields: FieldMap::from([("k".to_string(), Value::integer(2))]),
                         ..Default::default()
                     })),
                     ..Default::default()
@@ -2283,7 +2277,10 @@ async fn test_contention_sse_events_resync_heartbeat_and_drop_cleanup() -> Resul
         read_consistency::ReadConsistency,
         reference::{DocumentRef, RootRef},
     };
-    use googleapis::google::firestore::v1::{Document, TransactionOptions, Value, Write, write};
+    use googleapis::{
+        FieldMap,
+        google::firestore::v1::{Document, TransactionOptions, Value, Write, write},
+    };
 
     let project = Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
     let router = RouterBuilder::new(project).build();
@@ -2331,10 +2328,7 @@ async fn test_contention_sse_events_resync_heartbeat_and_drop_cleanup() -> Resul
                 vec![Write {
                     operation: Some(write::Operation::Update(Document {
                         name: doc_ref.to_string(),
-                        fields: std::collections::HashMap::from([(
-                            "k".to_string(),
-                            Value::integer(1),
-                        )]),
+                        fields: FieldMap::from([("k".to_string(), Value::integer(1))]),
                         ..Default::default()
                     })),
                     ..Default::default()
