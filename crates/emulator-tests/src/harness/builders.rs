@@ -1,22 +1,25 @@
 use std::collections::HashMap;
 
-use googleapis::google::{
-    firestore::v1::{
-        Cursor, Document, DocumentMask, DocumentTransform, Function, Pipeline, Precondition,
-        StructuredPipeline, StructuredQuery, Value, Write, WriteResult,
-        document_transform::{FieldTransform, field_transform::TransformType},
-        pipeline::Stage,
-        precondition::ConditionType,
-        structured_aggregation_query::{Aggregation, aggregation},
-        structured_query::{
-            CollectionSelector, CompositeFilter, Direction, FieldFilter, FieldReference, Filter,
-            FindNearest, Order, Projection, UnaryFilter, composite_filter, field_filter,
-            filter::FilterType, unary_filter,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{
+            Cursor, Document, DocumentMask, DocumentTransform, Function, Pipeline, Precondition,
+            StructuredPipeline, StructuredQuery, Value, Write, WriteResult,
+            document_transform::{FieldTransform, field_transform::TransformType},
+            pipeline::Stage,
+            precondition::ConditionType,
+            structured_aggregation_query::{Aggregation, aggregation},
+            structured_query::{
+                CollectionSelector, CompositeFilter, Direction, FieldFilter, FieldReference,
+                Filter, FindNearest, Order, Projection, UnaryFilter, composite_filter,
+                field_filter, filter::FilterType, unary_filter,
+            },
+            value::ValueType,
+            write,
         },
-        value::ValueType,
-        write,
+        protobuf::{Int32Value, Int64Value, Timestamp},
     },
-    protobuf::{Int32Value, Int64Value, Timestamp},
 };
 use tonic::Status;
 
@@ -427,11 +430,11 @@ impl PipelineSpec {
         self.raw_stage("where", vec![expr])
     }
 
-    pub(crate) fn select(self, fields: HashMap<String, Value>) -> Self {
+    pub(crate) fn select(self, fields: impl Into<FieldMap>) -> Self {
         self.raw_stage("select", vec![Value::map(fields)])
     }
 
-    pub(crate) fn add_fields(self, fields: HashMap<String, Value>) -> Self {
+    pub(crate) fn add_fields(self, fields: impl Into<FieldMap>) -> Self {
         self.raw_stage("add_fields", vec![Value::map(fields)])
     }
 
@@ -480,13 +483,13 @@ impl PipelineSpec {
         self.raw_stage("offset", vec![Value::integer(n)])
     }
 
-    pub(crate) fn distinct(self, fields: HashMap<String, Value>) -> Self {
+    pub(crate) fn distinct(self, fields: impl Into<FieldMap>) -> Self {
         self.raw_stage("distinct", vec![Value::map(fields)])
     }
 
     pub(crate) fn aggregate(
         self,
-        aggs: HashMap<String, Value>,
+        aggs: impl Into<FieldMap>,
         group_by: Option<HashMap<String, Value>>,
     ) -> Self {
         let mut args = vec![Value::map(aggs)];
@@ -566,14 +569,14 @@ impl WriteBatchSpec {
         Self::default()
     }
 
-    pub(crate) fn put(mut self, rel_doc: &str, fields: HashMap<String, Value>) -> Self {
+    pub(crate) fn put(mut self, rel_doc: &str, fields: impl Into<FieldMap>) -> Self {
         self.writes.push(Write {
             update_mask: None,
             update_transforms: vec![],
             current_document: None,
             operation: Some(write::Operation::Update(Document {
                 name: doc_path(rel_doc),
-                fields,
+                fields: fields.into(),
                 create_time: None,
                 update_time: None,
             })),
@@ -584,7 +587,7 @@ impl WriteBatchSpec {
     pub(crate) fn update_with(
         mut self,
         rel_doc: &str,
-        fields: HashMap<String, Value>,
+        fields: impl Into<FieldMap>,
         mask: Option<Vec<&str>>,
         transforms: Vec<FieldTransform>,
         current_document: Option<Precondition>,
@@ -595,7 +598,7 @@ impl WriteBatchSpec {
             current_document,
             operation: Some(write::Operation::Update(Document {
                 name: doc_path(rel_doc),
-                fields,
+                fields: fields.into(),
                 create_time: None,
                 update_time: None,
             })),
@@ -689,7 +692,7 @@ impl TxnClient {
         self.db.pipeline_in_txn(spec, &self.txn_id).await
     }
 
-    pub(crate) fn put(&mut self, rel_doc: &str, fields: HashMap<String, Value>) -> &mut Self {
+    pub(crate) fn put(&mut self, rel_doc: &str, fields: impl Into<FieldMap>) -> &mut Self {
         self.stage_writes(WriteBatchSpec::new().put(rel_doc, fields))
     }
 
