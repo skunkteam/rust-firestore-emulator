@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn is_error_and_is_absent_semantics() {
         let doc = Document {
-            fields: HashMap::from([
+            fields: googleapis::FieldMap::from([
                 ("n".to_string(), Value::null()),
                 ("v".to_string(), Value::integer(7)),
             ]),
