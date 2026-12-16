@@ -6,6 +6,14 @@
 
 --------------------------------------------------------------------------------
 
+> [!NOTE]
+> Extended by PR 3b ([`mvcc-structural-sharing.md`](./mvcc-structural-sharing.md)): [`crates/emulator-database/src/usage_summary.rs`](../../crates/emulator-database/src/usage_summary.rs) remains on `schemaVersion: 1` with zero JSON key changes, replacing subtractive top-level `deep_cloned_bytes` accounting with single-pass `PairState<'v> { Unshared, SharedAncestor, Paired(&'v Value) }` traversal in `walk_value_iterative` to measure arbitrary-depth `FieldMap`/`FieldEntry` pointer sharing (`0` deep-cloned bytes under `SharedAncestor`, `0` deep-cloned bytes on `BytesValue` and `MapValue::Vector` across all states, `O(1)` skipping of `Value::storage_eq_with_stack` on pointer-identical `FieldMap`/`FieldEntry` handles, and positive counting of non-refcounted keys and leaves under both `Unshared` and `Paired`). This enforces four exact `AdjacentVersionComparisons` invariants on `schemaVersion: 1`:
+>
+> 1. `0 <= unchangedDeepClonedLogicalBytes <= comparedDeepClonedLogicalBytes <= comparedLogicalBytes`
+> 2. `unchangedDeepClonedLogicalBytes <= unchangedLogicalBytes`
+> 3. `comparedLogicalBytes - unchangedLogicalBytes == changed_top_level_logical_bytes`
+> 4. `comparedDeepClonedLogicalBytes - unchangedDeepClonedLogicalBytes == unshared_bytes_in_changed_top_level_fields`
+
 ## Overview
 
 `firestore-emulator` includes a synthetic benchmarking crate ([`crates/emulator-bench`](../../crates/emulator-bench/README.md)) with 21 scenarios across five suites (`mvcc`, `vectors`, `queries`, `listeners`, `multi_service`). Those scenarios allow repeatable local A/B comparisons, but contributors currently have no empirical view into how real downstream multi-service application stacks use the emulator in memory and over RPC.
