@@ -1,11 +1,11 @@
 # emulator-bench
 
 ## Overview
-Workspace-only, non-published (`publish = false`), zero-`unsafe` benchmarking crate for measuring logical heap usage ([`dhat` 0.3](https://docs.rs/dhat/0.3)) and wall-clock latency ([`criterion` 0.8](https://docs.rs/criterion/0.8)) across **25 scenarios in five workload suites** (`mvcc`, `vectors`, `queries`, `listeners`, `multi_service`) spanning Standard and Enterprise editions (Standard-only for edition-invariant paths, plus Standard and Enterprise pairs where behavior diverges).
+Workspace-only, non-published (`publish = false`), zero-`unsafe` benchmarking crate for measuring logical heap usage ([`dhat` 0.3](https://docs.rs/dhat/0.3)) and wall-clock latency ([`criterion` 0.8](https://docs.rs/criterion/0.8)) across **28 scenarios in five workload suites** (`mvcc`, `vectors`, `queries`, `listeners`, `multi_service`) spanning Standard and Enterprise editions (Standard-only for edition-invariant paths, plus Standard and Enterprise pairs where behavior diverges).
 
 | Suite | Scenarios | Editions | DHAT Scope | What It Measures |
 | --- | --- | --- | --- | --- |
-| `mvcc` | 6 | Standard | `Retention` (`total`), `Peak` (`delta`) | Partial-update copy amplification (16 KiB flat docs & small nested-map docs), unshared 950 KiB blob updates, and latest/`read_time` point gets (`GetDocument` & single-doc `BatchGetDocuments`) |
+| `mvcc` | 9 | Standard | `Retention` (`total`), `Peak` (`delta`) | Partial-update copy amplification (16 KiB flat docs, small nested-map docs, and 16 KiB dotted nested-subfield/3-level counter updates), full `set()` overwrites with unchanged subtrees, single-version nested-map batch inserts, unshared 950 KiB blob updates, and latest/`read_time` point gets (`GetDocument` & single-doc `BatchGetDocuments`) |
 | `vectors` | 6 | Standard, Enterprise | `Retention` (`total`), `Peak` (`delta`) | `VectorValue` partial updates, Cosine/Euclidean/DotProduct `findNearest`, and `> 1 MiB` vector pipelines |
 | `queries` | 7 | Standard, Enterprise | `Peak` (`delta`) | Full/projected structured queries, `all_descendants` scans, high-collection-cardinality scans, unordered `COUNT`/`SUM`/`AVG`, and Enterprise pipelines |
 | `listeners` | 4 | Standard | `Peak` (`delta`) | 50-stream fan-out (`NoChange`), 2,000-doc `QueryTarget::reset()` triggers (enter/leave and `order_by` updates), and 36-service cross-service event fan-out |
@@ -22,7 +22,7 @@ All workloads drive [`emulator_grpc::service`](../emulator-grpc/src/lib.rs) over
 
 ## Local PR Comparison Workflow
 
-1. **Inspect available scenarios** (prints all 25 canonical `<suite>/<scenario>/<edition>` IDs):
+1. **Inspect available scenarios** (prints all 28 canonical `<suite>/<scenario>/<edition>` IDs):
    ```shell
    just bench-list
    ```
@@ -54,7 +54,7 @@ All workloads drive [`emulator_grpc::service`](../emulator-grpc/src/lib.rs) over
 
 | Metric / Field | Meaning |
 | --- | --- |
-| **Retained RAM** | Present for `Scope: total` (`Retention` mode: `mvcc/partial_update_untouched/standard`, `mvcc/partial_update_nested_maps/standard`, `mvcc/mutated_bytes_950k/standard`, `vectors/storage_partial_update/standard`, `multi_service/simulated_stack/{standard,enterprise}`). Computed as `live.curr_bytes - post_clear.curr_bytes` across seeding + workload minus post-`clear_database` teardown. Shown as `—` for `Scope: delta` (`Peak` mode), where the database is seeded before DHAT starts. |
+| **Retained RAM** | Present for `Scope: total` (`Retention` mode: `mvcc/partial_update_untouched/standard`, `mvcc/partial_update_nested_maps/standard`, `mvcc/partial_update_nested_subfields/standard`, `mvcc/set_overwrite_partial_change/standard`, `mvcc/single_version_nested_maps/standard`, `mvcc/mutated_bytes_950k/standard`, `vectors/storage_partial_update/standard`, `multi_service/simulated_stack/{standard,enterprise}`). Computed as `live.curr_bytes - post_clear.curr_bytes` across seeding + workload minus post-`clear_database` teardown. Shown as `—` for `Scope: delta` (`Peak` mode), where the database is seeded before DHAT starts. |
 | **Peak RAM** | `live.max_bytes` observed during the DHAT window. Under **`Scope: total`**, it includes database seeding, retained state, and transient workload peak combined. Under **`Scope: delta`**, it measures only the **incremental workload peak** above the pre-seeded baseline (DHAT ignores pre-profiler allocations and frees). |
 | **Alloc Churn** | Formatted as `<bytes> (<blocks> allocs)` (`live.total_bytes` and `live.total_blocks` in binary `B`/`KiB`/`MiB`/`GiB`). Cumulative heap requested over the profiled window—not live RAM at any instant. |
 | **`residual_bytes`** | `post_clear.curr_bytes` remaining after `FirestoreProject::clear_database` (and listener stream EOF shutdown). `just bench-compare` emits a `> [!WARNING]` banner if `residual_bytes > 4,096 bytes` or increases by `> 4,096 bytes`. |
@@ -98,7 +98,9 @@ Because `[profile.bench]` sets `debug = "line-tables-only"` and `strip = "none"`
 4. **Verify provenance warnings**: Resolve any `> [!WARNING]` banners from `just bench-compare` (mismatching `os`, `arch`, `cargo_profile`, `quick_mode`, `rustc`, latency `allocator`, unfiltered `suites_included`, scenario `params`, or elevated `residual_bytes`).
 5. **Sanity-check `~noise` verdicts**: Treat `~noise` rows (`|Δ%| < 5.0%` or overlapping 95% CIs) as indistinguishable from host variance; run an A/A comparison on unchanged code if jitter appears elevated.
 
-## Adding a New Scenario & CI Smoke Checks
+## Adding, Consolidating, and Pruning Scenarios
+
+### Adding a New Scenario & CI Smoke Checks
 
 To add a scenario:
 1. [`src/catalog.rs`](./src/catalog.rs): Add the `ScenarioKey` variant, register its `<suite>/<scenario>/<edition>` descriptor, `DhatScope` (`Retention` or `Peak`), `SamplingStrategy`, `ScenarioScale`, `ScenarioParams`, and mode-scaled `denominator`.
@@ -108,4 +110,18 @@ To add a scenario:
 
 `tests/smoke.rs` runs automatically under `just test` in `< 1s` (and compiles under `just clippy` with `-D warnings`), verifying every scenario at `Smoke` scale—including `update_time` advancement (catching `fields_storage_eq` no-op elision), query/vector counts, `> 1 MiB` multi-frame pipeline chunking, zero `Lagged` listener resets, and Suite 5 `aborted_retries.is_some()` telemetry (plus dedicated contention tests exercising `Code::Aborted` + `retry_transaction` recovery on Standard and Enterprise)—while `emulator-bench` stays excluded from `--no-default-features` tests, `just cov`, and `cargo mutants` ([`justfile`](../../justfile), [`.cargo/mutants.toml`](../../.cargo/mutants.toml)).
 
-For full architecture and per-suite contracts, see [`docs/designs/emulator-benchmarking-suite.md`](../../docs/designs/emulator-benchmarking-suite.md) and [`docs/designs/empirical-workload-benchmarks.md`](../../docs/designs/empirical-workload-benchmarks.md) (empirical workload findings, optimization priorities, and scenarios 22–25).
+### Suite 1 (`mvcc`) Scenarios `#26`–`#28` & `MvccInsert` Split
+
+- **`#26` (`mvcc/partial_update_nested_subfields/standard`)**: Balanced (`100×50`, `16 KiB` `state.log`; Quick `20×10`, Smoke `2×2`), using `ScenarioScale::MvccWrite` and dotted `update_mask` paths (`state.code`, `state.retry_count`, `counters.jobs.default.runs`) while leaving remaining fields (`rev`, `task_id`, `state.log`, `state.meta`, `counters.jobs.default.ok`, `counters.jobs.other`) untouched.
+- **`#27` (`mvcc/set_overwrite_partial_change/standard`)**: Balanced (`50×20`, `16 KiB` `state.log`; Quick `10×10`, Smoke `2×2`), using `ScenarioScale::MvccWrite` and full-document `set()` overwrites (`update_mask: None`) mutating only `rev` and `state.code` across rounds while repeating identical `state.log`, `state.meta`, `routing`, and `metadata` subtrees.
+- **`#28` (`mvcc/single_version_nested_maps/standard`)**: Balanced (`1,000` docs, `32 B` short-string fields; Quick `250`, Smoke `4`), using `ScenarioScale::MvccInsert { docs, payload_bytes }` (`ScenarioParams` populates `docs` and `dims_or_bytes` with `updates_or_rounds: None`; denominator `"per {docs}-doc insert"`), sharing `#22`'s 10-field / 5-nested-map task schema via [`build_mvcc_nested_maps_seed_writes_in`](./src/fixtures.rs). Under `SamplingStrategy::IterCustomFlat`, [`benches/latency.rs`](./benches/latency.rs) excludes `seed()` from `Instant::now()` latency timing while [`benches/memory.rs`](./benches/memory.rs) (`DhatScope::Retention`) drops `state` ([`ScenarioState::requests`](./src/suites/mod.rs)) before sampling `retained_bytes`; therefore `#28`'s `seed()` **only pre-encodes** batched insert `CommitRequest` frames via [`batch_commit_requests`](./src/fixtures.rs) (`batch_size = 100`, sending `0` RPCs during `seed()`), and `run_measured()` executes those insert RPCs.
+
+### Benchmark-Catalog Consolidation and Pruning Criteria
+
+Periodically review [`SCENARIOS`](./src/catalog.rs) (`#1`–`#28`) against live [`GET /emulator/v1/usage-summary`](../../docs/designs/emulator-live-usage-summary.md) telemetry and consider merging or pruning scenarios when:
+- An earlier synthetic scenario is strictly subsumed in storage/CPU coverage by a higher-fidelity empirical workload and adds redundant CI/local benchmark runtime without independent regression signal.
+- No active optimization track or saved historical baseline comparison relies on keeping that canonical ID distinct (removing a canonical ID causes `bench-compare` to ignore old records under `Unknown scenario`, whereas keeping additive IDs preserves historical comparability).
+
+## Design Specifications
+
+For full architecture and per-suite contracts, see [`docs/designs/emulator-benchmarking-suite.md`](../../docs/designs/emulator-benchmarking-suite.md), [`docs/designs/empirical-workload-benchmarks.md`](../../docs/designs/empirical-workload-benchmarks.md) (empirical workload findings, optimization priorities, and scenarios 22–25), and [`docs/designs/mvcc-structural-sharing.md`](../../docs/designs/mvcc-structural-sharing.md) (scenarios 26–28).

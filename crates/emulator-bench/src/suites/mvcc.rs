@@ -9,18 +9,22 @@ use googleapis::google::{
 };
 
 use super::{
-    ScenarioState, SuiteRunStats, assert_eq_val, assert_field_eq, assert_update_time_advanced,
-    expected_min_retained_blob_bytes, fetch_doc, first_request, run_unary_requests, scale_to_i64,
-    scale_to_u64, send_batched_commits,
+    ScenarioState, SuiteRunStats, assert_doc_count, assert_eq_val, assert_field_eq,
+    assert_update_time_advanced, decode_query_docs, expected_min_retained_blob_bytes, fetch_doc,
+    first_request, run_unary_requests, scale_to_i64, scale_to_u64, send_batched_commits,
 };
 use crate::{
     catalog::{ScaleMode, ScenarioKey, ScenarioScale},
     fixtures::{
-        BENCH_SEED, BLOB_FILL_BYTE, COL_MVCC_BLOBS, COL_MVCC_NESTED_MAPS, COL_MVCC_UNTOUCHED,
-        COL_MVCC_VERSIONS, RPC_COMMIT, SplitMix64, build_batch_get_documents_request,
-        build_blob_commit_frame, build_get_document_request, build_mvcc_blob_seed_writes,
-        build_mvcc_nested_maps_seed_writes, build_mvcc_untouched_seed_writes,
-        build_mvcc_versions_seed_batches, build_nested_maps_partial_update_requests,
+        BENCH_SEED, BLOB_FILL_BYTE, COL_MVCC_BLOBS, COL_MVCC_NESTED_MAPS,
+        COL_MVCC_NESTED_SUBFIELDS, COL_MVCC_SET_OVERWRITE, COL_MVCC_SINGLE_VERSION,
+        COL_MVCC_UNTOUCHED, COL_MVCC_VERSIONS, RPC_COMMIT, SplitMix64, batch_commit_requests,
+        build_batch_get_documents_request, build_blob_commit_frame, build_collection_scan_request,
+        build_get_document_request, build_mvcc_blob_seed_writes,
+        build_mvcc_nested_maps_seed_writes, build_mvcc_nested_maps_seed_writes_in,
+        build_mvcc_nested_subfields_seed_writes, build_mvcc_set_overwrite_workload,
+        build_mvcc_untouched_seed_writes, build_mvcc_versions_seed_batches,
+        build_nested_maps_partial_update_requests, build_nested_subfields_partial_update_requests,
         build_rev_partial_update_requests, doc_id, doc_path,
     },
     wire::RawRequest,
@@ -55,6 +59,48 @@ pub(crate) async fn seed(
                 build_mvcc_nested_maps_seed_writes(&state.root, docs, payload_bytes, &mut rng);
             send_batched_commits(&state.client, db, writes, 100).await?;
             state.requests = build_nested_maps_partial_update_requests(&state.root, docs, updates);
+        }
+        ScenarioScale::MvccWrite {
+            docs,
+            updates,
+            payload_bytes,
+        } if key == ScenarioKey::MvccPartialUpdateNestedSubfields => {
+            let mut rng = SplitMix64::new(BENCH_SEED ^ 0x0126);
+            let writes =
+                build_mvcc_nested_subfields_seed_writes(&state.root, docs, payload_bytes, &mut rng);
+            send_batched_commits(&state.client, db, writes, 100).await?;
+            state.requests =
+                build_nested_subfields_partial_update_requests(&state.root, docs, updates);
+        }
+        ScenarioScale::MvccWrite {
+            docs,
+            updates,
+            payload_bytes,
+        } if key == ScenarioKey::MvccSetOverwritePartialChange => {
+            let mut rng = SplitMix64::new(BENCH_SEED ^ 0x0127);
+            let (writes, requests) = build_mvcc_set_overwrite_workload(
+                &state.root,
+                docs,
+                updates,
+                payload_bytes,
+                &mut rng,
+            );
+            send_batched_commits(&state.client, db, writes, 100).await?;
+            state.requests = requests;
+        }
+        ScenarioScale::MvccInsert {
+            docs,
+            payload_bytes,
+        } if key == ScenarioKey::MvccSingleVersionNestedMaps => {
+            let mut rng = SplitMix64::new(BENCH_SEED ^ 0x0128);
+            let writes = build_mvcc_nested_maps_seed_writes_in(
+                &state.root,
+                COL_MVCC_SINGLE_VERSION,
+                docs,
+                payload_bytes,
+                &mut rng,
+            );
+            state.requests = batch_commit_requests(db, writes, 100);
         }
         ScenarioScale::MvccWrite {
             docs,
@@ -126,6 +172,9 @@ pub(crate) async fn run_measured(
     match key {
         ScenarioKey::MvccPartialUpdateUntouched
         | ScenarioKey::MvccPartialUpdateNestedMaps
+        | ScenarioKey::MvccPartialUpdateNestedSubfields
+        | ScenarioKey::MvccSetOverwritePartialChange
+        | ScenarioKey::MvccSingleVersionNestedMaps
         | ScenarioKey::MvccPointGetLatest
         | ScenarioKey::MvccPointGetReadTime
         | ScenarioKey::MvccBatchGetSingle => run_unary_requests(state).await,
@@ -200,12 +249,7 @@ pub(crate) async fn verify_smoke(
             ];
             let doc_name = doc_path(&state.root, COL_MVCC_NESTED_MAPS, &doc_id(0));
             let before = fetch_doc(&state.client, &doc_name).await?;
-            if before.fields.len() != 10 {
-                return Err(format!(
-                    "{canonical_id}: expected 10 seeded top-level fields, got {:?}",
-                    before.fields.keys().collect::<Vec<_>>()
-                ));
-            }
+            assert_field_count(&before, 10, "seeded", canonical_id)?;
             assert_field_eq(&before, "rev", &Value::integer(0))?;
             assert_field_eq(&before, "status", &Value::string("pending"))?;
             for field in UNTOUCHED_FIELDS {
@@ -218,12 +262,7 @@ pub(crate) async fn verify_smoke(
             let _stats = run_measured(key, mode, state).await?;
             let after = fetch_doc(&state.client, &doc_name).await?;
             assert_update_time_advanced(&before, &after, canonical_id)?;
-            if after.fields.len() != 10 {
-                return Err(format!(
-                    "{canonical_id}: expected 10 top-level fields after updates, got {:?}",
-                    after.fields.keys().collect::<Vec<_>>()
-                ));
-            }
+            assert_field_count(&after, 10, "post-update", canonical_id)?;
             assert_field_eq(
                 &after,
                 "rev",
@@ -356,6 +395,291 @@ pub(crate) async fn verify_smoke(
                 &Value::integer(scale_to_i64(revisions, "revisions")?),
             )
         }
+        (
+            ScenarioKey::MvccPartialUpdateNestedSubfields,
+            ScenarioScale::MvccWrite {
+                updates,
+                payload_bytes,
+                ..
+            },
+        ) => verify_smoke_nested_subfields(key, mode, state, updates, payload_bytes).await,
+        (
+            ScenarioKey::MvccSetOverwritePartialChange,
+            ScenarioScale::MvccWrite {
+                updates,
+                payload_bytes,
+                ..
+            },
+        ) => verify_smoke_set_overwrite(key, mode, state, updates, payload_bytes).await,
+        (
+            ScenarioKey::MvccSingleVersionNestedMaps,
+            ScenarioScale::MvccInsert {
+                docs,
+                payload_bytes,
+            },
+        ) => verify_smoke_single_version_nested_maps(key, mode, state, docs, payload_bytes).await,
         _ => unreachable!("unexpected scale for mvcc::verify_smoke: {key:?}"),
     }
+}
+
+async fn verify_smoke_nested_subfields(
+    key: ScenarioKey,
+    mode: ScaleMode,
+    state: &mut ScenarioState,
+    updates: usize,
+    payload_bytes: usize,
+) -> Result<(), String> {
+    let canonical_id = key.descriptor().canonical_id;
+    let doc_name = doc_path(&state.root, COL_MVCC_NESTED_SUBFIELDS, &doc_id(0));
+    let before = fetch_doc(&state.client, &doc_name).await?;
+    assert_field_count(&before, 4, "seeded", canonical_id)?;
+    assert_nested_map_len(&before, &["state"], 4, "seeded", canonical_id)?;
+    assert_field_eq(&before, "rev", &Value::integer(0))?;
+    assert_nested_field_eq(&before, &["state", "code"], &Value::string("queued"))?;
+    assert_nested_field_eq(&before, &["state", "retry_count"], &Value::integer(0))?;
+    assert_string_field_len(
+        nested_field(&before, &["state", "log"])?,
+        payload_bytes,
+        "state.log",
+        canonical_id,
+    )?;
+    for path in [
+        &["counters", "jobs", "default", "runs"][..],
+        &["counters", "jobs", "default", "ok"][..],
+        &["counters", "jobs", "other", "runs"][..],
+        &["counters", "jobs", "other", "ok"][..],
+    ] {
+        assert_nested_field_eq(&before, path, &Value::integer(0))?;
+    }
+
+    let _stats = run_measured(key, mode, state).await?;
+    let after = fetch_doc(&state.client, &doc_name).await?;
+    assert_update_time_advanced(&before, &after, canonical_id)?;
+    assert_field_count(&after, 4, "post-update", canonical_id)?;
+    assert_nested_map_len(&after, &["state"], 4, "post-update", canonical_id)?;
+
+    let updates_i64 = scale_to_i64(updates, "updates")?;
+    assert_nested_field_eq(
+        &after,
+        &["state", "code"],
+        &Value::string(format!("step_{}", updates % 4)),
+    )?;
+    assert_nested_field_eq(
+        &after,
+        &["state", "retry_count"],
+        &Value::integer(updates_i64),
+    )?;
+    assert_nested_field_eq(
+        &after,
+        &["counters", "jobs", "default", "runs"],
+        &Value::integer(updates_i64),
+    )?;
+
+    for path in [
+        &["rev"][..],
+        &["task_id"][..],
+        &["state", "log"][..],
+        &["state", "meta"][..],
+        &["counters", "jobs", "default", "ok"][..],
+        &["counters", "jobs", "other"][..],
+    ] {
+        assert_nested_field_preserved(&before, &after, path)?;
+    }
+    Ok(())
+}
+
+async fn verify_smoke_set_overwrite(
+    key: ScenarioKey,
+    mode: ScaleMode,
+    state: &mut ScenarioState,
+    updates: usize,
+    payload_bytes: usize,
+) -> Result<(), String> {
+    let canonical_id = key.descriptor().canonical_id;
+    let doc_name = doc_path(&state.root, COL_MVCC_SET_OVERWRITE, &doc_id(0));
+    let before = fetch_doc(&state.client, &doc_name).await?;
+    assert_field_count(&before, 4, "seeded", canonical_id)?;
+    assert_nested_map_len(&before, &["state"], 3, "seeded", canonical_id)?;
+    assert_field_eq(&before, "rev", &Value::integer(0))?;
+    assert_nested_field_eq(&before, &["state", "code"], &Value::string("queued"))?;
+    assert_string_field_len(
+        nested_field(&before, &["state", "log"])?,
+        payload_bytes,
+        "state.log",
+        canonical_id,
+    )?;
+    let _ = nested_field(&before, &["state", "meta", "worker"])?;
+    let _ = nested_field(&before, &["routing", "service"])?;
+    let _ = nested_field(&before, &["metadata", "schema"])?;
+
+    let _stats = run_measured(key, mode, state).await?;
+    let after = fetch_doc(&state.client, &doc_name).await?;
+    assert_update_time_advanced(&before, &after, canonical_id)?;
+    assert_field_count(&after, 4, "post-update", canonical_id)?;
+    assert_nested_map_len(&after, &["state"], 3, "post-update", canonical_id)?;
+
+    assert_field_eq(
+        &after,
+        "rev",
+        &Value::integer(scale_to_i64(updates, "updates")?),
+    )?;
+    assert_nested_field_eq(
+        &after,
+        &["state", "code"],
+        &Value::string(format!("step_{}", updates % 4)),
+    )?;
+    for path in [
+        &["state", "log"][..],
+        &["state", "meta"][..],
+        &["routing"][..],
+        &["metadata"][..],
+    ] {
+        assert_nested_field_preserved(&before, &after, path)?;
+    }
+    Ok(())
+}
+
+async fn verify_smoke_single_version_nested_maps(
+    key: ScenarioKey,
+    mode: ScaleMode,
+    state: &mut ScenarioState,
+    docs: usize,
+    payload_bytes: usize,
+) -> Result<(), String> {
+    let canonical_id = key.descriptor().canonical_id;
+    let scan_req = build_collection_scan_request(&state.root, COL_MVCC_SINGLE_VERSION);
+    let before_docs = decode_query_docs(&state.client, &scan_req).await?;
+    assert_doc_count(&before_docs, 0, &format!("{canonical_id} pre-run_measured"))?;
+    let expected_batches = docs.div_ceil(100);
+    if state.requests.len() != expected_batches {
+        return Err(format!(
+            "{canonical_id}: expected {expected_batches} pre-encoded batch(es), got {}",
+            state.requests.len()
+        ));
+    }
+
+    let _stats = run_measured(key, mode, state).await?;
+    let after_docs = decode_query_docs(&state.client, &scan_req).await?;
+    assert_doc_count(&after_docs, docs, canonical_id)?;
+
+    for idx in 0..docs {
+        let name = doc_path(&state.root, COL_MVCC_SINGLE_VERSION, &doc_id(idx));
+        let doc = fetch_doc(&state.client, &name).await?;
+        assert_field_count(&doc, 10, "inserted", canonical_id)?;
+        assert_field_eq(&doc, "rev", &Value::integer(0))?;
+        assert_nested_field_eq(
+            &doc,
+            &["routing", "service"],
+            &Value::string(format!("svc_{:02}", idx % 35)),
+        )?;
+        assert_nested_field_eq(&doc, &["routing", "queue"], &Value::string("tasks"))?;
+        assert_nested_field_eq(&doc, &["payload", "attempt"], &Value::integer(1))?;
+        assert_nested_field_eq(
+            &doc,
+            &["payload", "metadata", "schema"],
+            &Value::string("v1"),
+        )?;
+        assert_string_field_len(
+            nested_field(&doc, &["payload", "entity_key"])?,
+            payload_bytes,
+            "payload.entity_key",
+            canonical_id,
+        )?;
+    }
+    Ok(())
+}
+
+fn assert_field_count(
+    doc: &Document,
+    expected: usize,
+    phase: &str,
+    canonical_id: &str,
+) -> Result<(), String> {
+    if doc.fields.len() != expected {
+        return Err(format!(
+            "{canonical_id}: expected {expected} {phase} top-level fields on {}, got {:?}",
+            doc.name,
+            doc.fields.keys().collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
+fn assert_nested_map_len(
+    doc: &Document,
+    path: &[&str],
+    expected: usize,
+    phase: &str,
+    canonical_id: &str,
+) -> Result<(), String> {
+    let map = nested_field(doc, path)?.as_map().ok_or_else(|| {
+        format!(
+            "{canonical_id}: expected map at '{}' on {}",
+            path.join("."),
+            doc.name
+        )
+    })?;
+    if map.len() != expected {
+        return Err(format!(
+            "{canonical_id}: expected {expected} {phase} fields in '{}' on {}, got {:?}",
+            path.join("."),
+            doc.name,
+            map.keys().collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
+fn assert_nested_field_preserved(
+    before: &Document,
+    after: &Document,
+    path: &[&str],
+) -> Result<(), String> {
+    assert_eq_val(
+        Some(nested_field(before, path)?),
+        Some(nested_field(after, path)?),
+        &format!("untouched {} preserved", path.join(".")),
+    )
+}
+
+fn nested_field<'a>(doc: &'a Document, path: &[&str]) -> Result<&'a Value, String> {
+    let mut current = path
+        .first()
+        .and_then(|key| doc.fields.get(*key))
+        .ok_or_else(|| format!("doc {} missing field '{}'", doc.name, path.join(".")))?;
+    for &segment in &path[1..] {
+        current = current
+            .as_map()
+            .and_then(|map| map.get(segment))
+            .ok_or_else(|| format!("doc {} missing nested field '{}'", doc.name, path.join(".")))?;
+    }
+    Ok(current)
+}
+
+fn assert_nested_field_eq(doc: &Document, path: &[&str], expected: &Value) -> Result<(), String> {
+    let actual = nested_field(doc, path)?;
+    if actual != expected {
+        return Err(format!(
+            "doc {} field '{}' expected {expected:?}, got {actual:?}",
+            doc.name,
+            path.join(".")
+        ));
+    }
+    Ok(())
+}
+
+fn assert_string_field_len(
+    value: &Value,
+    expected_len: usize,
+    field_label: &str,
+    canonical_id: &str,
+) -> Result<(), String> {
+    let actual_len = value.as_string().map(str::len);
+    if actual_len != Some(expected_len) {
+        return Err(format!(
+            "{canonical_id}: expected string '{field_label}' of length {expected_len}, got \
+             {actual_len:?}"
+        ));
+    }
+    Ok(())
 }
