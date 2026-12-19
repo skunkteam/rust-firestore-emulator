@@ -73,7 +73,7 @@ flowchart TD
     subgraph Tooling["Verification & Discovery Runners"]
         Nextest["cargo-nextest (default / ci / mutants profiles)"]
         LlvmCov["cargo-llvm-cov (excludes OUT_DIR & emulator-tests)"]
-        Mutants["cargo-mutants (test_workspace in workspace/tmp/mutants)"]
+        Mutants["cargo-mutants (7-crate test_package in workspace/tmp/mutants)"]
         Miri["cargo +nightly miri (fifo-rwlock unsafe checks)"]
     end
 
@@ -179,8 +179,8 @@ A workspace member `crates/emulator-tests` (`publish = false`, matched by `membe
     *   Update [`justfile`](../../justfile): `just cov [target]` creates `./tmp/cov`, sets `TMPDIR`, and runs `cargo llvm-cov nextest` excluding generated `OUT_DIR`, `google.firestore.v1.rs`, `ui_assets.rs`, and `crates/emulator-tests/` files; add `just mutants <crate> <file>` (and historically `just miri` using an offline vendored sysroot under `./tmp/miri/sysroot-build`, later removed with `crates/fifo-rwlock`); define `sdk-deps` for automatic `npm ci` in `ui-check`/`sdk-lint`/`sdk-test`; expand `default` (`fmt-check lint test sdk-test`) and `test` (`test-no-default-features` and `doctest`); update `just watch` to ignore `test-suite`, `tmp`, and `lcov.info`; and document in [`README.md`](../../README.md) and [`justfile`](../../justfile) that `just test` (workspace) runs `emulator-tests`.
     *   Update [`.github/workflows/rust.yml`](../../.github/workflows/rust.yml) to pin Rust `1.90.0` across jobs without downloading IDE/coverage components in PR test jobs, install `tool: cargo-nextest,just`, set `PROPTEST_CASES: "128"`, and delegate `test` (`just test`), `fmt` (`just fmt-check`), `clippy` (`just clippy`), and `compat-test` to `just` recipes, plus update the commented `coverage` job template to `cargo-llvm-cov`.
 2.  **`nextest`, `proptest`, and `cargo-mutants` Configuration:**
-    *   Configure `PROPTEST_CASES = { value = "64", force = false }` in [`.cargo/config.toml`](../../.cargo/config.toml) `[env]` (so both `cargo nextest` and `cargo test --workspace` default to 64 cases locally while CI's `PROPTEST_CASES=128` overrides it), and create [`.config/nextest.toml`](../../.config/nextest.toml) with `default` (`slow-timeout = { period = "15s", terminate-after = 2 }`), `ci` (`fail-fast = false`, `slow-timeout = { period = "15s", terminate-after = 2 }`, JUnit XML at `target/nextest/ci/junit.xml`), and `mutants` (`slow-timeout = { period = "5s", terminate-after = 1 }`, `fail-fast = true`, `default-filter = "not test(/^(proptest_|stress_|multithreaded)/)"`).
-    *   Create [`.cargo/mutants.toml`](../../.cargo/mutants.toml) setting `test_tool = "nextest"`, `test_workspace = true` (so cross-crate black-box suites in `emulator-tests` run against mutated `emulator-database` and `emulator-grpc` files), `gitignore = true` (preventing `test-suite/node_modules` scratch copies), `exclude_globs = ["crates/emulator-tests/**"]`, and `exclude_re` skipping `tracing` macros and `unimplemented*!` invocations. `just mutants` sets `TMPDIR` and `--output` to `<workspace>/tmp/mutants` and exports `NEXTEST_PROFILE=mutants`, with contributor guidance to scope runs to files or `--function` (`-F`) filters of `<= 100` mutants.
+    *   Configure `PROPTEST_CASES = { value = "64", force = false }` in [`.cargo/config.toml`](../../.cargo/config.toml) `[env]` (so both `cargo nextest` and `cargo test --workspace` default to 64 cases locally while CI's `PROPTEST_CASES=128` overrides it), and create [`.config/nextest.toml`](../../.config/nextest.toml) with `default` (`slow-timeout = { period = "15s", terminate-after = 2 }`), `ci` (`fail-fast = false`, `slow-timeout = { period = "15s", terminate-after = 2 }`, JUnit XML at `target/nextest/ci/junit.xml`), and `mutants` (`slow-timeout = { period = "5s", terminate-after = 1 }`, `fail-fast = true`, `default-filter = "not test(/(^|::)(proptest_|stress_|multithreaded)/)"`).
+    *   Create [`.cargo/mutants.toml`](../../.cargo/mutants.toml) setting `test_tool = "nextest"`, `test_package` to the 7 non-bench workspace crates (omitting `test_workspace = true` so single-crate baselines remain valid while cross-crate black-box suites in `emulator-tests` still run against mutated `emulator-database`, `emulator-grpc`, and `googleapis` files and `emulator-bench` stays excluded), `minimum_test_timeout = 45.0`, `gitignore = true` (preventing `test-suite/node_modules` scratch copies), `exclude_globs = ["crates/emulator-tests/**", "crates/emulator-bench/**"]`, and `exclude_re` skipping `tracing` macros and `unimplemented*!` invocations. `just mutants` sets `TMPDIR` and `--output` to `<workspace>/tmp/mutants` and exports `NEXTEST_PROFILE=mutants`, with contributor guidance to scope runs to files or `-F` regex filters of `<= 100` mutants (and optional `--test-package <crate>` for crate-only runs).
 3.  **Cloud Firestore Oracle Protocol:**
     *   Check existing [`test-suite/tests/`](../../test-suite/tests) specs and `.proto` documentation first whenever expected behavior is unclear.
     *   Add minimal Jest reproductions in [`test-suite/tests/10-rust-oracle-edge-cases.test.ts`](../../test-suite/tests/10-rust-oracle-edge-cases.test.ts) (alongside `11-vector-search.test.ts` and `12-structured-query-validation.test.ts`) and run `npm test` in [`test-suite/`](../../test-suite) with `FIRESTORE_EMULATOR_HOST` unset—which [`test-suite/tests/utils/firestore.ts`](../../test-suite/tests/utils/firestore.ts) routes to live Google Cloud Firestore (`standardEdition`, `enterpriseEdition`, and `enterpriseEditionPessimistic` databases) via ambient Application Default Credentials.
@@ -277,7 +277,7 @@ The implementation is partitioned into **four incremental phases**. Every phase 
 *   **Proposed Changes:** Create `.config/nextest.toml` defining:
     *   `[profile.default]`: `failure-output = "immediate-final"`, `slow-timeout = { period = "15s", terminate-after = 2 }`.
     *   `[profile.ci]`: `failure-output = "immediate-final"`, `fail-fast = false`, `slow-timeout = { period = "15s", terminate-after = 2 }`, and `[profile.ci.junit]` with `path = "junit.xml"` (written to `target/nextest/ci/junit.xml`).
-    *   `[profile.mutants]`: `failure-output = "never"`, `slow-timeout = { period = "5s", terminate-after = 1 }`, `fail-fast = true`, and `default-filter = "not test(/^(proptest_|stress_|multithreaded)/)"`.
+    *   `[profile.mutants]`: `failure-output = "never"`, `slow-timeout = { period = "5s", terminate-after = 1 }`, `fail-fast = true`, and `default-filter = "not test(/(^|::)(proptest_|stress_|multithreaded)/)"`.
 *   **Rationale:** Bounds per-test execution time across local, CI, and mutation runs so deadlocking lock or stream mutants abort within 5 seconds without running multi-iteration property or soak suites per mutant.
 
 #### 7. [`.cargo/mutants.toml`](../../.cargo/mutants.toml) (Create)
@@ -285,11 +285,12 @@ The implementation is partitioned into **four incremental phases**. Every phase 
 *   **Type / Scope:** Mutation Testing Configuration
 *   **Proposed Changes:** Create `.cargo/mutants.toml` setting:
     *   `test_tool = "nextest"`
-    *   `test_workspace = true`
+    *   `test_package = ["firestore-emulator", "emulator-database", "emulator-grpc", "emulator-http", "emulator-tracing", "emulator-tests", "googleapis"]` (omitting `test_workspace` so single-crate baselines do not break while mutants still test all 7 non-bench crates, excluding `emulator-bench`)
+    *   `minimum_test_timeout = 45.0`
     *   `gitignore = true`
-    *   `exclude_globs = ["crates/emulator-tests/**"]`
+    *   `exclude_globs = ["crates/emulator-tests/**", "crates/emulator-bench/**"]`
     *   `exclude_re = ['tracing::(trace|debug|info|warn|error)!', '#\[tracing::instrument', 'unimplemented(_collection_group|_documents)?!']`
-*   **Rationale:** Uses valid `cargo-mutants` schema keys, executes cross-crate black-box tests in `emulator-tests` when mutating `emulator-database` or `emulator-grpc`, honors `.gitignore` (skipping `test-suite/node_modules` copies into `<workspace>/tmp/mutants`), and skips low-signal telemetry/unimplemented mutations.
+*   **Rationale:** Uses valid `cargo-mutants` schema keys, executes cross-crate black-box tests in `emulator-tests` when mutating `emulator-database`, `emulator-grpc`, or `googleapis` while omitting `emulator-bench` from both compilation and testing, prevents false timeouts when single-crate baselines (`< 1s`) calibrate against the full 7-crate mutant test suite, honors `.gitignore` (skipping `test-suite/node_modules` copies into `<workspace>/tmp/mutants`), and skips low-signal telemetry/unimplemented mutations.
 
 #### 8. [`justfile`](../../justfile) (Modify)
 

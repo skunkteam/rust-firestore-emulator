@@ -1,5 +1,6 @@
 //! Smoke integration tests verifying all 25 scenarios, catalog invariants, `wire` gRPC
-//! framing/stream handling, `report` safety/rendering, CLI parsing, and transaction retry recovery.
+//! framing/stream handling, `report` safety/rendering, CLI parsing, transaction retry recovery,
+//! and `.cargo/mutants.toml` workspace package sync.
 
 #![allow(unused_crate_dependencies)]
 
@@ -1809,5 +1810,435 @@ fn sample_snapshot(
                 }),
             },
         ],
+    }
+}
+
+mod mutants_config_sync {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    use emulator_bench::workspace_root;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TomlVal {
+        Str(String),
+        StrArray(Vec<String>),
+        Other,
+    }
+
+    struct Scanner<'a> {
+        b:   &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Scanner<'a> {
+        fn new(s: &'a str) -> Self {
+            Self {
+                b:   s.as_bytes(),
+                pos: 0,
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.pos).copied()
+        }
+        fn skip_ws(&mut self, newlines: bool) {
+            loop {
+                while matches!(self.peek(), Some(b' ' | b'\t'))
+                    || (newlines && matches!(self.peek(), Some(b'\r' | b'\n')))
+                {
+                    self.pos += 1;
+                }
+                if !newlines || self.peek() != Some(b'#') {
+                    return;
+                }
+                while self.peek().is_some_and(|c| c != b'\n') {
+                    self.pos += 1;
+                }
+            }
+        }
+        fn parse_str(&mut self) -> Result<String, String> {
+            let q = self.peek().ok_or("unexpected EOF in string")?;
+            self.pos += 1;
+            let mut out = Vec::new();
+            while let Some(c) = self.peek() {
+                self.pos += 1;
+                if c == q {
+                    return String::from_utf8(out).map_err(|e| format!("invalid UTF-8: {e}"));
+                }
+                if q == b'"' && c == b'\\' {
+                    out.push(self.peek().ok_or("unterminated escape")?);
+                    self.pos += 1;
+                } else {
+                    out.push(c);
+                }
+            }
+            Err("unterminated TOML string".to_owned())
+        }
+        fn read_header(&mut self) -> Result<String, String> {
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c == b'"' || c == b'\'' {
+                    drop(self.parse_str()?);
+                } else if c == b']' {
+                    let s = std::str::from_utf8(&self.b[start + 1..self.pos])
+                        .map_err(|e| format!("invalid UTF-8 in header: {e}"))?;
+                    self.pos += usize::from(self.b.get(self.pos + 1) == Some(&b']')) + 1;
+                    return Ok(s.trim().to_owned());
+                } else {
+                    self.pos += 1;
+                }
+            }
+            Err("unterminated TOML header".to_owned())
+        }
+        fn skip_balanced(&mut self, open: u8, close: u8) -> Result<(), String> {
+            let mut depth = 0usize;
+            while let Some(c) = self.peek() {
+                if c == b'"' || c == b'\'' {
+                    drop(self.parse_str()?);
+                } else if c == b'#' {
+                    self.skip_ws(true);
+                } else {
+                    self.pos += 1;
+                    depth = depth + usize::from(c == open) - usize::from(c == close);
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(format!("unterminated `{}` block", open as char))
+        }
+        fn parse_array(&mut self) -> Result<TomlVal, String> {
+            self.pos += 1;
+            let (mut items, mut all_str) = (Vec::new(), true);
+            loop {
+                self.skip_ws(true);
+                match self.peek() {
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(if all_str {
+                            TomlVal::StrArray(items)
+                        } else {
+                            TomlVal::Other
+                        });
+                    }
+                    Some(b'"' | b'\'') => items.push(self.parse_str()?),
+                    Some(b'[') => {
+                        all_str = false;
+                        self.skip_balanced(b'[', b']')?;
+                    }
+                    Some(b'{') => {
+                        all_str = false;
+                        self.skip_balanced(b'{', b'}')?;
+                    }
+                    Some(_) => {
+                        all_str = false;
+                        while !matches!(
+                            self.peek(),
+                            None | Some(b',' | b']' | b'#' | b'\r' | b'\n')
+                        ) {
+                            self.pos += 1;
+                        }
+                    }
+                    None => return Err("unterminated TOML array".to_owned()),
+                }
+                self.skip_ws(true);
+                self.pos += usize::from(self.peek() == Some(b','));
+            }
+        }
+        fn parse_value(&mut self) -> Result<TomlVal, String> {
+            self.skip_ws(false);
+            match self.peek() {
+                Some(b'[') => self.parse_array(),
+                Some(b'{') => {
+                    self.skip_balanced(b'{', b'}')?;
+                    Ok(TomlVal::Other)
+                }
+                Some(b'"' | b'\'') => Ok(TomlVal::Str(self.parse_str()?)),
+                Some(_) => {
+                    while !matches!(
+                        self.peek(),
+                        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'#' | b',' | b']' | b'}')
+                    ) {
+                        self.pos += 1;
+                    }
+                    Ok(TomlVal::Other)
+                }
+                None => Err("missing value after `=`".to_owned()),
+            }
+        }
+    }
+
+    fn parse_toml_flat(src: &str) -> Result<BTreeMap<String, TomlVal>, String> {
+        let mut s = Scanner::new(src);
+        let (mut sec, mut out) = (String::new(), BTreeMap::new());
+        loop {
+            s.skip_ws(true);
+            match s.peek() {
+                None => return Ok(out),
+                Some(b'[') => sec = s.read_header()?,
+                Some(_) => {
+                    let start = s.pos;
+                    while !matches!(s.peek(), None | Some(b'=' | b'\r' | b'\n')) {
+                        s.pos += 1;
+                    }
+                    if s.peek() != Some(b'=') {
+                        return Err(format!("expected `=` near byte {}", s.pos));
+                    }
+                    let key = std::str::from_utf8(&s.b[start..s.pos])
+                        .map_err(|e| format!("invalid UTF-8 key: {e}"))?
+                        .trim();
+                    s.pos += 1;
+                    let val = s.parse_value()?;
+                    let full = if sec.is_empty() {
+                        key.to_owned()
+                    } else {
+                        format!("{sec}.{key}")
+                    };
+                    drop(out.insert(full, val));
+                }
+            }
+        }
+    }
+
+    fn seg_match(pat: &str, name: &str) -> Result<bool, String> {
+        if pat.contains("**") || pat.contains('?') {
+            return Err(format!("unsupported glob `{pat}`"));
+        }
+        let Some((pre, suf)) = pat.split_once('*') else {
+            return Ok(pat == name);
+        };
+        if suf.contains('*') {
+            return Err(format!("unsupported multi-`*` segment `{pat}`"));
+        }
+        Ok(name.len() >= pre.len() + suf.len() && name.starts_with(pre) && name.ends_with(suf))
+    }
+
+    fn split_segs(pat: &str) -> Result<Vec<&str>, String> {
+        if pat.contains("**") || pat.contains('?') {
+            return Err(format!("unsupported glob `{pat}`"));
+        }
+        Ok(pat
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect())
+    }
+
+    fn resolve_members(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
+        let mut dirs = vec![root.to_path_buf()];
+        for seg in split_segs(pattern)? {
+            let mut next = Vec::new();
+            for dir in dirs {
+                if !seg.contains('*') {
+                    let p = dir.join(seg);
+                    if p.is_dir() {
+                        next.push(p);
+                    }
+                    continue;
+                }
+                for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                    let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+                    let p = entry.path();
+                    if p.is_dir()
+                        && let Some(n) = entry.file_name().to_str()
+                        && seg_match(seg, n)?
+                    {
+                        next.push(p);
+                    }
+                }
+            }
+            dirs = next;
+        }
+        Ok(dirs)
+    }
+
+    fn discover_workspace_packages(root: &Path) -> Result<BTreeSet<String>, String> {
+        let root_toml = parse_toml_flat(
+            &fs::read_to_string(root.join("Cargo.toml"))
+                .map_err(|e| format!("failed to read root Cargo.toml: {e}"))?,
+        )?;
+        let mut pkgs = BTreeSet::new();
+        if let Some(TomlVal::Str(name)) = root_toml.get("package.name") {
+            let _ = pkgs.insert(name.clone());
+        }
+        let Some(TomlVal::StrArray(members)) = root_toml.get("workspace.members") else {
+            return Err("expected `workspace.members` array in root Cargo.toml".to_owned());
+        };
+        let excludes = match root_toml.get("workspace.exclude") {
+            Some(TomlVal::StrArray(list)) => list
+                .iter()
+                .map(|p| split_segs(p))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+            other => return Err(format!("expected `workspace.exclude` array, got {other:?}")),
+        };
+        for pattern in members {
+            for dir in resolve_members(root, pattern)? {
+                let rel: Vec<_> = dir
+                    .strip_prefix(root)
+                    .map(|r| {
+                        r.components()
+                            .filter_map(|c| c.as_os_str().to_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let excluded = excludes.iter().any(|ex| {
+                    !ex.is_empty()
+                        && rel.len() >= ex.len()
+                        && ex
+                            .iter()
+                            .zip(&rel)
+                            .all(|(p, r)| seg_match(p, r) == Ok(true))
+                });
+                if excluded {
+                    continue;
+                }
+                let manifest = dir.join("Cargo.toml");
+                let crate_toml = parse_toml_flat(
+                    &fs::read_to_string(&manifest)
+                        .map_err(|e| format!("failed to read {}: {e}", manifest.display()))?,
+                )?;
+                let Some(TomlVal::Str(name)) = crate_toml.get("package.name") else {
+                    return Err(format!("expected [package].name in {}", manifest.display()));
+                };
+                let _ = pkgs.insert(name.clone());
+            }
+        }
+        Ok(pkgs)
+    }
+
+    fn validate_mutants_config(
+        mutants_src: &str,
+        workspace_packages: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let cfg = parse_toml_flat(mutants_src)?;
+        if cfg.contains_key("test_workspace") {
+            return Err(".cargo/mutants.toml must omit `test_workspace`".to_owned());
+        }
+        for key in ["additional_cargo_test_args", "additional_cargo_args"] {
+            if let Some(TomlVal::StrArray(args)) = cfg.get(key)
+                && args
+                    .iter()
+                    .any(|a| a == "--exclude" || a.starts_with("--exclude="))
+            {
+                return Err(format!(
+                    ".cargo/mutants.toml `{key}` must not pass `--exclude`"
+                ));
+            }
+        }
+        let mut expected = workspace_packages.clone();
+        if !expected.remove("emulator-bench") {
+            return Err("expected `emulator-bench` in workspace packages".to_owned());
+        }
+        let Some(TomlVal::StrArray(test_packages)) = cfg.get("test_package") else {
+            return Err(".cargo/mutants.toml must define `test_package`".to_owned());
+        };
+        let mut configured = BTreeSet::new();
+        for pkg in test_packages {
+            if !configured.insert(pkg.clone()) {
+                return Err(format!("duplicate `{pkg}` in `test_package`"));
+            }
+        }
+        if configured != expected {
+            let missing: Vec<_> = expected.difference(&configured).collect();
+            let stale: Vec<_> = configured.difference(&expected).collect();
+            return Err(format!(
+                "`test_package` drifted from non-bench workspace packages: missing={missing:?}, \
+                 stale={stale:?}"
+            ));
+        }
+        let Some(TomlVal::StrArray(globs)) = cfg.get("exclude_globs") else {
+            return Err(".cargo/mutants.toml must define `exclude_globs`".to_owned());
+        };
+        for req in ["crates/emulator-tests/**", "crates/emulator-bench/**"] {
+            if !globs.iter().any(|g| g == req) {
+                return Err(format!("`exclude_globs` must include `{req}`"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mutants_config_matches_non_bench_workspace_packages() {
+        let root = workspace_root();
+        let workspace_packages =
+            discover_workspace_packages(&root).expect("discover workspace packages");
+        assert!(workspace_packages.contains("firestore-emulator"));
+        assert!(workspace_packages.contains("emulator-bench"));
+        assert!(workspace_packages.contains("emulator-tests"));
+
+        let mutants_src =
+            fs::read_to_string(root.join(".cargo/mutants.toml")).expect("read .cargo/mutants.toml");
+        validate_mutants_config(&mutants_src, &workspace_packages)
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        let reordered_ok =
+            "test_tool = \"nextest\" # trailing comment\r\ntest_package = [\r\n'googleapis', # \
+             inline comment\r\n\"emulator-tests\",\r\n\"emulator-tracing\", \
+             \"emulator-http\",\r\n\"emulator-grpc\", \
+             \"emulator-database\",\r\n\"firestore-emulator\", # trailing \
+             comma\r\n]\r\nexclude_globs = [\"crates/emulator-bench/**\", \
+             \"crates/emulator-tests/**\"]\r\nexclude_re = ['#\\[tracing::instrument']\r\n";
+        assert_eq!(
+            validate_mutants_config(reordered_ok, &workspace_packages),
+            Ok(())
+        );
+        for bad in [
+            "test_workspace = true\n",
+            "test_workspace = false\n",
+            "additional_cargo_test_args = [\"--exclude\", \"emulator-bench\"]\n",
+            "additional_cargo_args = [\"--exclude=emulator-bench\"]\n",
+        ] {
+            assert!(
+                validate_mutants_config(&format!("{reordered_ok}\n{bad}"), &workspace_packages)
+                    .is_err()
+            );
+        }
+        assert!(
+            validate_mutants_config(
+                &reordered_ok.replace(
+                    "\"firestore-emulator\",",
+                    "\"firestore-emulator\", \"googleapis\","
+                ),
+                &workspace_packages
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mutants_config(
+                &reordered_ok.replace("\"emulator-tests\",", ""),
+                &workspace_packages
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mutants_config(
+                &reordered_ok.replace(
+                    "\"emulator-tests\",",
+                    "\"emulator-tests\", \"ghost-crate\","
+                ),
+                &workspace_packages
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mutants_config(
+                &reordered_ok.replace("\"crates/emulator-tests/**\"", "\"crates/other/**\""),
+                &workspace_packages
+            )
+            .is_err()
+        );
+        let scoped = parse_toml_flat(
+            "[package]\nname = \"demo\"\n[workspace.package]\nname = \"wrong\"\n[[bin]]\nname = \
+             \"bin-target\"\nversion = { workspace = true }\n",
+        )
+        .expect("parse scoped manifest");
+        assert_eq!(
+            scoped.get("package.name"),
+            Some(&TomlVal::Str("demo".to_owned()))
+        );
     }
 }
