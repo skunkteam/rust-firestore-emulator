@@ -2447,4 +2447,216 @@ mod tests {
         assert_eq!(shrink_adj.unchanged_deep_cloned_logical_bytes, 0);
         assert_adjacent_invariants(shrink_adj, shrink_expected_bytes, shrink_expected_bytes);
     }
+
+    #[tokio::test]
+    async fn pair_state_edge_branches_preserve_invariants() {
+        let project = test_project();
+        let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
+        let db = project.database(&root).await;
+
+        // (a) `same_root_map` via `append_unshared_version` with `prev.fields.clone()`.
+        let d_same: DocumentRef = format!("{root}/same_root/d1").parse().unwrap();
+        db.update_doc(
+            &d_same,
+            FieldMap::from([
+                ("a".to_string(), Value::string("hello")),
+                ("b".to_string(), Value::integer(7)),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let prev_fields = db
+            .peek_doc_meta(&d_same)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_latest_uncontended(|c| c.current_version().unwrap().fields.clone());
+        append_unshared_version(&db, &d_same, prev_fields).await;
+
+        // (b) Representation-only transitions (`1i64 -> 1.0f64`, `-0.0 -> +0.0`, distinct NaN bits)
+        //     must report `unchanged_fields == 0` via `storage_eq_with_stack`.
+        let d_repr: DocumentRef = format!("{root}/repr_only/d1").parse().unwrap();
+        db.update_doc(
+            &d_repr,
+            FieldMap::from([
+                ("num".to_string(), Value::integer(1)),
+                ("zero".to_string(), Value::double(-0.0)),
+                (
+                    "nan".to_string(),
+                    Value::double(f64::from_bits(0x7ff8_0000_0000_0001)),
+                ),
+            ]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        append_unshared_version(
+            &db,
+            &d_repr,
+            FieldMap::from([
+                ("num".to_string(), Value::double(1.0)),
+                ("zero".to_string(), Value::double(0.0)),
+                (
+                    "nan".to_string(),
+                    Value::double(f64::from_bits(0x7ff8_0000_0000_0002)),
+                ),
+            ]),
+        )
+        .await;
+
+        // (c) Distinct top-level `FieldEntry` wrapping a `ptr_eq` nested `FieldMap`:
+        //     counts `top_key.len()` (not 0, and not nested map bytes) as deep-cloned.
+        let d_wrap: DocumentRef = format!("{root}/distinct_entry_shared_map/d1")
+            .parse()
+            .unwrap();
+        let shared_nested = Value::map(FieldMap::from([(
+            "inner".to_string(),
+            Value::string("payload"),
+        )]));
+        db.update_doc(
+            &d_wrap,
+            FieldMap::from([("top".to_string(), shared_nested.clone())]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        append_unshared_version(
+            &db,
+            &d_wrap,
+            FieldMap::from([("top".to_string(), shared_nested)]),
+        )
+        .await;
+
+        // (d) Newly added key inside a `Paired` nested map.
+        let d_add: DocumentRef = format!("{root}/nested_add_key/d1").parse().unwrap();
+        db.update_doc(
+            &d_add,
+            FieldMap::from([(
+                "box".to_string(),
+                Value::map(FieldMap::from([("keep".to_string(), Value::integer(1))])),
+            )]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_doc(
+            &d_add,
+            FieldMap::from([(
+                "box".to_string(),
+                Value::map(FieldMap::from([("added".to_string(), Value::string("hi"))])),
+            )]),
+            Some(googleapis::google::firestore::v1::DocumentMask {
+                field_paths: vec!["box.added".to_string()],
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // (e) Non-map -> map replacement.
+        let d_repl: DocumentRef = format!("{root}/non_map_to_map/d1").parse().unwrap();
+        db.update_doc(
+            &d_repl,
+            FieldMap::from([("slot".to_string(), Value::integer(9))]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_doc(
+            &d_repl,
+            FieldMap::from([(
+                "slot".to_string(),
+                Value::map(FieldMap::from([("k".to_string(), Value::string("abc"))])),
+            )]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let summary = project.usage_summary(None).await.unwrap();
+        let db_sum = &summary.live_databases[0];
+        let find_adj = |name: &str| {
+            db_sum
+                .collections
+                .iter()
+                .find(|c| c.path_template == name)
+                .unwrap()
+                .adjacent_version_comparisons
+        };
+
+        // (a) same_root_map
+        let same_adj = find_adj("same_root");
+        let same_bytes = ("a".len() + "hello".len() + "b".len() + 8) as u64;
+        assert_eq!(same_adj.compared_transitions, 1);
+        assert_eq!(same_adj.compared_fields, 2);
+        assert_eq!(same_adj.unchanged_fields, 2);
+        assert_eq!(same_adj.unchanged_logical_bytes, same_bytes);
+        assert_eq!(same_adj.compared_deep_cloned_logical_bytes, 0);
+        assert_eq!(same_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(same_adj, 0, 0);
+
+        // (b) representation-only transitions
+        let repr_adj = find_adj("repr_only");
+        let repr_bytes = ("num".len() + 8 + "zero".len() + 8 + "nan".len() + 8) as u64;
+        assert_eq!(repr_adj.compared_transitions, 1);
+        assert_eq!(repr_adj.compared_fields, 3);
+        assert_eq!(repr_adj.unchanged_fields, 0);
+        assert_eq!(repr_adj.compared_logical_bytes, repr_bytes);
+        assert_eq!(repr_adj.unchanged_logical_bytes, 0);
+        assert_eq!(repr_adj.compared_deep_cloned_logical_bytes, repr_bytes);
+        assert_eq!(repr_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(repr_adj, repr_bytes, repr_bytes);
+
+        // (c) distinct top-level FieldEntry wrapping ptr_eq nested FieldMap
+        let wrap_adj = find_adj("distinct_entry_shared_map");
+        let wrap_total = ("top".len() + "inner".len() + "payload".len()) as u64;
+        let wrap_deep = "top".len() as u64;
+        assert_eq!(wrap_adj.compared_transitions, 1);
+        assert_eq!(wrap_adj.compared_fields, 1);
+        assert_eq!(wrap_adj.unchanged_fields, 1);
+        assert_eq!(wrap_adj.compared_logical_bytes, wrap_total);
+        assert_eq!(wrap_adj.unchanged_logical_bytes, wrap_total);
+        assert_eq!(wrap_adj.compared_deep_cloned_logical_bytes, wrap_deep);
+        assert_eq!(wrap_adj.unchanged_deep_cloned_logical_bytes, wrap_deep);
+        assert_adjacent_invariants(wrap_adj, 0, 0);
+
+        // (d) newly added key inside a Paired nested map
+        let add_adj = find_adj("nested_add_key");
+        let add_logical = ("box".len() + "keep".len() + 8 + "added".len() + "hi".len()) as u64;
+        let add_deep = ("box".len() + "added".len() + "hi".len()) as u64;
+        assert_eq!(add_adj.compared_transitions, 1);
+        assert_eq!(add_adj.compared_fields, 1);
+        assert_eq!(add_adj.unchanged_fields, 0);
+        assert_eq!(add_adj.compared_logical_bytes, add_logical);
+        assert_eq!(add_adj.unchanged_logical_bytes, 0);
+        assert_eq!(add_adj.compared_deep_cloned_logical_bytes, add_deep);
+        assert_eq!(add_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(add_adj, add_logical, add_deep);
+
+        // (e) non-map -> map replacement
+        let repl_adj = find_adj("non_map_to_map");
+        let repl_bytes = ("slot".len() + "k".len() + "abc".len()) as u64;
+        assert_eq!(repl_adj.compared_transitions, 1);
+        assert_eq!(repl_adj.compared_fields, 1);
+        assert_eq!(repl_adj.unchanged_fields, 0);
+        assert_eq!(repl_adj.compared_logical_bytes, repl_bytes);
+        assert_eq!(repl_adj.unchanged_logical_bytes, 0);
+        assert_eq!(repl_adj.compared_deep_cloned_logical_bytes, repl_bytes);
+        assert_eq!(repl_adj.unchanged_deep_cloned_logical_bytes, 0);
+        assert_adjacent_invariants(repl_adj, repl_bytes, repl_bytes);
+    }
 }

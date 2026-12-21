@@ -70,7 +70,7 @@ impl FieldEntry {
 /// Wrapper around `Arc<FieldEntry>` keyed strictly by `entry.key` for zero-duplication
 /// `HashSet` storage in [`FieldMapData::Large`].
 #[derive(Clone, Debug)]
-pub(crate) struct KeyedEntry(Arc<FieldEntry>);
+struct KeyedEntry(Arc<FieldEntry>);
 
 impl Borrow<str> for KeyedEntry {
     fn borrow(&self) -> &str {
@@ -93,7 +93,7 @@ impl PartialEq for KeyedEntry {
 impl Eq for KeyedEntry {}
 
 #[derive(Clone, Debug)]
-pub(crate) enum FieldMapData {
+enum FieldMapData {
     Small(Vec<Arc<FieldEntry>>),
     #[allow(clippy::box_collection)]
     Large(Box<HashSet<KeyedEntry>>),
@@ -120,9 +120,36 @@ impl FieldMapData {
 
 /// Copy-on-write Firestore field map sharing untouched [`FieldEntry`] handles across MVCC
 /// versions and document reads.
-#[derive(Clone, Debug, Default)]
+///
+/// # Iteration Order
+///
+/// Iteration order is tier-dependent: sorted lexicographically by key in the `Small` tier
+/// (`<= 32` entries), and unspecified hash order in the `Large` tier (`> 32` entries, down to
+/// `> 16` under demotion hysteresis). By contrast, [`Serialize`] always emits keys in sorted
+/// order, and [`FieldMap::proto_encode`] follows iteration order (unsorted in `Large`).
+///
+/// # Recursion and Stack Safety
+///
+/// [`Drop`] and [`Value::storage_eq`] / [`Value::fields_storage_eq`] traverse nested containers
+/// iteratively using explicit heap stacks. [`FieldMap::dedup_against`] stops recursing at depth
+/// `64` (`DEDUP_MAX_DEPTH`), falling back to all-or-nothing iterative
+/// [`Value::fields_storage_eq`]; `ArrayValue` entries are always compared all-or-nothing.
+/// [`FieldMap::proto_merge_entry`] is bounded by `prost`'s `DecodeContext` recursion limit.
+///
+/// [`PartialEq`], [`FieldMap::cmp_semantic`], [`FieldMap::proto_encode`],
+/// [`FieldMap::proto_encoded_len`], [`Serialize`], [`Deserialize`] (capped at `128` by default in
+/// `serde_json`, unbounded for arbitrary deserializers), and [`fmt::Debug`] remain unboundedly
+/// recursive under `[profile.release] panic = "abort"` (tracked as a follow-up alongside
+/// write-depth caps).
+#[derive(Clone, Default)]
 pub struct FieldMap {
     inner: Option<Arc<FieldMapData>>,
+}
+
+impl fmt::Debug for FieldMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -180,6 +207,7 @@ impl Message for ProtoMapEntry {
     }
 }
 
+// See `FieldMap::proto_encode` for the intentional `protoc` tag-2 (`0x12 0x00`) presence behavior.
 fn encode_entry_fields(key: &String, value: &Value, buf: &mut impl BufMut) {
     if !key.is_empty() {
         string::encode(MAP_ENTRY_KEY_TAG, key, buf);
@@ -581,21 +609,29 @@ impl FieldMap {
     }
 
     /// Visits all `(&String, &Value)` pairs in the map.
+    ///
+    /// See [`FieldMap`]'s `# Iteration Order` section for tier-dependent ordering semantics.
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.iter_entries())
     }
 
     /// Visits all field keys in the map.
+    ///
+    /// See [`FieldMap`]'s `# Iteration Order` section for tier-dependent ordering semantics.
     pub fn keys(&self) -> Keys<'_> {
         Keys(self.iter_entries())
     }
 
     /// Visits all field values in the map.
+    ///
+    /// See [`FieldMap`]'s `# Iteration Order` section for tier-dependent ordering semantics.
     pub fn values(&self) -> Values<'_> {
         Values(self.iter_entries())
     }
 
     /// Visits all shared [`FieldEntry`] handles in the map.
+    ///
+    /// See [`FieldMap`]'s `# Iteration Order` section for tier-dependent ordering semantics.
     pub fn iter_entries(&self) -> EntryIter<'_> {
         self.debug_assert_invariants();
         let inner = match self.inner.as_deref() {
@@ -608,6 +644,9 @@ impl FieldMap {
 
     /// Compares two maps using Cloud Firestore's semantic key-sorted total order (`1 == 1.0`,
     /// `-0.0 == +0.0`, `NaN == NaN`).
+    ///
+    /// Note: comparison is unboundedly recursive on deeply nested maps under
+    /// `[profile.release] panic = "abort"`; see [`FieldMap`]'s recursion and stack-safety notes.
     pub fn cmp_semantic(&self, other: &Self) -> Ordering {
         self.debug_assert_invariants();
         other.debug_assert_invariants();
@@ -642,6 +681,9 @@ impl FieldMap {
     /// Deduplicates `self` in place against `prev` using bit-exact storage equality (`1 != 1.0`,
     /// `-0.0 != +0.0`, `NaN` bit patterns), sharing identical entries and nested maps from `prev`.
     /// Returns `true` if the entire map matches `prev` bit-for-bit.
+    ///
+    /// Stops recursing at depth `64` (`DEDUP_MAX_DEPTH`), falling back to all-or-nothing iterative
+    /// [`Value::fields_storage_eq`]; `ArrayValue` entries are always compared all-or-nothing.
     pub fn dedup_against(&mut self, prev: &Self) -> bool {
         let res = self.dedup_against_depth(prev, 0);
         self.debug_assert_invariants();
@@ -695,17 +737,51 @@ impl FieldMap {
             }
             (FieldMapData::Large(cur_set), prev_data) => {
                 let mut eq = cur_set.len() == prev_len;
-                let entries: Vec<Arc<FieldEntry>> = cur_set.drain().map(|ke| ke.0).collect();
-                for mut cur_e in entries {
-                    match prev_data.get_entry(&cur_e.key) {
-                        Some(prev_e) => {
-                            if !dedup_entry(&mut cur_e, prev_e, depth) {
-                                eq = false;
-                            }
-                        }
-                        None => eq = false,
+                let mut replace_with_prev: Vec<&Arc<FieldEntry>> = Vec::new();
+                let mut nested_maps: Vec<&Arc<FieldEntry>> = Vec::new();
+                for KeyedEntry(cur_e) in cur_set.iter() {
+                    let Some(prev_e) = prev_data.get_entry(&cur_e.key) else {
+                        eq = false;
+                        continue;
+                    };
+                    if Arc::ptr_eq(cur_e, prev_e) {
+                        continue;
                     }
-                    drop(cur_set.replace(KeyedEntry(cur_e)));
+                    if let (Some(cf), Some(pf)) = (cur_e.value.as_map(), prev_e.value.as_map()) {
+                        if cf.ptr_eq(pf) {
+                            replace_with_prev.push(prev_e);
+                        } else if Arc::strong_count(cur_e) == 1 {
+                            nested_maps.push(prev_e);
+                        } else if cur_e.value.storage_eq(&prev_e.value) {
+                            replace_with_prev.push(prev_e);
+                        } else {
+                            eq = false;
+                        }
+                    } else if cur_e.value.storage_eq(&prev_e.value) {
+                        replace_with_prev.push(prev_e);
+                    } else {
+                        eq = false;
+                    }
+                }
+                for prev_e in nested_maps {
+                    let taken = cur_set
+                        .take(prev_e.key.as_str())
+                        .expect("key came from cur_set");
+                    let mut guard = ReinsertOnDrop {
+                        set:   cur_set,
+                        entry: Some(taken.0),
+                    };
+                    let cur_ref = guard.entry.as_mut().expect("entry populated");
+                    if !dedup_entry(cur_ref, prev_e, depth) {
+                        eq = false;
+                    }
+                }
+                // Skip `HashSet::replace` when `eq` stayed true: `self.inner = prev.inner.clone()`
+                // immediately replaces the entire `Large` map below.
+                if !eq {
+                    for prev_e in replace_with_prev {
+                        drop(cur_set.replace(KeyedEntry(Arc::clone(prev_e))));
+                    }
                 }
                 eq
             }
@@ -719,7 +795,13 @@ impl FieldMap {
         }
     }
 
-    /// Encodes all map entries under protobuf field `tag` using `prost` map-entry wire framing.
+    /// Encodes all map entries under protobuf field `tag` in iteration order (sorted in `Small`,
+    /// unspecified hash order in `Large`).
+    ///
+    /// Valid Firestore `Value`s (`value_type: Some(_)`) match `prost-derive` byte-for-byte. For
+    /// invalid empty `Value { value_type: None }`, this intentionally emits tag 2 with length 0
+    /// (`0x12 0x00`), matching `protoc` message-presence semantics rather than
+    /// `prost::encoding::hash_map::encode_with_default`'s omission (both decode identically).
     #[doc(hidden)]
     pub fn proto_encode(&self, tag: u32, buf: &mut impl BufMut) {
         for entry in self.iter_entries() {
@@ -1010,6 +1092,8 @@ enum EntryIterInner<'a> {
 }
 
 /// Iterator over shared [`FieldEntry`] references in a [`FieldMap`].
+///
+/// See [`FieldMap`]'s `# Iteration Order` section for ordering semantics.
 #[derive(Clone, Debug)]
 pub struct EntryIter<'a>(EntryIterInner<'a>);
 
@@ -1037,6 +1121,8 @@ impl ExactSizeIterator for EntryIter<'_> {}
 impl FusedIterator for EntryIter<'_> {}
 
 /// Iterator over `(&String, &Value)` references in a [`FieldMap`].
+///
+/// See [`FieldMap`]'s `# Iteration Order` section for ordering semantics.
 #[derive(Clone, Debug)]
 pub struct Iter<'a>(EntryIter<'a>);
 
@@ -1056,6 +1142,8 @@ impl ExactSizeIterator for Iter<'_> {}
 impl FusedIterator for Iter<'_> {}
 
 /// Iterator over `&String` keys in a [`FieldMap`].
+///
+/// See [`FieldMap`]'s `# Iteration Order` section for ordering semantics.
 #[derive(Clone, Debug)]
 pub struct Keys<'a>(EntryIter<'a>);
 
@@ -1075,6 +1163,8 @@ impl ExactSizeIterator for Keys<'_> {}
 impl FusedIterator for Keys<'_> {}
 
 /// Iterator over `&Value` references in a [`FieldMap`].
+///
+/// See [`FieldMap`]'s `# Iteration Order` section for ordering semantics.
 #[derive(Clone, Debug)]
 pub struct Values<'a>(EntryIter<'a>);
 
@@ -1101,6 +1191,8 @@ enum IntoIterInner {
 }
 
 /// Owning iterator over `(String, Value)` pairs moved or cloned out of a [`FieldMap`].
+///
+/// See [`FieldMap`]'s `# Iteration Order` section for ordering semantics.
 #[derive(Debug)]
 pub struct IntoIter(IntoIterInner);
 
@@ -1514,6 +1606,36 @@ mod tests {
             assert_exact_iter(map.iter(), n);
             assert_exact_iter(map.keys(), n);
             assert_exact_iter(map.values(), n);
+        }
+    }
+
+    #[gtest]
+    fn field_map_debug_formats_as_map_across_all_tiers() {
+        expect_eq!(format!("{:?}", FieldMap::new()), "{}");
+
+        let small = FieldMap::from([
+            ("b".to_string(), Value::integer(2)),
+            ("a".to_string(), Value::integer(1)),
+        ]);
+        let small_dbg = format!("{small:?}");
+        expect_eq!(
+            small_dbg,
+            format!(
+                r#"{{"a": {:?}, "b": {:?}}}"#,
+                Value::integer(1),
+                Value::integer(2)
+            )
+        );
+
+        let large = make_small_or_large(40, 0);
+        let large_dbg = format!("{large:?}");
+        expect_that!(large_dbg.as_str(), starts_with("{"));
+        expect_that!(large_dbg.as_str(), ends_with("}"));
+        expect_that!(large_dbg.as_str(), not(contains_substring("FieldMap")));
+        expect_that!(large_dbg.as_str(), not(contains_substring("KeyedEntry")));
+        for i in 0..40 {
+            let entry = format!(r#""k_{i:03}": {:?}"#, Value::integer(i));
+            expect_that!(large_dbg.as_str(), contains_substring(entry.as_str()));
         }
     }
 
@@ -2012,6 +2134,212 @@ mod tests {
             cur_vec_neg_mismatch.get_entry("v").unwrap(),
             prev_vec.get_entry("v").unwrap()
         ));
+    }
+
+    #[gtest]
+    fn dedup_against_large_two_phase_covers_all_branches() {
+        // Build a Large prev map (35 entries) exercising ptr_eq entry, equal scalar, changed
+        // scalar, missing key, unique nested partial match, unique nested exact match, nested
+        // ptr_eq FieldMap in a distinct FieldEntry, and strong_count > 1 nested maps (both equal
+        // and unequal).
+        let shared_inner_map = FieldMap::from([("s".to_string(), Value::integer(10))]);
+        let mut prev = make_small_or_large(35, 0);
+        prev.insert("eq_scalar".to_string(), Value::string("same"));
+        prev.insert("chg_scalar".to_string(), Value::integer(1));
+        prev.insert("only_prev".to_string(), Value::integer(2));
+        prev.insert(
+            "nested_partial".to_string(),
+            Value::map(FieldMap::from([
+                ("stay".to_string(), Value::string("heavy")),
+                ("chg".to_string(), Value::integer(1)),
+            ])),
+        );
+        prev.insert(
+            "nested_exact".to_string(),
+            Value::map(FieldMap::from([("x".to_string(), Value::integer(7))])),
+        );
+        prev.insert(
+            "nested_ptr_eq".to_string(),
+            Value::map(shared_inner_map.clone()),
+        );
+        prev.insert(
+            "shared_nested_eq".to_string(),
+            Value::map(FieldMap::from([("v".to_string(), Value::integer(5))])),
+        );
+        prev.insert(
+            "shared_nested_diff".to_string(),
+            Value::map(FieldMap::from([
+                ("keep".to_string(), Value::string("k")),
+                ("chg".to_string(), Value::integer(1)),
+            ])),
+        );
+
+        // 1. Exact Large match shares the entire outer Arc<FieldMapData> (skips replace loop).
+        let mut exact = FieldMap::new();
+        for (k, v) in prev.iter() {
+            exact.insert(k.clone(), v.clone());
+        }
+        expect_true!(matches!(
+            exact.inner.as_deref(),
+            Some(FieldMapData::Large(_))
+        ));
+        expect_false!(exact.ptr_eq(&prev));
+        expect_true!(exact.dedup_against(&prev));
+        expect_true!(exact.ptr_eq(&prev));
+
+        // 2. Partial Large match exercising every branch.
+        let ptr_eq_entry = Arc::clone(prev.get_entry("k_000").unwrap());
+        let shared_eq_entry = Arc::new(FieldEntry {
+            key:   "shared_nested_eq".to_string(),
+            value: Value::map(FieldMap::from([("v".to_string(), Value::integer(5))])),
+        });
+        let shared_diff_entry = Arc::new(FieldEntry {
+            key:   "shared_nested_diff".to_string(),
+            value: Value::map(FieldMap::from([
+                ("keep".to_string(), Value::string("k")),
+                ("chg".to_string(), Value::integer(99)),
+            ])),
+        });
+
+        let mut cur = make_small_or_large(35, 0);
+        cur.insert_entry(Arc::clone(&ptr_eq_entry));
+        cur.insert("eq_scalar".to_string(), Value::string("same"));
+        cur.insert("chg_scalar".to_string(), Value::integer(2));
+        cur.insert("only_cur".to_string(), Value::integer(3));
+        cur.insert(
+            "nested_partial".to_string(),
+            Value::map(FieldMap::from([
+                ("stay".to_string(), Value::string("heavy")),
+                ("chg".to_string(), Value::integer(2)),
+            ])),
+        );
+        cur.insert(
+            "nested_exact".to_string(),
+            Value::map(FieldMap::from([("x".to_string(), Value::integer(7))])),
+        );
+        cur.insert("nested_ptr_eq".to_string(), Value::map(shared_inner_map));
+        cur.insert_entry(Arc::clone(&shared_eq_entry));
+        cur.insert_entry(Arc::clone(&shared_diff_entry));
+
+        // Keep sibling strong_count > 1 on the two shared nested entries.
+        let eq_sibling = Arc::clone(&shared_eq_entry);
+        let diff_sibling = Arc::clone(&shared_diff_entry);
+        expect_eq!(Arc::strong_count(&shared_eq_entry), 3);
+        expect_eq!(Arc::strong_count(&shared_diff_entry), 3);
+        expect_false!(Arc::ptr_eq(
+            cur.get_entry("nested_ptr_eq").unwrap(),
+            prev.get_entry("nested_ptr_eq").unwrap()
+        ));
+
+        expect_false!(cur.dedup_against(&prev));
+        expect_false!(cur.ptr_eq(&prev));
+        expect_true!(Arc::ptr_eq(cur.get_entry("k_000").unwrap(), &ptr_eq_entry));
+        expect_true!(Arc::ptr_eq(
+            cur.get_entry("k_001").unwrap(),
+            prev.get_entry("k_001").unwrap()
+        ));
+        expect_true!(Arc::ptr_eq(
+            cur.get_entry("eq_scalar").unwrap(),
+            prev.get_entry("eq_scalar").unwrap()
+        ));
+        expect_eq!(cur.get("chg_scalar"), Some(&Value::integer(2)));
+        expect_eq!(cur.get("only_cur"), Some(&Value::integer(3)));
+        expect_that!(cur.get("only_prev"), none());
+        // Unique nested partial match shares inner entry while outer nested map stays unique.
+        expect_false!(
+            cur["nested_partial"]
+                .as_map()
+                .unwrap()
+                .ptr_eq(prev["nested_partial"].as_map().unwrap())
+        );
+        expect_true!(Arc::ptr_eq(
+            cur["nested_partial"]
+                .as_map()
+                .unwrap()
+                .get_entry("stay")
+                .unwrap(),
+            prev["nested_partial"]
+                .as_map()
+                .unwrap()
+                .get_entry("stay")
+                .unwrap()
+        ));
+        // Unique nested exact match replaces the whole nested FieldEntry with prev's handle.
+        expect_true!(Arc::ptr_eq(
+            cur.get_entry("nested_exact").unwrap(),
+            prev.get_entry("nested_exact").unwrap()
+        ));
+        // Nested ptr_eq FieldMap inside a distinct FieldEntry is replaced with prev's handle.
+        expect_true!(Arc::ptr_eq(
+            cur.get_entry("nested_ptr_eq").unwrap(),
+            prev.get_entry("nested_ptr_eq").unwrap()
+        ));
+        // strong_count > 1 equal nested map is replaced with prev's handle without mutating
+        // sibling.
+        expect_true!(Arc::ptr_eq(
+            cur.get_entry("shared_nested_eq").unwrap(),
+            prev.get_entry("shared_nested_eq").unwrap()
+        ));
+        expect_false!(Arc::ptr_eq(
+            &eq_sibling,
+            prev.get_entry("shared_nested_eq").unwrap()
+        ));
+        // strong_count > 1 unequal nested map stays untouched so the shared sibling is not mutated.
+        expect_true!(Arc::ptr_eq(
+            cur.get_entry("shared_nested_diff").unwrap(),
+            &diff_sibling
+        ));
+        expect_false!(Arc::ptr_eq(
+            diff_sibling
+                .value()
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap(),
+            prev["shared_nested_diff"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap()
+        ));
+
+        // 3. Large with cur_len == prev_len where only one unique nested map differs must return
+        //    false and preserve the mutated nested value (kills `delete !` on `dedup_entry`).
+        let mut only_nested_prev = make_small_or_large(35, 0);
+        only_nested_prev.insert(
+            "only_nested".to_string(),
+            Value::map(FieldMap::from([("v".to_string(), Value::integer(1))])),
+        );
+        let mut only_nested_cur = make_small_or_large(35, 0);
+        only_nested_cur.insert(
+            "only_nested".to_string(),
+            Value::map(FieldMap::from([("v".to_string(), Value::integer(2))])),
+        );
+        expect_false!(only_nested_cur.dedup_against(&only_nested_prev));
+        expect_false!(only_nested_cur.ptr_eq(&only_nested_prev));
+        expect_eq!(
+            only_nested_cur["only_nested"].as_map().unwrap().get("v"),
+            Some(&Value::integer(2))
+        );
+
+        // 4. Large with cur_len != prev_len (both fewer keys and extra keys).
+        let large_base = make_small_or_large(40, 0);
+        let mut large_fewer = make_small_or_large(39, 0);
+        expect_false!(large_fewer.dedup_against(&large_base));
+        expect_eq!(large_fewer.len(), 39);
+        expect_true!(Arc::ptr_eq(
+            large_fewer.get_entry("k_038").unwrap(),
+            large_base.get_entry("k_038").unwrap()
+        ));
+
+        let mut large_extra = make_small_or_large(41, 0);
+        expect_false!(large_extra.dedup_against(&large_base));
+        expect_eq!(large_extra.len(), 41);
+        expect_true!(Arc::ptr_eq(
+            large_extra.get_entry("k_039").unwrap(),
+            large_base.get_entry("k_039").unwrap()
+        ));
+        expect_eq!(large_extra.get("k_040"), Some(&Value::integer(40)));
     }
 
     #[gtest]

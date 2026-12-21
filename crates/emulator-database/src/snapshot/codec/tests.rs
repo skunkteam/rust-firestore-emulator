@@ -667,6 +667,216 @@ fn borrowed_document_record_encoding_matches_prost_message() {
 }
 
 #[test]
+fn document_record_differential_against_prost_message() {
+    use std::collections::HashMap;
+
+    use prost::encoding::{WireType, encode_key, encode_varint, string};
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ProstRefDocumentRecord {
+        #[prost(string, tag = "1")]
+        document_path: String,
+        #[prost(map = "string, message", tag = "2")]
+        fields: HashMap<String, Value>,
+    }
+
+    fn to_hash_map(fields: &FieldMap) -> HashMap<String, Value> {
+        fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn encode_raw_map_entry(key_bytes: &[u8], value: &Value, dst: &mut Vec<u8>) {
+        let val_bytes = value.encode_to_vec();
+        let entry_len = prost::encoding::key_len(1)
+            + prost::encoding::encoded_len_varint(key_bytes.len() as u64)
+            + key_bytes.len()
+            + prost::encoding::key_len(2)
+            + prost::encoding::encoded_len_varint(val_bytes.len() as u64)
+            + val_bytes.len();
+        encode_key(2, WireType::LengthDelimited, dst);
+        encode_varint(entry_len as u64, dst);
+        encode_key(1, WireType::LengthDelimited, dst);
+        encode_varint(key_bytes.len() as u64, dst);
+        dst.extend_from_slice(key_bytes);
+        encode_key(2, WireType::LengthDelimited, dst);
+        encode_varint(val_bytes.len() as u64, dst);
+        dst.extend_from_slice(&val_bytes);
+    }
+
+    let root = RootRef::try_new("proj", "(default)").unwrap();
+    let long_key = "k".repeat(200);
+    let long_val = "v".repeat(200);
+    let large_fields: FieldMap = (0..40)
+        .map(|i| (format!("f_{i:02}"), Value::integer(i)))
+        .collect();
+
+    let cases = [
+        ("", "", FieldMap::new()),
+        (
+            "edge",
+            "empty_key",
+            FieldMap::from([(String::new(), Value::integer(7))]),
+        ),
+        (
+            "wide",
+            "varints_ge_128",
+            FieldMap::from([(long_key, Value::string(long_val))]),
+        ),
+        ("all", "types", all_eleven_value_types_fields(&root)),
+        ("tier", "large_40", large_fields),
+    ];
+
+    for (col_id, doc_id, fields) in cases {
+        let document_path = if col_id.is_empty() && doc_id.is_empty() {
+            String::new()
+        } else {
+            format!("{col_id}/{doc_id}")
+        };
+        let parts: Vec<&str> = if document_path.is_empty() {
+            vec![]
+        } else {
+            vec![col_id, "/", doc_id]
+        };
+
+        let custom = DocumentRecord {
+            document_path: document_path.clone(),
+            fields: fields.clone(),
+        };
+        let oracle = ProstRefDocumentRecord {
+            document_path: document_path.clone(),
+            fields: to_hash_map(&fields),
+        };
+
+        assert_eq!(custom.encoded_len(), oracle.encoded_len());
+        assert_eq!(
+            wire::document_record_encoded_len_parts(&parts, &fields),
+            oracle.encoded_len()
+        );
+
+        let custom_bytes = custom.encode_to_vec();
+        let oracle_bytes = oracle.encode_to_vec();
+        let mut parts_buf = BytesMut::new();
+        wire::encode_document_record_parts(&parts, &fields, &mut parts_buf);
+        assert_eq!(parts_buf.as_ref(), custom_bytes.as_slice());
+
+        // Raw byte order is unique when `fields.len() <= 1`; for multi-entry maps (including the
+        // 40-entry `Large` tier), `HashMap` iteration order is unspecified so verify `encoded_len`
+        // parity above and bidirectional cross-decode with `Value::fields_storage_eq` below.
+        if fields.len() <= 1 {
+            assert_eq!(custom_bytes, oracle_bytes);
+            assert_eq!(parts_buf.as_ref(), oracle_bytes.as_slice());
+        }
+
+        let oracle_from_custom = ProstRefDocumentRecord::decode(custom_bytes.as_slice()).unwrap();
+        assert_eq!(oracle_from_custom.document_path, document_path);
+        assert!(Value::fields_storage_eq(
+            &FieldMap::from(oracle_from_custom.fields),
+            &fields
+        ));
+
+        let custom_from_oracle = DocumentRecord::decode(oracle_bytes.as_slice()).unwrap();
+        assert_eq!(custom_from_oracle.document_path, document_path);
+        assert!(Value::fields_storage_eq(
+            &custom_from_oracle.fields,
+            &fields
+        ));
+    }
+
+    // Duplicate keys: last entry wins in both implementations.
+    let mut dup_bytes = Vec::new();
+    string::encode(1, &"c/dup".to_string(), &mut dup_bytes);
+    encode_raw_map_entry(b"dup", &Value::integer(1), &mut dup_bytes);
+    encode_raw_map_entry(b"other", &Value::boolean(true), &mut dup_bytes);
+    encode_raw_map_entry(b"dup", &Value::string("winner"), &mut dup_bytes);
+
+    let custom_dup = DocumentRecord::decode(dup_bytes.as_slice()).unwrap();
+    let oracle_dup = ProstRefDocumentRecord::decode(dup_bytes.as_slice()).unwrap();
+    let expected_dup = FieldMap::from([
+        ("dup".to_string(), Value::string("winner")),
+        ("other".to_string(), Value::boolean(true)),
+    ]);
+    assert_eq!(custom_dup.document_path, oracle_dup.document_path);
+    assert!(Value::fields_storage_eq(&custom_dup.fields, &expected_dup));
+    assert!(Value::fields_storage_eq(
+        &FieldMap::from(oracle_dup.fields),
+        &expected_dup
+    ));
+
+    // Invalid UTF-8 keys: both decoders return Err.
+    let mut bad_utf8_bytes = Vec::new();
+    string::encode(1, &"c/bad_utf8".to_string(), &mut bad_utf8_bytes);
+    encode_raw_map_entry(&[0xff, 0xfe], &Value::integer(1), &mut bad_utf8_bytes);
+    assert!(DocumentRecord::decode(bad_utf8_bytes.as_slice()).is_err());
+    assert!(ProstRefDocumentRecord::decode(bad_utf8_bytes.as_slice()).is_err());
+
+    // Truncated map entries: both decoders return Err at every truncation point inside the entry.
+    let mut single_entry_bytes = Vec::new();
+    encode_raw_map_entry(b"hello", &Value::string("world"), &mut single_entry_bytes);
+    for cut in 1..single_entry_bytes.len() {
+        let slice = &single_entry_bytes[..cut];
+        assert!(
+            DocumentRecord::decode(slice).is_err(),
+            "DocumentRecord unexpectedly decoded truncated entry at {cut}/{}",
+            single_entry_bytes.len()
+        );
+        assert!(
+            ProstRefDocumentRecord::decode(slice).is_err(),
+            "ProstRefDocumentRecord unexpectedly decoded truncated entry at {cut}/{}",
+            single_entry_bytes.len()
+        );
+    }
+
+    // Merge into already-populated messages (both overwriting `document_path` and preserving it
+    // when omitted, while merging/overwriting `fields`).
+    let base_fields = FieldMap::from([
+        ("keep".to_string(), Value::integer(1)),
+        ("replace".to_string(), Value::string("old")),
+    ]);
+    let delta_with_path = ProstRefDocumentRecord {
+        document_path: "new/doc".to_string(),
+        fields: to_hash_map(&FieldMap::from([
+            ("replace".to_string(), Value::string("new")),
+            ("added".to_string(), Value::boolean(true)),
+        ])),
+    }
+    .encode_to_vec();
+    let delta_fields_only = ProstRefDocumentRecord {
+        document_path: String::new(),
+        fields: to_hash_map(&FieldMap::from([(
+            "added".to_string(),
+            Value::double(-0.0),
+        )])),
+    }
+    .encode_to_vec();
+
+    let mut custom_merged = DocumentRecord {
+        document_path: "old/doc".to_string(),
+        fields: base_fields.clone(),
+    };
+    let mut oracle_merged = ProstRefDocumentRecord {
+        document_path: "old/doc".to_string(),
+        fields: to_hash_map(&base_fields),
+    };
+    custom_merged.merge(delta_with_path.as_slice()).unwrap();
+    oracle_merged.merge(delta_with_path.as_slice()).unwrap();
+    assert_eq!(custom_merged.document_path, oracle_merged.document_path);
+    assert_eq!(custom_merged.document_path, "new/doc");
+    assert!(Value::fields_storage_eq(
+        &custom_merged.fields,
+        &FieldMap::from(oracle_merged.fields.clone())
+    ));
+    assert_eq!(custom_merged.encoded_len(), oracle_merged.encoded_len());
+
+    custom_merged.merge(delta_fields_only.as_slice()).unwrap();
+    oracle_merged.merge(delta_fields_only.as_slice()).unwrap();
+    assert_eq!(custom_merged.document_path, "new/doc");
+    assert_eq!(oracle_merged.document_path, "new/doc");
+    assert!(Value::fields_storage_eq(
+        &custom_merged.fields,
+        &FieldMap::from(oracle_merged.fields)
+    ));
+}
+
+#[test]
 fn decoder_prefix_stage_rejects_invalid_frames_enforces_precedence_cap_and_failed_state() {
     const TEN_MIB: u32 = 10 * 1024 * 1024;
     let mut file_header = Vec::with_capacity(FILE_HEADER_LEN);

@@ -186,6 +186,27 @@ impl FieldPath {
         {
             return;
         }
+        self.insert_entry_at_path(fields, entry);
+    }
+
+    /// Walk the path as represented by this [`FieldPath`] into the given object, making sure all
+    /// intermediate steps are objects, inserting a shared [`FieldEntry`] handle at the end of the
+    /// path only if absent or not bit-equal (`Arc::ptr_eq` or [`Value::storage_eq`]). Unchanged
+    /// paths return without detaching ancestors or cloning `entry`.
+    pub(crate) fn set_entry_if_changed(&self, fields: &mut FieldMap, entry: &Arc<FieldEntry>) {
+        if let Some(last) = self.0.last() {
+            debug_assert_eq!(entry.key(), last);
+        }
+        if self
+            .get_entry(fields)
+            .is_some_and(|cur| Arc::ptr_eq(cur, entry) || cur.value().storage_eq(entry.value()))
+        {
+            return;
+        }
+        self.insert_entry_at_path(fields, Arc::clone(entry));
+    }
+
+    fn insert_entry_at_path(&self, fields: &mut FieldMap, entry: Arc<FieldEntry>) {
         descend_map_mut(fields, &self.0, |leaf_fields, last| {
             debug_assert_eq!(entry.key(), last);
             leaf_fields.insert_entry(entry);
@@ -879,6 +900,174 @@ mod tests {
         ));
         assert_eq!(non_map_child.get_value(&base), Some(&Value::integer(10)));
         assert_eq!(vec_child.get_value(&base), Some(&Value::boolean(true)));
+    }
+
+    #[gtest]
+    fn set_entry_if_changed_skips_equal_handles_and_replaces_repr_or_value_changes() {
+        let base = FieldMap::from([
+            ("untouched".to_string(), Value::string("stay")),
+            ("non_map".to_string(), Value::integer(9)),
+            ("vec".to_string(), Value::vector([1.0, 2.0])),
+            (
+                "nested".to_string(),
+                Value::map(FieldMap::from([
+                    ("keep".to_string(), Value::string("sib")),
+                    ("int_one".to_string(), Value::integer(1)),
+                    ("neg_zero".to_string(), Value::double(-0.0)),
+                    (
+                        "nan_val".to_string(),
+                        Value::double(f64::from_bits(0x7ff8_0000_0000_0001)),
+                    ),
+                    ("str".to_string(), Value::string("same")),
+                ])),
+            ),
+        ]);
+
+        let int_one_path: FieldPath = "nested.int_one".parse().unwrap();
+        let neg_zero_path: FieldPath = "nested.neg_zero".parse().unwrap();
+        let nan_path: FieldPath = "nested.nan_val".parse().unwrap();
+        let str_path: FieldPath = "nested.str".parse().unwrap();
+        let non_map_child_path: FieldPath = "non_map.child".parse().unwrap();
+        let vec_child_path: FieldPath = "vec.value".parse().unwrap();
+
+        // 1. Arc::ptr_eq is a zero-detach no-op.
+        let mut fields = base.clone();
+        let same_ptr = Arc::clone(str_path.get_entry(&base).unwrap());
+        str_path.set_entry_if_changed(&mut fields, &same_ptr);
+        assert!(fields.ptr_eq(&base));
+
+        // 2. Distinct-Arc bit-equal value is a zero-detach no-op that retains the existing handle.
+        let distinct_equal_src = FieldMap::from([("str".to_string(), Value::string("same"))]);
+        let distinct_equal_entry = distinct_equal_src.get_entry("str").unwrap();
+        assert!(!Arc::ptr_eq(&same_ptr, distinct_equal_entry));
+        str_path.set_entry_if_changed(&mut fields, distinct_equal_entry);
+        assert!(fields.ptr_eq(&base));
+        assert!(Arc::ptr_eq(str_path.get_entry(&fields).unwrap(), &same_ptr));
+
+        // 3. Integer(1) vs Double(1.0) replaces the entry while sharing untouched siblings.
+        let mut int_to_dbl = base.clone();
+        let dbl_one_src = FieldMap::from([("int_one".to_string(), Value::double(1.0))]);
+        let dbl_one_entry = dbl_one_src.get_entry("int_one").unwrap();
+        int_one_path.set_entry_if_changed(&mut int_to_dbl, dbl_one_entry);
+        assert!(!int_to_dbl.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            int_one_path.get_entry(&int_to_dbl).unwrap(),
+            dbl_one_entry
+        ));
+        assert!(
+            int_one_path
+                .get_value(&int_to_dbl)
+                .unwrap()
+                .storage_eq(&Value::double(1.0))
+        );
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            int_to_dbl.get_entry("untouched").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base["nested"].as_map().unwrap().get_entry("keep").unwrap(),
+            int_to_dbl["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap()
+        ));
+
+        // 4. Double(-0.0) vs Double(+0.0) replaces the entry and preserves +0.0 bits.
+        let mut zero_flip = base.clone();
+        let pos_zero_src = FieldMap::from([("neg_zero".to_string(), Value::double(0.0))]);
+        let pos_zero_entry = pos_zero_src.get_entry("neg_zero").unwrap();
+        neg_zero_path.set_entry_if_changed(&mut zero_flip, pos_zero_entry);
+        assert!(!zero_flip.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            neg_zero_path.get_entry(&zero_flip).unwrap(),
+            pos_zero_entry
+        ));
+        assert_eq!(
+            neg_zero_path
+                .get_value(&zero_flip)
+                .unwrap()
+                .as_double()
+                .unwrap()
+                .to_bits(),
+            0.0_f64.to_bits()
+        );
+
+        // 5. Changed value replaces the leaf handle while sharing untouched siblings.
+        let mut changed = base.clone();
+        let changed_src = FieldMap::from([("str".to_string(), Value::string("updated"))]);
+        let changed_entry = changed_src.get_entry("str").unwrap();
+        str_path.set_entry_if_changed(&mut changed, changed_entry);
+        assert!(!changed.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            str_path.get_entry(&changed).unwrap(),
+            changed_entry
+        ));
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            changed.get_entry("untouched").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base["nested"].as_map().unwrap().get_entry("keep").unwrap(),
+            changed["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap()
+        ));
+
+        // 6. Non-map intermediate is replaced with a map and receives the shared entry handle.
+        let mut non_map = base.clone();
+        let child_src = FieldMap::from([("child".to_string(), Value::boolean(true))]);
+        let child_entry = child_src.get_entry("child").unwrap();
+        non_map_child_path.set_entry_if_changed(&mut non_map, child_entry);
+        assert!(!non_map.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            non_map_child_path.get_entry(&non_map).unwrap(),
+            child_entry
+        ));
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            non_map.get_entry("untouched").unwrap()
+        ));
+        assert!(
+            base["nested"]
+                .as_map()
+                .unwrap()
+                .ptr_eq(non_map["nested"].as_map().unwrap())
+        );
+
+        // 7. Distinct NaN bit patterns replace the entry and preserve exact bits.
+        let mut nan_flip = base.clone();
+        let other_nan = f64::from_bits(0x7ff8_0000_0000_0002);
+        let nan_src = FieldMap::from([("nan_val".to_string(), Value::double(other_nan))]);
+        let nan_entry = nan_src.get_entry("nan_val").unwrap();
+        nan_path.set_entry_if_changed(&mut nan_flip, nan_entry);
+        assert!(!nan_flip.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            nan_path.get_entry(&nan_flip).unwrap(),
+            nan_entry
+        ));
+        assert_eq!(
+            nan_path
+                .get_value(&nan_flip)
+                .unwrap()
+                .as_double()
+                .unwrap()
+                .to_bits(),
+            other_nan.to_bits()
+        );
+
+        // 8. Vector intermediate is replaced with a map holding the shared child entry.
+        let mut vec_overwrite = base.clone();
+        let vec_child_src = FieldMap::from([("value".to_string(), Value::integer(42))]);
+        let vec_child_entry = vec_child_src.get_entry("value").unwrap();
+        vec_child_path.set_entry_if_changed(&mut vec_overwrite, vec_child_entry);
+        assert!(!vec_overwrite.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            vec_child_path.get_entry(&vec_overwrite).unwrap(),
+            vec_child_entry
+        ));
     }
 
     #[gtest]

@@ -13,6 +13,8 @@
 > 2. `unchangedDeepClonedLogicalBytes <= unchangedLogicalBytes`
 > 3. `comparedLogicalBytes - unchangedLogicalBytes == changed_top_level_logical_bytes`
 > 4. `comparedDeepClonedLogicalBytes - unchangedDeepClonedLogicalBytes == unshared_bytes_in_changed_top_level_fields`
+>
+> Caveat: `PairState::Paired` pairs `ArrayValue` elements strictly positionally only when lengths match (`usage_summary.rs`), falling back to `Unshared` on length changes or shifts; this conservatively over-estimates `comparedDeepClonedLogicalBytes` for `ArrayUnion`/`ArrayRemove`/reordered arrays whose map elements share `FieldMap::ptr_eq`, while preserving all four invariants (see [`crates/emulator-database/src/README.md`](../../crates/emulator-database/src/README.md)).
 
 ## Overview
 

@@ -667,15 +667,7 @@ fn apply_updates(
     let mut fields = existing_fields.cloned().unwrap_or_default();
     for field_path in mask {
         match field_path.get_entry(&updated_values) {
-            Some(new_entry) => {
-                let unchanged = field_path.get_entry(&fields).is_some_and(|cur_entry| {
-                    Arc::ptr_eq(cur_entry, new_entry)
-                        || cur_entry.value().storage_eq(new_entry.value())
-                });
-                if !unchanged {
-                    field_path.set_entry(&mut fields, Arc::clone(new_entry));
-                }
-            }
+            Some(new_entry) => field_path.set_entry_if_changed(&mut fields, new_entry),
             None => {
                 field_path.delete(&mut fields);
             }

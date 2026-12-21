@@ -27,8 +27,12 @@ const DOC_UPDATE_TIME_TAG: u32 = 4;
 /// A Firestore document (`google.firestore.v1.Document`).
 ///
 /// Bound via `prost-build`'s `.extern_path` so top-level document fields use copy-on-write
-/// [`FieldMap`] storage across MVCC versions and reads while preserving bit-exact protobuf wire
-/// and ProtoJSON contracts.
+/// [`FieldMap`] storage across MVCC versions and reads while preserving ProtoJSON contracts.
+/// On the protobuf wire, valid Firestore [`Value`](crate::google::firestore::v1::Value)s
+/// (`value_type: Some(_)`) match `prost-derive` byte-for-byte; invalid empty
+/// `Value { value_type: None }` intentionally emits tag 2 with length 0 (`0x12 0x00`), matching
+/// `protoc` message-presence semantics rather than
+/// `prost::encoding::hash_map::encode_with_default`'s omission (both decode identically).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Document {
@@ -162,16 +166,65 @@ mod tests {
         update_time: Option<Timestamp>,
     }
 
-    #[gtest]
-    fn document_wire_matches_prost_derive_for_non_empty_values() {
-        let ref_empty = ProstRefDocument::default();
-        expect_eq!(ref_empty.encoded_len(), 0);
-        expect_eq!(ref_empty.encode_to_vec(), Vec::<u8>::new());
+    fn assert_doc_matches_ref(doc: &Document, ref_doc: &ProstRefDocument) {
+        expect_eq!(doc.name, ref_doc.name);
+        expect_eq!(doc.create_time, ref_doc.create_time);
+        expect_eq!(doc.update_time, ref_doc.update_time);
+        expect_eq!(doc.fields.len(), ref_doc.fields.len());
+        for (k, v) in &ref_doc.fields {
+            expect_true!(doc.fields.get(k).is_some_and(|got| got.storage_eq(v)));
+        }
+    }
 
+    #[gtest]
+    fn document_wire_differential_against_prost_derive() {
+        // 1. Empty message.
+        let empty_ref = ProstRefDocument::default();
+        let empty_doc = Document::default();
+        expect_eq!(empty_doc.encoded_len(), empty_ref.encoded_len());
+        expect_eq!(empty_doc.encode_to_vec(), empty_ref.encode_to_vec());
+        expect_eq!(empty_ref.encode_to_vec(), Vec::<u8>::new());
+        assert_doc_matches_ref(
+            &Document::decode(empty_ref.encode_to_vec().as_slice()).unwrap(),
+            &empty_ref,
+        );
+        assert_doc_matches_ref(
+            &empty_doc,
+            &ProstRefDocument::decode(empty_doc.encode_to_vec().as_slice()).unwrap(),
+        );
+
+        // 2. Metadata fields (name, create_time, update_time).
+        let ts1 = Timestamp {
+            seconds: 1_700_000_000,
+            nanos:   123_456_789,
+        };
+        let ts2 = Timestamp {
+            seconds: 1_700_000_010,
+            nanos:   987_654_321,
+        };
+        let meta_ref = ProstRefDocument {
+            name: "projects/p/databases/(default)/documents/c/meta".to_string(),
+            fields: HashMap::new(),
+            create_time: Some(ts1),
+            update_time: Some(ts2),
+        };
+        let meta_doc = Document {
+            name: meta_ref.name.clone(),
+            fields: FieldMap::new(),
+            create_time: meta_ref.create_time,
+            update_time: meta_ref.update_time,
+        };
+        expect_eq!(meta_doc.encoded_len(), meta_ref.encoded_len());
+        expect_eq!(meta_doc.encode_to_vec(), meta_ref.encode_to_vec());
+
+        // 3. Single-entry cases: empty key, short keys, and >= 128-byte varints (200-byte key/val).
+        let long_key = "k".repeat(200);
+        let long_val = "v".repeat(200);
         for (k, v) in [
             ("", Value::integer(1)),
             ("a", Value::integer(1)),
             ("name_key", Value::string("hello")),
+            (long_key.as_str(), Value::string(long_val.as_str())),
         ] {
             let mut ref_doc = ProstRefDocument::default();
             ref_doc.fields.insert(k.to_string(), v.clone());
@@ -180,6 +233,156 @@ mod tests {
             expect_eq!(doc.encoded_len(), ref_doc.encoded_len());
             expect_eq!(doc.encode_to_vec(), ref_doc.encode_to_vec());
         }
+
+        // 4. Large tier (40 entries): encoded_len parity + bidirectional cross-decode (raw byte
+        //    order may differ because HashSet and HashMap iteration orders are unspecified).
+        let mut large_ref = ProstRefDocument {
+            name: "projects/p/databases/(default)/documents/c/large".to_string(),
+            fields: HashMap::new(),
+            create_time: Some(ts1),
+            update_time: Some(ts2),
+        };
+        let mut large_doc = Document {
+            name: large_ref.name.clone(),
+            fields: FieldMap::new(),
+            create_time: Some(ts1),
+            update_time: Some(ts2),
+        };
+        for i in 0..40 {
+            let k = format!("field_{i:02}");
+            let v = if i % 2 == 0 {
+                Value::integer(i)
+            } else {
+                Value::double(i as f64 + 0.5)
+            };
+            large_ref.fields.insert(k.clone(), v.clone());
+            large_doc.fields.insert(k, v);
+        }
+        expect_eq!(large_doc.encoded_len(), large_ref.encoded_len());
+        let doc_wire = large_doc.encode_to_vec();
+        let ref_wire = large_ref.encode_to_vec();
+        expect_eq!(doc_wire.len(), ref_wire.len());
+        let ref_from_doc = ProstRefDocument::decode(doc_wire.as_slice()).unwrap();
+        let doc_from_ref = Document::decode(ref_wire.as_slice()).unwrap();
+        assert_doc_matches_ref(&large_doc, &ref_from_doc);
+        assert_doc_matches_ref(&doc_from_ref, &large_ref);
+        expect_true!(Value::fields_storage_eq(
+            &doc_from_ref.fields,
+            &large_doc.fields
+        ));
+
+        // 5. Duplicate keys (last-wins parity).
+        let mut dup_wire = Vec::new();
+        dup_wire.extend_from_slice(&encode_raw_doc_map_entry(
+            Some("dup"),
+            Some(&Value::integer(1)),
+        ));
+        dup_wire.extend_from_slice(&encode_raw_doc_map_entry(
+            Some("dup"),
+            Some(&Value::double(1.0)),
+        ));
+        let dup_ref = ProstRefDocument::decode(dup_wire.as_slice()).unwrap();
+        let dup_doc = Document::decode(dup_wire.as_slice()).unwrap();
+        assert_doc_matches_ref(&dup_doc, &dup_ref);
+        expect_true!(dup_doc.fields["dup"].storage_eq(&Value::double(1.0)));
+
+        // 6. Invalid UTF-8 keys (both return Err).
+        let mut bad_utf8_entry = Vec::new();
+        encode_key(1, WireType::LengthDelimited, &mut bad_utf8_entry);
+        encode_varint(2, &mut bad_utf8_entry);
+        bad_utf8_entry.extend_from_slice(&[0xff, 0xfe]);
+        message::encode(2, &Value::integer(1), &mut bad_utf8_entry);
+        let mut bad_utf8_wire = Vec::new();
+        encode_key(
+            DOC_FIELDS_TAG,
+            WireType::LengthDelimited,
+            &mut bad_utf8_wire,
+        );
+        encode_varint(bad_utf8_entry.len() as u64, &mut bad_utf8_wire);
+        bad_utf8_wire.extend_from_slice(&bad_utf8_entry);
+        expect_that!(Document::decode(bad_utf8_wire.as_slice()), err(anything()));
+        expect_that!(
+            ProstRefDocument::decode(bad_utf8_wire.as_slice()),
+            err(anything())
+        );
+
+        // 7. Truncated map entries at every prefix cut (both return Err).
+        let full_entry_wire = encode_raw_doc_map_entry(Some("abc"), Some(&Value::integer(42)));
+        for cut in 1..full_entry_wire.len() {
+            expect_that!(
+                Document::decode(&full_entry_wire[..cut]),
+                err(anything()),
+                "cut={cut}"
+            );
+            expect_that!(
+                ProstRefDocument::decode(&full_entry_wire[..cut]),
+                err(anything()),
+                "cut={cut}"
+            );
+        }
+
+        // 8. Merge into already-populated messages (name, fields, create_time, update_time).
+        let mut merge_doc = Document {
+            name: "old_name".to_string(),
+            fields: FieldMap::from([
+                ("stay".to_string(), Value::integer(1)),
+                ("overwrite".to_string(), Value::string("old")),
+            ]),
+            create_time: Some(Timestamp {
+                seconds: 100,
+                nanos:   0,
+            }),
+            update_time: Some(Timestamp {
+                seconds: 200,
+                nanos:   0,
+            }),
+        };
+        let mut merge_ref = ProstRefDocument {
+            name: "old_name".to_string(),
+            fields: HashMap::from([
+                ("stay".to_string(), Value::integer(1)),
+                ("overwrite".to_string(), Value::string("old")),
+            ]),
+            create_time: Some(Timestamp {
+                seconds: 100,
+                nanos:   0,
+            }),
+            update_time: Some(Timestamp {
+                seconds: 200,
+                nanos:   0,
+            }),
+        };
+        let delta = ProstRefDocument {
+            name: "new_name".to_string(),
+            fields: HashMap::from([
+                ("overwrite".to_string(), Value::string("new")),
+                ("added".to_string(), Value::boolean(true)),
+            ]),
+            create_time: Some(Timestamp {
+                seconds: 0,
+                nanos:   500,
+            }),
+            update_time: Some(Timestamp {
+                seconds: 0,
+                nanos:   900,
+            }),
+        };
+        let delta_wire = delta.encode_to_vec();
+        merge_doc.merge(delta_wire.as_slice()).unwrap();
+        merge_ref.merge(delta_wire.as_slice()).unwrap();
+        assert_doc_matches_ref(&merge_doc, &merge_ref);
+
+        // Merging a fields-only delta preserves existing name, create_time, and update_time.
+        let fields_only_delta = ProstRefDocument {
+            name: String::new(),
+            fields: HashMap::from([("extra".to_string(), Value::integer(9))]),
+            create_time: None,
+            update_time: None,
+        };
+        let fields_only_wire = fields_only_delta.encode_to_vec();
+        merge_doc.merge(fields_only_wire.as_slice()).unwrap();
+        merge_ref.merge(fields_only_wire.as_slice()).unwrap();
+        assert_doc_matches_ref(&merge_doc, &merge_ref);
     }
 
     fn encode_raw_doc_map_entry(key: Option<&str>, val: Option<&Value>) -> Vec<u8> {

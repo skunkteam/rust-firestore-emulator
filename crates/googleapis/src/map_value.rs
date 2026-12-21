@@ -1028,7 +1028,7 @@ mod tests {
         expect_eq!(format!("{small:?}"), "Vector { dims: 1, prefix: [4.5] }");
 
         let empty_dbg = format!("{:?}", MapValue::default());
-        expect_eq!(empty_dbg, "MapValue { fields: FieldMap { inner: None } }");
+        expect_eq!(empty_dbg, "MapValue { fields: {} }");
     }
 
     #[gtest]
