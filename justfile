@@ -7,7 +7,7 @@
 # just watch                    - Watch and re-run all default checks on file change
 # just [watch] test [crate]     - Run tests on workspace (including --no-default-features and doctests) or the specified crate (run `just test` without a crate to include cross-crate black-box suites in `emulator-tests`)
 # just [watch] cov [crate]      - Generate line/region coverage summary via cargo-llvm-cov + nextest
-# just mutants <crate> <file>   - Run file-scoped mutation testing in ./tmp/mutants using the `mutants` nextest profile
+# just mutants <crate> <file> [args..] - Run file-scoped mutation testing in ./tmp/mutants across non-bench crates (pass --test-package <crate> for crate-only)
 # just [watch] clippy [crate]   - Run Clippy on workspace or the specified crate
 # just [watch] lint [crate]     - Run Clippy on workspace or the specified crate (includes `sdk-lint` and `ui-check` when crate is omitted or 'all')
 # just [watch] sdk-lint         - Lint and type-check the TypeScript conformance test suite (ESLint, Prettier, tsc)
@@ -87,7 +87,7 @@ cov target="all":
     mkdir -p ./tmp/cov
     TMPDIR="{{ justfile_directory() }}/tmp/cov" cargo llvm-cov nextest {{ if target == "all" { "--workspace --exclude emulator-bench" } else { "--package " + target } }} --ignore-filename-regex '(OUT_DIR|google\.firestore\.v1\.rs|ui_assets\.rs|crates[\\/]emulator-(tests|bench)[\\/])'
 
-# Run file-scoped mutation testing with scratch artifacts isolated in ./tmp/mutants
+# Run file-scoped mutation testing across non-bench crates in `.cargo/mutants.toml` (pass `--test-package <crate>` for crate-only) with scratch artifacts in ./tmp/mutants
 mutants crate file *args:
     mkdir -p ./tmp/mutants
     TMPDIR="{{ justfile_directory() }}/tmp/mutants" NEXTEST_PROFILE=mutants cargo mutants --package {{ crate }} --file {{ file }} --output ./tmp/mutants {{ args }}
