@@ -1,6 +1,16 @@
 import { CollectionReference, DocumentReference, Timestamp } from '@google-cloud/firestore';
 import { setTimeout as sleep } from 'timers/promises';
-import { callRawStreamRpc, callRawUnaryRpc, connection, editions, expectRpcCode, readData, readDataRef, writeData } from './utils';
+import {
+    callRawStreamRpc,
+    callRawUnaryRpc,
+    connection,
+    editions,
+    expectRpcCode,
+    notImplementedInJava,
+    readData,
+    readDataRef,
+    writeData,
+} from './utils';
 
 const PROJECT_ID = 'firestore-test-406503';
 const ONE_HOUR_MS = 60 * 60 * 1_000;
@@ -448,7 +458,13 @@ async function runTransactionTtlSuiteForEdition(fs: Edition): Promise<void> {
     }
 }
 
-describe('Transaction TTL expiration and GC', () => {
+// Java emulator non-conformance: expired transactions reject with 3 INVALID_ARGUMENT instead of
+// Cloud Firestore and the Rust emulator's retryable 10 ABORTED (breaking SDK runTransaction
+// auto-retry on expiry), lack Wound-Wait retry lineage priority inheritance, and use fixed
+// 60s/120s idle timeouts without fast-TTL env overrides.
+const describeTtl = notImplementedInJava ? describe.skip : describe;
+
+describeTtl('Transaction TTL expiration and GC', () => {
     test.concurrent.each(editions)(
         '$description: expires idle RW/RO transactions, releases pessimistic locks, preserves retry lineage priority, and resets idle TTL on activity',
         async fs => {

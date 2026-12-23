@@ -1,6 +1,6 @@
 import { FieldValue, Timestamp } from '@google-cloud/firestore';
 import { range } from 'lodash';
-import { ConcurrentTest, editions, readData, writeData } from './utils';
+import { ConcurrentTest, connection, editions, readData, writeData } from './utils';
 
 describe.each(editions)('$description', fs => {
     describe('readonly transactions', () => {
@@ -169,9 +169,19 @@ describe.each(editions)('$description', fs => {
             const future = Timestamp.fromMillis(Date.now() + 60_000);
             const negative = Timestamp.fromMillis(-1000);
 
-            await expect(fs.firestore.runTransaction(txn => txn.get(docRef), { readOnly: true, readTime: future })).rejects.toThrow(
-                /3 INVALID_ARGUMENT/,
-            );
+            if (connection === 'JAVA EMULATOR') {
+                // Java emulator non-conformance: blocks until a future readTime elapses instead of
+                // rejecting immediately with 3 INVALID_ARGUMENT like Cloud Firestore and the Rust emulator.
+                const shortFuture = Timestamp.fromMillis(Date.now() + 500);
+                const started = Date.now();
+                const snap = await fs.firestore.runTransaction(txn => txn.get(docRef), { readOnly: true, readTime: shortFuture });
+                expect(snap.exists).toBeFalse();
+                expect(Date.now() - started).toBeGreaterThanOrEqual(400);
+            } else {
+                await expect(fs.firestore.runTransaction(txn => txn.get(docRef), { readOnly: true, readTime: future })).rejects.toThrow(
+                    /3 INVALID_ARGUMENT/,
+                );
+            }
 
             await expect(fs.firestore.runTransaction(txn => txn.get(docRef), { readOnly: true, readTime: negative })).rejects.toThrow(
                 /3 INVALID_ARGUMENT/,

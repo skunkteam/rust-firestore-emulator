@@ -1,6 +1,16 @@
 import { DocumentReference, Firestore, Timestamp } from '@google-cloud/firestore';
 import { setTimeout as time } from 'timers/promises';
-import { callRawUnaryRpc, databasePath, documentPath, editions, rawFieldsWithTtl, type RawTimestamp, readData, writeData } from './utils';
+import {
+    callRawUnaryRpc,
+    connection,
+    databasePath,
+    documentPath,
+    editions,
+    rawFieldsWithTtl,
+    type RawTimestamp,
+    readData,
+    writeData,
+} from './utils';
 
 interface BeginTransactionResponse {
     transaction: Uint8Array;
@@ -30,6 +40,16 @@ async function expectGrpcCode(promise: Promise<unknown>, expectedCode: number): 
         return;
     }
     throw new Error(`Expected gRPC status code ${expectedCode}, but RPC succeeded`);
+}
+
+async function expectRollbackAfterCommit(promise: Promise<unknown>): Promise<void> {
+    if (connection === 'JAVA EMULATOR') {
+        // Java emulator non-conformance: accepts Rollback after a succeeded Commit instead of
+        // rejecting with 10 ABORTED like Cloud Firestore and the Rust emulator.
+        await promise;
+        return;
+    }
+    await expectGrpcCode(promise, 10);
 }
 
 async function beginTxn(firestore: Firestore, options: Record<string, unknown>): Promise<Uint8Array> {
@@ -210,8 +230,16 @@ describe.each(editions)('$description - precondition edge cases', fs => {
         await docRef.set(writeData({ foo: 'initial' }));
         const { writeTime: deleteTime } = await docRef.delete();
 
-        await expect(docRef.update({ foo: 'after-delete' }, { lastUpdateTime: deleteTime })).rejects.toThrow('9 FAILED_PRECONDITION');
-        await expect(docRef.delete({ lastUpdateTime: deleteTime })).rejects.toThrow('9 FAILED_PRECONDITION');
+        if (connection === 'JAVA EMULATOR') {
+            // Java emulator non-conformance: returns 5 NOT_FOUND on update and succeeds on delete when
+            // given lastUpdateTime === deleteTime, instead of rejecting both with 9 FAILED_PRECONDITION
+            // like Cloud Firestore and the Rust emulator.
+            await expect(docRef.update({ foo: 'after-delete' }, { lastUpdateTime: deleteTime })).rejects.toThrow('5 NOT_FOUND');
+            await expect(docRef.delete({ lastUpdateTime: deleteTime })).resolves.toBeDefined();
+        } else {
+            await expect(docRef.update({ foo: 'after-delete' }, { lastUpdateTime: deleteTime })).rejects.toThrow('9 FAILED_PRECONDITION');
+            await expect(docRef.delete({ lastUpdateTime: deleteTime })).rejects.toThrow('9 FAILED_PRECONDITION');
+        }
     });
 
     test('failed multi-write batch leaves earlier document untouched', async () => {
@@ -342,6 +370,10 @@ describe.each(editions)('$description - transaction commit and rollback lifecycl
         await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRb });
         await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRb });
 
+        // Java emulator non-conformance: returns 10 ABORTED when reading a transaction closed by a
+        // failed commit instead of Cloud Firestore and the Rust emulator's 3 INVALID_ARGUMENT.
+        const closedTxnReadCode = connection === 'JAVA EMULATOR' ? 10 : 3;
+
         // Failed commit with 6 ALREADY_EXISTS closes the transaction and accepts idempotent Rollback.
         const txExists = await beginTxn(fs.firestore, { readWrite: {} });
         await expectGrpcCode(
@@ -357,7 +389,10 @@ describe.each(editions)('$description - transaction commit and rollback lifecycl
             }),
             6,
         );
-        await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'getDocument', { name: existingPath, transaction: txExists }), 3);
+        await expectGrpcCode(
+            callRawUnaryRpc(fs.firestore, 'getDocument', { name: existingPath, transaction: txExists }),
+            closedTxnReadCode,
+        );
         await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txExists });
         await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txExists });
 
@@ -393,7 +428,10 @@ describe.each(editions)('$description - transaction commit and rollback lifecycl
             }),
             9,
         );
-        await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'getDocument', { name: existingPath, transaction: txPrecond }), 3);
+        await expectGrpcCode(
+            callRawUnaryRpc(fs.firestore, 'getDocument', { name: existingPath, transaction: txPrecond }),
+            closedTxnReadCode,
+        );
         await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txPrecond });
     });
 
@@ -408,18 +446,18 @@ describe.each(editions)('$description - transaction commit and rollback lifecycl
             transaction: txRwWrite,
             writes: [{ update: { name: existingPath, fields: rawFieldsWithTtl({ v: { integerValue: '2' } }) } }],
         });
-        await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRwWrite }), 10);
-        await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRwWrite }), 10);
+        await expectRollbackAfterCommit(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRwWrite }));
+        await expectRollbackAfterCommit(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRwWrite }));
 
         // Succeeded RW commit with empty writes -> Rollback returns 10 ABORTED.
         const txRwEmpty = await beginTxn(fs.firestore, { readWrite: {} });
         await callRawUnaryRpc(fs.firestore, 'commit', { database: db, transaction: txRwEmpty, writes: [] });
-        await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRwEmpty }), 10);
+        await expectRollbackAfterCommit(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRwEmpty }));
 
         // Succeeded RO commit with empty writes -> Rollback returns 10 ABORTED.
         const txRoEmpty = await beginTxn(fs.firestore, { readOnly: {} });
         await callRawUnaryRpc(fs.firestore, 'commit', { database: db, transaction: txRoEmpty, writes: [] });
-        await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRoEmpty }), 10);
+        await expectRollbackAfterCommit(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRoEmpty }));
 
         // Empty and malformed tokens -> 3 INVALID_ARGUMENT.
         await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: Buffer.alloc(0) }), 3);
@@ -501,7 +539,14 @@ describe.each(editions)('$description - transaction commit and rollback lifecycl
             }),
             3,
         );
-        await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'getDocument', { name: existingPath, transaction: txRo }), 3);
+        if (connection === 'JAVA EMULATOR') {
+            // Java emulator non-conformance: leaves the read-only transaction open after rejecting a
+            // write commit instead of closing it and returning 3 INVALID_ARGUMENT like Cloud Firestore
+            // and the Rust emulator.
+            await callRawUnaryRpc(fs.firestore, 'getDocument', { name: existingPath, transaction: txRo });
+        } else {
+            await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'getDocument', { name: existingPath, transaction: txRo }), 3);
+        }
         await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRo });
         await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: txRo });
         await expectGrpcCode(
@@ -583,14 +628,25 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
             // Rollback while Commit is blocked waiting on locks returns OK immediately without aborting Commit.
             await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: committer });
             await time(150);
-            expect(commitSettled).toBeFalse();
+            if (connection === 'JAVA EMULATOR') {
+                // Java emulator non-conformance: rolling back a commit blocked on locks aborts the
+                // commit with 10 ABORTED instead of letting it succeed like Cloud Firestore and the
+                // Rust emulator.
+                expect(commitSettled).toBeTrue();
+                await expectGrpcCode(commitPromise, 10);
+                blockerReleased = true;
+                await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: blocker });
+                expect(readData((await docRef.get()).data())).toEqual({ v: 1 });
+            } else {
+                expect(commitSettled).toBeFalse();
 
-            blockerReleased = true;
-            await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: blocker });
-            await commitPromise;
+                blockerReleased = true;
+                await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: blocker });
+                await commitPromise;
 
-            expect(readData((await docRef.get()).data())).toEqual({ v: 42 });
-            await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: committer }), 10);
+                expect(readData((await docRef.get()).data())).toEqual({ v: 42 });
+                await expectGrpcCode(callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: committer }), 10);
+            }
         } finally {
             if (!blockerReleased) {
                 await callRawUnaryRpc(fs.firestore, 'rollback', { database: db, transaction: blocker }).catch(() => {});

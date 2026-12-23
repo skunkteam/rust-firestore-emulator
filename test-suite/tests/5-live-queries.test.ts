@@ -353,26 +353,36 @@ describe.each(editions)('$description', fs => {
                                     ...extra,
                                 },
                             });
-                            const { beforeRemove, remove } = await stream.collectUntilRemove();
-                            expect(beforeRemove.some(m => m.targetChange?.targetChangeType === 'ADD')).toBe(false);
-                            expect(remove.targetIds).toEqual([1]);
-                            expect(remove.cause?.code).toBe(3);
+                            if (connection === 'JAVA EMULATOR') {
+                                // Java emulator non-conformance: ignores invalid readTime/resumeToken and
+                                // emits ADD -> RESET -> full snapshot instead of TargetChange(REMOVE, code = 3)
+                                // like Cloud Firestore and the Rust emulator.
+                                const batch = await stream.collectBatch();
+                                expect(batch.addedTargets).toEqual([1]);
+                                expect(batch.wasReset).toBe(true);
+                                expect(batch.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                            } else {
+                                const { beforeRemove, remove } = await stream.collectUntilRemove();
+                                expect(beforeRemove.some(m => m.targetChange?.targetChangeType === 'ADD')).toBe(false);
+                                expect(remove.targetIds).toEqual([1]);
+                                expect(remove.cause?.code).toBe(3);
 
-                            // Stream stays open after REMOVE and accepts a subsequent valid addTarget.
-                            await time(30);
-                            expect(stream.ended).toBe(false);
-                            expect(stream.streamError).toBeUndefined();
+                                // Stream stays open after REMOVE and accepts a subsequent valid addTarget.
+                                await time(30);
+                                expect(stream.ended).toBe(false);
+                                expect(stream.streamError).toBeUndefined();
 
-                            await stream.writeRequest({
-                                database,
-                                addTarget: {
-                                    targetId: 1,
-                                    query: proto,
-                                },
-                            });
-                            const recovered = await stream.collectBatch();
-                            expect(recovered.addedTargets).toEqual([1]);
-                            expect(recovered.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                                await stream.writeRequest({
+                                    database,
+                                    addTarget: {
+                                        targetId: 1,
+                                        query: proto,
+                                    },
+                                });
+                                const recovered = await stream.collectBatch();
+                                expect(recovered.addedTargets).toEqual([1]);
+                                expect(recovered.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                            }
                         } finally {
                             await stream.close();
                         }
@@ -390,39 +400,48 @@ describe.each(editions)('$description', fs => {
                             readTime: { seconds: futureSeconds, nanos: 0 },
                         },
                     });
-                    const { beforeRemove, remove } = await futureStream.collectUntilRemove('future-rt-remove');
-                    expect(beforeRemove[0]?.targetChange?.targetChangeType).toBe('ADD');
-                    expect(beforeRemove.some(m => m.targetChange?.targetChangeType === 'NO_CHANGE')).toBe(true);
-                    expect(remove.targetIds).toEqual([1]);
-                    expect(remove.cause?.code).toBe(3);
-                    expect(futureStream.ended).toBe(false);
-                    expect(futureStream.streamError).toBeUndefined();
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: ignores future readTime and emits ADD -> RESET ->
+                        // full snapshot instead of ADD -> NO_CHANGE -> REMOVE(code = 3).
+                        const batch = await futureStream.collectBatch();
+                        expect(batch.addedTargets).toEqual([1]);
+                        expect(batch.wasReset).toBe(true);
+                        expect(batch.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                    } else {
+                        const { beforeRemove, remove } = await futureStream.collectUntilRemove('future-rt-remove');
+                        expect(beforeRemove[0]?.targetChange?.targetChangeType).toBe('ADD');
+                        expect(beforeRemove.some(m => m.targetChange?.targetChangeType === 'NO_CHANGE')).toBe(true);
+                        expect(remove.targetIds).toEqual([1]);
+                        expect(remove.cause?.code).toBe(3);
+                        expect(futureStream.ended).toBe(false);
+                        expect(futureStream.streamError).toBeUndefined();
 
-                    // Cloud retires targetId 1 after a future readTime ADD -> REMOVE sequence,
-                    // whereas the Rust emulator resets the target slot and reuses targetId 1.
-                    const recoverTargetId = connection === 'CLOUD FIRESTORE' ? 2 : 1;
-                    await futureStream.writeRequest({
-                        database,
-                        addTarget: {
+                        // Cloud retires targetId 1 after a future readTime ADD -> REMOVE sequence,
+                        // whereas the Rust emulator resets the target slot and reuses targetId 1.
+                        const recoverTargetId = connection === 'CLOUD FIRESTORE' ? 2 : 1;
+                        await futureStream.writeRequest({
+                            database,
+                            addTarget: {
+                                targetId: recoverTargetId,
+                                query: proto,
+                            },
+                        });
+                        // Future `readTime` pushes the stream watermark past `now`, so Cloud emits
+                        // `ADD -> DocumentChange -> CURRENT` on target 2 without guaranteeing a stream-global `NO_CHANGE`.
+                        const recovered = await futureStream.collectBatch({
+                            label: 'future-rt-recover',
                             targetId: recoverTargetId,
-                            query: proto,
-                        },
-                    });
-                    // Future `readTime` pushes the stream watermark past `now`, so Cloud emits
-                    // `ADD -> DocumentChange -> CURRENT` on target 2 without guaranteeing a stream-global `NO_CHANGE`.
-                    const recovered = await futureStream.collectBatch({
-                        label: 'future-rt-recover',
-                        targetId: recoverTargetId,
-                        stopOnCurrent: true,
-                    });
-                    expect(recovered.addedTargets).toEqual([recoverTargetId]);
-                    expect(recovered.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                            stopOnCurrent: true,
+                        });
+                        expect(recovered.addedTargets).toEqual([recoverTargetId]);
+                        expect(recovered.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                    }
                 } finally {
                     await futureStream.close();
                 }
 
-                // Empty resumeToken falls back to full initial snapshot (`target.reset` on Rust
-                // emits TargetChange(RESET), whereas Cloud Firestore omits RESET on initial snapshots).
+                // Empty resumeToken falls back to full initial snapshot (both emulators emit
+                // TargetChange(RESET), whereas Cloud Firestore omits RESET on initial snapshots).
                 const emptyStream = await RawQueryListenStream.open(fs.firestore, 'resume-empty-token');
                 try {
                     await emptyStream.writeRequest({
@@ -435,7 +454,7 @@ describe.each(editions)('$description', fs => {
                     });
                     const batch = await emptyStream.collectBatch();
                     expect(batch.addedTargets).toEqual([1]);
-                    expect(batch.wasReset).toBe(connection === 'RUST EMULATOR');
+                    expect(batch.wasReset).toBe(connection !== 'CLOUD FIRESTORE');
                     expect(batch.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
                 } finally {
                     await emptyStream.close();
@@ -479,15 +498,29 @@ describe.each(editions)('$description', fs => {
                     });
                     const bNoChange = await noChangeStream.collectBatch();
                     expect(bNoChange.addedTargets).toEqual([1]);
-                    expect(bNoChange.wasReset).toBe(false);
-                    expect(bNoChange.changedDocs).toEqual([]);
-                    expectExistenceFilterCount(bNoChange.existenceFilterCount, 2);
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: ignores resumeToken and resets with full snapshot.
+                        expect(bNoChange.wasReset).toBe(true);
+                        expect(bNoChange.changedDocs.map(d => shortDocId(d.name ?? '')).sort()).toEqual(['d1', 'd2']);
+                    } else {
+                        expect(bNoChange.wasReset).toBe(false);
+                        expect(bNoChange.changedDocs).toEqual([]);
+                        expectExistenceFilterCount(bNoChange.existenceFilterCount, 2);
+                    }
 
                     await coll.doc('d1').update({ v: 10 });
                     const liveUpdate = await noChangeStream.collectBatch({ requireChanges: true });
-                    expect(liveUpdate.wasReset).toBe(false);
-                    expect(liveUpdate.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
-                    expect(liveUpdate.changedDocs[0].fields?.v?.integerValue).toBe('10');
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: keeps sending RESET + full snapshot even on
+                        // subsequent live updates after a resumeToken target.
+                        expect(liveUpdate.wasReset).toBe(true);
+                        expect(liveUpdate.changedDocs.map(d => shortDocId(d.name ?? '')).sort()).toEqual(['d1', 'd2']);
+                        expect(liveUpdate.changedDocs.find(d => shortDocId(d.name ?? '') === 'd1')?.fields?.v?.integerValue).toBe('10');
+                    } else {
+                        expect(liveUpdate.wasReset).toBe(false);
+                        expect(liveUpdate.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                        expect(liveUpdate.changedDocs[0].fields?.v?.integerValue).toBe('10');
+                    }
                     assert(liveUpdate.resumeToken && liveUpdate.resumeToken.length > 0);
                     tok1 = liveUpdate.resumeToken;
                 } finally {
@@ -505,15 +538,30 @@ describe.each(editions)('$description', fs => {
                         addTarget: { targetId: 1, query: proto, resumeToken: tok1 },
                     });
                     const bUpd = await updStream.collectBatch();
-                    expect(bUpd.wasReset).toBe(false);
-                    expect(bUpd.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d2']);
-                    expect(bUpd.changedDocs[0].fields?.v?.integerValue).toBe('20');
-                    expectExistenceFilterCount(bUpd.existenceFilterCount, 2, !fs.enterprise);
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: ignores resumeToken and resets with full snapshot.
+                        expect(bUpd.wasReset).toBe(true);
+                        expect(bUpd.changedDocs.map(d => shortDocId(d.name ?? '')).sort()).toEqual(['d1', 'd2']);
+                        expect(bUpd.changedDocs.find(d => shortDocId(d.name ?? '') === 'd2')?.fields?.v?.integerValue).toBe('20');
+                    } else {
+                        expect(bUpd.wasReset).toBe(false);
+                        expect(bUpd.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d2']);
+                        expect(bUpd.changedDocs[0].fields?.v?.integerValue).toBe('20');
+                        expectExistenceFilterCount(bUpd.existenceFilterCount, 2, !fs.enterprise);
+                    }
 
                     await coll.doc('d1').update({ v: 11 });
                     const liveD1 = await updStream.collectBatch({ requireChanges: true });
-                    expect(liveD1.wasReset).toBe(false);
-                    expect(liveD1.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: keeps sending RESET + full snapshot even on
+                        // subsequent live updates after a resumeToken target.
+                        expect(liveD1.wasReset).toBe(true);
+                        expect(liveD1.changedDocs.map(d => shortDocId(d.name ?? '')).sort()).toEqual(['d1', 'd2']);
+                        expect(liveD1.changedDocs.find(d => shortDocId(d.name ?? '') === 'd1')?.fields?.v?.integerValue).toBe('11');
+                    } else {
+                        expect(liveD1.wasReset).toBe(false);
+                        expect(liveD1.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                    }
                     assert(liveD1.resumeToken && liveD1.resumeToken.length > 0);
                     tok2 = liveD1.resumeToken;
                 } finally {
@@ -530,8 +578,14 @@ describe.each(editions)('$description', fs => {
                         addTarget: { targetId: 1, query: proto, resumeToken: tok2 },
                     });
                     const bCreate = await createStream.collectBatch();
-                    expect(bCreate.wasReset).toBe(false);
-                    expect(bCreate.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d3']);
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: ignores resumeToken and resets with full snapshot.
+                        expect(bCreate.wasReset).toBe(true);
+                        expect(bCreate.changedDocs.map(d => shortDocId(d.name ?? '')).sort()).toEqual(['d1', 'd2', 'd3']);
+                    } else {
+                        expect(bCreate.wasReset).toBe(false);
+                        expect(bCreate.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d3']);
+                    }
                     assert(bCreate.resumeToken && bCreate.resumeToken.length > 0);
                     tok3 = bCreate.resumeToken;
                 } finally {
@@ -551,22 +605,28 @@ describe.each(editions)('$description', fs => {
                         addTarget: { targetId: 1, query: proto, resumeToken: tok3 },
                     });
                     const bExit = await exitStream.collectBatch();
-                    expect(bExit.wasReset).toBe(false);
-                    expect(bExit.changedDocs).toEqual([]);
-                    if (connection === 'RUST EMULATOR') {
-                        if (fs.enterprise) {
-                            expect(bExit.removedDocsViaChange.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
-                        } else {
-                            expect(bExit.removedDocsViaChange).toEqual([]);
-                            expect(bExit.existenceFilterCount).toBe(2);
-                        }
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: ignores resumeToken and resets with full snapshot.
+                        expect(bExit.wasReset).toBe(true);
+                        expect(bExit.changedDocs.map(d => shortDocId(d.name ?? '')).sort()).toEqual(['d2', 'd3']);
                     } else {
-                        expect(bExit.removedDocsViaChange.length > 0 || bExit.existenceFilterCount !== undefined).toBeTrue();
-                        if (bExit.removedDocsViaChange.length > 0) {
-                            expect(bExit.removedDocsViaChange.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
-                        }
-                        if (bExit.existenceFilterCount !== undefined) {
-                            expect(bExit.existenceFilterCount).toBe(2);
+                        expect(bExit.wasReset).toBe(false);
+                        expect(bExit.changedDocs).toEqual([]);
+                        if (connection === 'RUST EMULATOR') {
+                            if (fs.enterprise) {
+                                expect(bExit.removedDocsViaChange.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                            } else {
+                                expect(bExit.removedDocsViaChange).toEqual([]);
+                                expect(bExit.existenceFilterCount).toBe(2);
+                            }
+                        } else {
+                            expect(bExit.removedDocsViaChange.length > 0 || bExit.existenceFilterCount !== undefined).toBeTrue();
+                            if (bExit.removedDocsViaChange.length > 0) {
+                                expect(bExit.removedDocsViaChange.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+                            }
+                            if (bExit.existenceFilterCount !== undefined) {
+                                expect(bExit.existenceFilterCount).toBe(2);
+                            }
                         }
                     }
                     assert(bExit.resumeToken && bExit.resumeToken.length > 0);
@@ -585,17 +645,23 @@ describe.each(editions)('$description', fs => {
                         addTarget: { targetId: 1, query: proto, resumeToken: tok4 },
                     });
                     const bDel = await delStream.collectBatch();
-                    expect(bDel.wasReset).toBe(false);
-                    expect(bDel.changedDocs).toEqual([]);
-                    if (connection === 'RUST EMULATOR') {
-                        expect(bDel.existenceFilterCount).toBe(1);
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: ignores resumeToken and resets with full snapshot.
+                        expect(bDel.wasReset).toBe(true);
+                        expect(bDel.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d2']);
                     } else {
-                        expect(bDel.deletedDocs.length > 0 || bDel.existenceFilterCount !== undefined).toBeTrue();
-                        if (bDel.deletedDocs.length > 0) {
-                            expect(bDel.deletedDocs.map(shortDocId)).toEqual(['d3']);
-                        }
-                        if (bDel.existenceFilterCount !== undefined) {
+                        expect(bDel.wasReset).toBe(false);
+                        expect(bDel.changedDocs).toEqual([]);
+                        if (connection === 'RUST EMULATOR') {
                             expect(bDel.existenceFilterCount).toBe(1);
+                        } else {
+                            expect(bDel.deletedDocs.length > 0 || bDel.existenceFilterCount !== undefined).toBeTrue();
+                            if (bDel.deletedDocs.length > 0) {
+                                expect(bDel.deletedDocs.map(shortDocId)).toEqual(['d3']);
+                            }
+                            if (bDel.existenceFilterCount !== undefined) {
+                                expect(bDel.existenceFilterCount).toBe(1);
+                            }
                         }
                     }
                 } finally {
@@ -681,7 +747,8 @@ describe.each(editions)('$description', fs => {
                         addTarget: { targetId: 1, query: proto, readTime: toProtoTimestamp(tBefore) },
                     });
                     const bBefore = await beforeStream.collectBatch();
-                    expect(bBefore.wasReset).toBe(false);
+                    // Java emulator non-conformance: ignores historical readTime and emits RESET.
+                    expect(bBefore.wasReset).toBe(connection === 'JAVA EMULATOR');
                     expect(bBefore.docs.map(d => shortDocId(d.name ?? ''))).toEqual(['d2']);
                 } finally {
                     await beforeStream.close();
@@ -697,13 +764,22 @@ describe.each(editions)('$description', fs => {
                         addTarget: { targetId: 1, query: proto, readTime: toProtoTimestamp(tAfterD2) },
                     });
                     const bLate = await lateStream.collectBatch();
-                    expect(bLate.wasReset).toBe(false);
-                    expect(bLate.changedDocs).toEqual([]);
-                    expectExistenceFilterCount(bLate.existenceFilterCount, 1);
+                    if (connection === 'JAVA EMULATOR') {
+                        // Java emulator non-conformance: ignores historical readTime and emits RESET with
+                        // the full current snapshot instead of suppressing unchanged d2.
+                        expect(bLate.wasReset).toBe(true);
+                        expect(bLate.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d2']);
+                    } else {
+                        expect(bLate.wasReset).toBe(false);
+                        expect(bLate.changedDocs).toEqual([]);
+                        expectExistenceFilterCount(bLate.existenceFilterCount, 1);
+                    }
 
                     await coll.doc('d2').update({ v: 200 });
                     const live = await lateStream.collectBatch({ requireChanges: true });
-                    expect(live.wasReset).toBe(false);
+                    // Java emulator non-conformance: keeps emitting RESET on live updates after a
+                    // readTime target instead of streaming incremental deltas.
+                    expect(live.wasReset).toBe(connection === 'JAVA EMULATOR');
                     expect(live.changedDocs.map(d => shortDocId(d.name ?? ''))).toEqual(['d2']);
                     expect(live.changedDocs[0].fields?.v?.integerValue).toBe('200');
                 } finally {

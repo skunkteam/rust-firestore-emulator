@@ -344,10 +344,9 @@ describe.each(editions)('$description', fs => {
                 const maxMicroRaw = { timestampValue: { seconds: '253402300799', nanos: 999_999_000 } };
                 const maxNanoRaw = { timestampValue: { seconds: '253402300799', nanos: 999_999_999 } };
 
-                // Cloud Firestore truncates sub-microsecond nanoseconds toward zero to microseconds on
-                // storage; non-Cloud targets (Rust and Java emulators) preserve full nanosecond
-                // precision.
-                const expectedMaxNanoNanos = connection === 'CLOUD FIRESTORE' ? 999_999_000 : 999_999_999;
+                // Cloud Firestore (and the Java emulator) truncate sub-microsecond nanoseconds toward zero
+                // to microseconds on storage; the Rust emulator currently preserves full nanosecond precision.
+                const expectedMaxNanoNanos = connection === 'RUST EMULATOR' ? 999_999_999 : 999_999_000;
 
                 const commitRef = fs.collection.doc();
                 await callRawUnaryRpc(fs.firestore, 'commit', {
