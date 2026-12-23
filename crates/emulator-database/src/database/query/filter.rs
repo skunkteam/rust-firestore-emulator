@@ -498,9 +498,10 @@ impl TryFrom<structured_query::unary_filter::Operator> for UnaryOperator {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use googleapis::google::{firestore::v1::Value, protobuf::Timestamp};
+    use googleapis::{
+        FieldMap,
+        google::{firestore::v1::Value, protobuf::Timestamp},
+    };
     use googletest::prelude::*;
 
     use super::{FieldFilter, FieldOperator};
@@ -512,7 +513,7 @@ mod tests {
             name: "projects/p/databases/d/documents/col/doc".parse().unwrap(),
             create_time: Timestamp::default(),
             update_time: Timestamp::default(),
-            fields: HashMap::from([
+            fields: FieldMap::from([
                 ("count".to_string(), Value::integer(42)),
                 ("big".to_string(), Value::integer(i64::MAX)),
                 (
@@ -561,7 +562,7 @@ mod tests {
             name: "projects/p/databases/d/documents/col/nan".parse().unwrap(),
             create_time: Timestamp::default(),
             update_time: Timestamp::default(),
-            fields: HashMap::from([("val".to_string(), Value::double(f64::NAN))]),
+            fields: FieldMap::from([("val".to_string(), Value::double(f64::NAN))]),
         };
         let nan_in_filter = FieldFilter {
             field: "val".parse().unwrap(),
@@ -664,22 +665,21 @@ mod tests {
 
     #[gtest]
     fn field_filter_edition_null_nan_missing_and_array_operators() {
-        let make_doc = |fields: HashMap<String, Value>| StoredDocumentVersion {
+        let make_doc = |fields: FieldMap| StoredDocumentVersion {
             name: "projects/p/databases/d/documents/col/doc".parse().unwrap(),
             create_time: Timestamp::default(),
             update_time: Timestamp::default(),
             fields,
         };
-        let eval_doc =
-            |fields: HashMap<String, Value>, op: FieldOperator, rhs: Value, ent: bool| {
-                let doc = make_doc(fields);
-                FieldFilter {
-                    field: "v".parse().unwrap(),
-                    op,
-                    value: rhs,
-                }
-                .eval(&doc, ent)
-            };
+        let eval_doc = |fields: FieldMap, op: FieldOperator, rhs: Value, ent: bool| {
+            let doc = make_doc(fields);
+            FieldFilter {
+                field: "v".parse().unwrap(),
+                op,
+                value: rhs,
+            }
+            .eval(&doc, ent)
+        };
 
         // Missing field across all 10 operators: only NotEqual and NotIn match on Enterprise.
         let all_ops = [
@@ -707,12 +707,12 @@ mod tests {
             ),
         ];
         for (op, rhs, ent_expected) in all_ops {
-            assert!(!eval_doc(HashMap::new(), op, rhs.clone(), false));
-            assert_eq!(eval_doc(HashMap::new(), op, rhs, true), ent_expected);
+            assert!(!eval_doc(FieldMap::new(), op, rhs.clone(), false));
+            assert_eq!(eval_doc(FieldMap::new(), op, rhs, true), ent_expected);
         }
 
         // Range comparisons (`<`, `<=`, `>`, `>=`) and Standard null/NaN exclusion.
-        let one = HashMap::from([("v".to_string(), Value::integer(1))]);
+        let one = FieldMap::from([("v".to_string(), Value::integer(1))]);
         assert!(eval_doc(
             one.clone(),
             FieldOperator::LessThan,
@@ -768,8 +768,8 @@ mod tests {
             true
         ));
 
-        let null_doc = HashMap::from([("v".to_string(), Value::null())]);
-        let nan_doc = HashMap::from([("v".to_string(), Value::double(f64::NAN))]);
+        let null_doc = FieldMap::from([("v".to_string(), Value::null())]);
+        let nan_doc = FieldMap::from([("v".to_string(), Value::double(f64::NAN))]);
         assert!(!eval_doc(
             null_doc.clone(),
             FieldOperator::LessThanOrEqual,
@@ -870,7 +870,7 @@ mod tests {
             true
         ));
 
-        let neg_zero_doc = HashMap::from([("v".to_string(), Value::double(-0.0))]);
+        let neg_zero_doc = FieldMap::from([("v".to_string(), Value::double(-0.0))]);
         assert!(eval_doc(
             neg_zero_doc.clone(),
             FieldOperator::Equal,
@@ -965,11 +965,11 @@ mod tests {
         ));
 
         // ArrayContains & ArrayContainsAny with null, NaN, nested NaN map, and cross-type numerics.
-        let nested_nan = Value::map(HashMap::from([(
+        let nested_nan = Value::map(FieldMap::from([(
             "nested".to_string(),
             Value::double(f64::NAN),
         )]));
-        let arr_doc = HashMap::from([(
+        let arr_doc = FieldMap::from([(
             "v".to_string(),
             Value::array(vec![
                 Value::null(),
@@ -1200,7 +1200,7 @@ mod tests {
                 .unwrap(),
             create_time: Default::default(),
             update_time: Default::default(),
-            fields: HashMap::new(),
+            fields: FieldMap::new(),
         };
 
         for is_enterprise in [false, true] {

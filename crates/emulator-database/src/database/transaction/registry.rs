@@ -2101,11 +2101,14 @@ mod tests {
     }
 
     fn upsert_write(name: &str, v: i64) -> googleapis::google::firestore::v1::Write {
-        use googleapis::google::firestore::v1::{Document, Value, Write, write};
+        use googleapis::{
+            FieldMap,
+            google::firestore::v1::{Document, Value, Write, write},
+        };
         Write {
             operation: Some(write::Operation::Update(Document {
                 name: doc_ref(name).to_string(),
-                fields: HashMap::from([("v".to_string(), Value::integer(v))]),
+                fields: FieldMap::from([("v".to_string(), Value::integer(v))]),
                 ..Default::default()
             })),
             ..Default::default()

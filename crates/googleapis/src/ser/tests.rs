@@ -5,7 +5,10 @@ use serde_json::json;
 use time::macros::datetime;
 
 use super::*;
-use crate::timestamp_ext::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
+use crate::{
+    FieldMap,
+    timestamp_ext::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS},
+};
 
 #[gtest]
 fn roundtrip_all_11_storable_value_variants() {
@@ -156,7 +159,7 @@ fn document_and_structured_query_roundtrip() {
     let ts: Timestamp = datetime!(2026-11-10 12:00:00 UTC).into();
     let doc = Document {
         name: "projects/p/databases/(default)/documents/users/alice".to_string(),
-        fields: HashMap::from([("age".to_string(), Value::integer(30))]),
+        fields: FieldMap::from([("age".to_string(), Value::integer(30))]),
         create_time: Some(ts),
         update_time: Some(ts),
     };
@@ -389,7 +392,7 @@ fn vector_map_and_document_serialize_keys_deterministically_and_preserve_neg_zer
 
     let doc = Document {
         name: "projects/p/databases/(default)/documents/items/v1".to_string(),
-        fields: HashMap::from([
+        fields: FieldMap::from([
             ("zeta".to_string(), Value::integer(1)),
             ("embedding".to_string(), vec_val.clone()),
             ("alpha".to_string(), Value::string("first")),
@@ -411,6 +414,42 @@ fn vector_map_and_document_serialize_keys_deterministically_and_preserve_neg_zer
 
     let parsed_doc: Document = serde_json::from_str(&doc_json).unwrap();
     expect_true!(Value::fields_storage_eq(&doc.fields, &parsed_doc.fields));
+
+    // Large (> 32 keys) Document & MapValue serialize deterministically sorted and handle
+    // last-wins duplicate JSON keys.
+    let mut large_fields = FieldMap::new();
+    for i in (0..40).rev() {
+        large_fields.insert(format!("f_{i:02}"), Value::integer(i));
+    }
+    let large_doc = Document {
+        name: "projects/p/databases/(default)/documents/items/large".to_string(),
+        fields: large_fields.clone(),
+        create_time: None,
+        update_time: None,
+    };
+    let large_doc_json = serde_json::to_string(&large_doc).unwrap();
+    let mut prev_pos = 0;
+    for i in 0..40 {
+        let pos = large_doc_json.find(&format!(r#""f_{i:02}""#)).unwrap();
+        expect_gt!(pos, prev_pos);
+        prev_pos = pos;
+    }
+    let parsed_large_doc: Document = serde_json::from_str(&large_doc_json).unwrap();
+    expect_true!(Value::fields_storage_eq(
+        &large_doc.fields,
+        &parsed_large_doc.fields
+    ));
+
+    let large_map_val = Value::map(large_fields);
+    let large_map_json = serde_json::to_string(&large_map_val).unwrap();
+    let parsed_large_map: Value = serde_json::from_str(&large_map_json).unwrap();
+    expect_true!(large_map_val.storage_eq(&parsed_large_map));
+
+    let dup_map: MapValue =
+        serde_json::from_str(r#"{"fields":{"a":{"integerValue":"1"},"a":{"doubleValue":1.0}}}"#)
+            .unwrap();
+    expect_eq!(dup_map.as_fields().unwrap().len(), 1);
+    expect_true!(dup_map.as_fields().unwrap()["a"].storage_eq(&Value::double(1.0)));
 }
 
 #[gtest]
@@ -1410,7 +1449,7 @@ fn aggregation_query_request_and_response_roundtrip() {
     let roundtrip_resp: RunAggregationQueryResponse = serde_json::from_value(resp_json).unwrap();
     expect_eq!(roundtrip_resp.transaction, resp.transaction);
     expect_eq!(roundtrip_resp.read_time, resp.read_time);
-    expect_true!(Value::fields_storage_eq(
+    expect_true!(Value::hash_map_storage_eq(
         &roundtrip_resp.result.unwrap().aggregate_fields,
         &resp.result.unwrap().aggregate_fields
     ));
@@ -1849,7 +1888,7 @@ fn aggregation_result_sorted_and_empty_aggregate_fields() {
     expect_that!(encoded, contains_substring(r#""integerValue":"99""#));
 
     let decoded: AggregationResult = serde_json::from_str(&encoded).unwrap();
-    expect_true!(Value::fields_storage_eq(
+    expect_true!(Value::hash_map_storage_eq(
         &decoded.aggregate_fields,
         &result.aggregate_fields
     ));
@@ -2124,7 +2163,8 @@ mod proptests {
         fn proptest_document_protojson_roundtrip(
             col in "[a-d]{1,4}",
             doc_id in "[a-z0-9]{1,6}",
-            fields in prop::collection::hash_map("[a-f]{1,4}", arb_storable_value(), 0..6),
+            fields in prop::collection::hash_map("[a-f]{1,4}", arb_storable_value(), 0..6)
+                .prop_map(crate::FieldMap::from),
             create_time in prop::option::of(arb_valid_timestamp()),
             update_time in prop::option::of(arb_valid_timestamp()),
         ) {

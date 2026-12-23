@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use emulator_database::reference::{CollectionRef, DocumentRef, RootRef};
 use googleapis::{
-    doc, fields,
+    FieldMap, doc, fields,
     google::{
         firestore::v1::{
             BatchGetDocumentsRequest, BeginTransactionRequest, CommitRequest, Document,
@@ -566,7 +566,7 @@ pub(crate) fn and_filter(filters: Vec<Filter>) -> Filter {
 #[must_use]
 pub(crate) fn update_write(
     doc_name: String,
-    fields: HashMap<String, Value>,
+    fields: impl Into<FieldMap>,
     mask: Option<Vec<&str>>,
 ) -> Write {
     Write {
@@ -577,7 +577,7 @@ pub(crate) fn update_write(
         current_document: None,
         operation: Some(write::Operation::Update(Document {
             name: doc_name,
-            fields,
+            fields: fields.into(),
             create_time: None,
             update_time: None,
         })),

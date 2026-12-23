@@ -42,7 +42,7 @@ pub(super) fn execute(
             match target {
                 FieldReference::DocumentName => doc.name.clear(),
                 FieldReference::FieldPath(path) => {
-                    path.delete_value(&mut doc.fields);
+                    let _ = path.delete(&mut doc.fields);
                 }
             }
         }

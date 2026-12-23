@@ -1,12 +1,12 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
     convert::Infallible,
     fmt::{Display, Write},
     str::FromStr,
+    sync::Arc,
 };
 
-use googleapis::google::firestore::v1::*;
+use googleapis::{FieldEntry, FieldMap, google::firestore::v1::*};
 use itertools::{Itertools, PeekingNext};
 
 use super::document::StoredDocumentVersion;
@@ -147,36 +147,87 @@ impl FieldPath {
     }
 
     /// Walk the path as represented by this [`FieldPath`] into the given object fields and return
+    /// the [`FieldEntry`] handle found at the end of the path, if any. Also returns [`None`] if
+    /// any intermediate value was absent or not an object.
+    pub fn get_entry<'a>(&self, fields: &'a FieldMap) -> Option<&'a Arc<FieldEntry>> {
+        let (last, prefix) = self.0.split_last()?;
+        let mut cur = fields;
+        for seg in prefix {
+            cur = cur.get(seg)?.as_map()?;
+        }
+        cur.get_entry(last)
+    }
+
+    /// Walk the path as represented by this [`FieldPath`] into the given object fields and return
     /// the value found at the end of the path, if any. Also returns [`None`] if any intermediate
     /// value was absent or not an object.
-    pub fn get_value<'a>(&self, fields: &'a HashMap<String, Value>) -> Option<&'a Value> {
-        let (first, rest) = self.0.split_first()?;
-        rest.iter()
-            .try_fold(fields.get(first)?, |prev, key| prev.as_map()?.get(key))
+    pub fn get_value<'a>(&self, fields: &'a FieldMap) -> Option<&'a Value> {
+        self.get_entry(fields).map(|entry| entry.value())
     }
 
     /// Walk the path as represented by this [`FieldPath`] into the given object, making sure all
     /// intermediate steps are objects, setting the end of the path to the given value.
-    pub fn set_value(&self, fields: &mut HashMap<String, Value>, new_value: Value) {
-        self.transform_value(fields, |_| new_value);
+    pub fn set_value(&self, fields: &mut FieldMap, new_value: Value) {
+        descend_map_mut(fields, &self.0, |leaf_fields, last| {
+            leaf_fields.insert(last.to_owned(), new_value);
+        });
     }
 
-    /// Walk the path as represented by this [`FieldPath`] into the given object and takes the value
-    /// that is found at the end of the path if any. Also returns [`None`] if any intermediate
-    /// value was absent or not an object.
-    pub fn delete_value(&self, fields: &mut HashMap<String, Value>) -> Option<Value> {
-        match &self.0[..] {
-            [] => unreachable!("FieldPath always has at least one segment"),
-            [key] => fields.remove(key),
-            segments => delete_value_segments(fields, segments),
+    /// Walk the path as represented by this [`FieldPath`] into the given object, making sure all
+    /// intermediate steps are objects, inserting a shared [`FieldEntry`] handle at the end of the
+    /// path without detaching ancestors if the exact handle is already present.
+    pub(crate) fn set_entry(&self, fields: &mut FieldMap, entry: Arc<FieldEntry>) {
+        if let Some(last) = self.0.last() {
+            debug_assert_eq!(entry.key(), last);
         }
+        if self
+            .get_entry(fields)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &entry))
+        {
+            return;
+        }
+        self.insert_entry_at_path(fields, entry);
+    }
+
+    /// Walk the path as represented by this [`FieldPath`] into the given object, making sure all
+    /// intermediate steps are objects, inserting a shared [`FieldEntry`] handle at the end of the
+    /// path only if absent or not bit-equal (`Arc::ptr_eq` or [`Value::storage_eq`]). Unchanged
+    /// paths return without detaching ancestors or cloning `entry`.
+    pub(crate) fn set_entry_if_changed(&self, fields: &mut FieldMap, entry: &Arc<FieldEntry>) {
+        if let Some(last) = self.0.last() {
+            debug_assert_eq!(entry.key(), last);
+        }
+        if self
+            .get_entry(fields)
+            .is_some_and(|cur| Arc::ptr_eq(cur, entry) || cur.value().storage_eq(entry.value()))
+        {
+            return;
+        }
+        self.insert_entry_at_path(fields, Arc::clone(entry));
+    }
+
+    fn insert_entry_at_path(&self, fields: &mut FieldMap, entry: Arc<FieldEntry>) {
+        descend_map_mut(fields, &self.0, |leaf_fields, last| {
+            debug_assert_eq!(entry.key(), last);
+            leaf_fields.insert_entry(entry);
+        });
+    }
+
+    /// Walk the path as represented by this [`FieldPath`] into the given object and remove the
+    /// entry found at the end of the path if present, returning `true` if an entry was removed.
+    /// Absent paths and non-map intermediates return `false` without detaching shared maps.
+    pub fn delete(&self, fields: &mut FieldMap) -> bool {
+        if self.get_value(fields).is_none() {
+            return false;
+        }
+        delete_segments(fields, &self.0)
     }
 
     /// Walk the path as represented by this [`FieldPath`] into the given object and transform the
     /// value that is found at the end of the path (if any) using the given function.
     pub fn transform_value(
         &self,
-        fields: &mut HashMap<String, Value>,
+        fields: &mut FieldMap,
         transform: impl FnOnce(Option<Value>) -> Value,
     ) {
         let Ok(()) =
@@ -185,60 +236,60 @@ impl FieldPath {
 
     pub fn try_transform_value<E>(
         &self,
-        fields: &mut HashMap<String, Value>,
+        fields: &mut FieldMap,
         transform: impl FnOnce(Option<Value>) -> Result<Value, E>,
     ) -> Result<(), E> {
-        match &self.0[..] {
-            [] => unreachable!("FieldPath always has at least one segment"),
-            [key] => {
-                let new_value = transform(fields.remove(key))?;
-                fields.insert(key.clone(), new_value);
-                Ok(())
-            }
-            segments => try_transform_segments(fields, segments, transform),
-        }
+        try_transform_segments(fields, &self.0, transform)
     }
 }
 
-fn delete_value_segments(
-    fields: &mut HashMap<String, Value>,
-    segments: &[String],
-) -> Option<Value> {
+fn delete_segments(fields: &mut FieldMap, segments: &[String]) -> bool {
     match segments {
         [] => unreachable!("FieldPath always has at least one segment"),
-        [last] => fields.remove(last),
+        [last] => fields.remove_entry(last).is_some(),
         [head, tail @ ..] => fields
-            .get_mut(head)?
-            .with_map_mut(|nested| delete_value_segments(nested, tail))?,
+            .with_value_mut(head, |child| {
+                child.with_map_mut(|nested| delete_segments(nested, tail))
+            })
+            .flatten()
+            .unwrap_or(false),
+    }
+}
+
+fn descend_map_mut<R>(
+    fields: &mut FieldMap,
+    segments: &[String],
+    f: impl FnOnce(&mut FieldMap, &str) -> R,
+) -> R {
+    match segments {
+        [] => unreachable!("FieldPath always has at least one segment"),
+        [last] => f(fields, last),
+        [head, tail @ ..] => {
+            let is_map = fields.get(head).is_some_and(|cur| cur.as_map().is_some());
+            if !is_map {
+                fields.insert(head.clone(), Value::map(FieldMap::new()));
+            }
+            fields
+                .with_value_mut(head, |child| {
+                    child
+                        .with_map_mut(|nested| descend_map_mut(nested, tail, f))
+                        .expect("non-map values were just replaced with an empty map")
+                })
+                .expect("missing intermediate was just inserted")
+        }
     }
 }
 
 fn try_transform_segments<E>(
-    fields: &mut HashMap<String, Value>,
+    fields: &mut FieldMap,
     segments: &[String],
     transform: impl FnOnce(Option<Value>) -> Result<Value, E>,
 ) -> Result<(), E> {
-    match segments {
-        [] => unreachable!("FieldPath always has at least one segment"),
-        [last] => {
-            let new_value = transform(fields.remove(last))?;
-            fields.insert(last.clone(), new_value);
-            Ok(())
-        }
-        [head, tail @ ..] => {
-            let child = fields
-                .entry(head.clone())
-                .and_modify(|cur| {
-                    if cur.as_map().is_none() {
-                        *cur = Value::map(Default::default());
-                    }
-                })
-                .or_insert_with(|| Value::map(Default::default()));
-            child
-                .with_map_mut(|nested| try_transform_segments(nested, tail, transform))
-                .expect("non-map values were just replaced with an empty map")
-        }
-    }
+    descend_map_mut(fields, segments, |leaf_fields, last| {
+        let new_value = transform(leaf_fields.remove_value(last))?;
+        leaf_fields.insert(last.to_owned(), new_value);
+        Ok(())
+    })
 }
 
 impl FromStr for FieldPath {
@@ -532,7 +583,7 @@ mod tests {
 
     #[gtest]
     fn vector_is_not_traversed_or_mutated_as_map() {
-        let mut fields = HashMap::from([("embedding".to_string(), Value::vector([1.0, 2.0]))]);
+        let mut fields = FieldMap::from([("embedding".to_string(), Value::vector([1.0, 2.0]))]);
 
         let emb_path: FieldPath = "embedding".parse().unwrap();
         let value_subpath: FieldPath = "embedding.value".parse().unwrap();
@@ -546,8 +597,8 @@ mod tests {
         assert_that!(value_subpath.get_value(&fields), none());
         assert_that!(type_subpath.get_value(&fields), none());
 
-        assert_that!(value_subpath.delete_value(&mut fields), none());
-        assert_that!(type_subpath.delete_value(&mut fields), none());
+        assert!(!value_subpath.delete(&mut fields));
+        assert!(!type_subpath.delete(&mut fields));
         assert_that!(
             emb_path.get_value(&fields),
             some(eq(&Value::vector([1.0, 2.0])))
@@ -566,7 +617,7 @@ mod tests {
         );
         assert_that!(
             emb_path.get_value(&fields),
-            some(eq(&Value::map(HashMap::from([(
+            some(eq(&Value::map(FieldMap::from([(
                 "nested".to_string(),
                 Value::string("via_try")
             )]))))
@@ -581,18 +632,19 @@ mod tests {
         nested_subpath.set_value(&mut fields, Value::string("replaced"));
         assert_that!(
             emb_path.get_value(&fields),
-            some(eq(&Value::map(HashMap::from([(
+            some(eq(&Value::map(FieldMap::from([(
                 "nested".to_string(),
                 Value::string("replaced")
             )]))))
         );
 
-        // Top-level delete removes and returns the Vector atomically.
+        // Top-level delete removes the Vector atomically.
         emb_path.set_value(&mut fields, Value::vector([5.0, 6.0]));
         assert_that!(
-            emb_path.delete_value(&mut fields),
+            emb_path.get_value(&fields),
             some(eq(&Value::vector([5.0, 6.0])))
         );
+        assert!(emb_path.delete(&mut fields));
         assert_that!(emb_path.get_value(&fields), none());
     }
 
@@ -601,11 +653,11 @@ mod tests {
         use googleapis::{VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY};
 
         // 1. Deleting `"extra"` from an ExtraneousEntries map re-compacts it into a Vector.
-        let mut fields = HashMap::from([(
+        let mut fields = FieldMap::from([(
             "outer".to_string(),
-            Value::map(HashMap::from([(
+            Value::map(FieldMap::from([(
                 "emb".to_string(),
-                Value::map(HashMap::from([
+                Value::map(FieldMap::from([
                     (
                         VECTOR_MAP_TYPE_KEY.to_string(),
                         Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -621,10 +673,8 @@ mod tests {
         assert!(!fields["outer"].as_map().unwrap()["emb"].is_vector());
 
         let extra_path: FieldPath = "outer.emb.extra".parse().unwrap();
-        assert_that!(
-            extra_path.delete_value(&mut fields),
-            some(eq(&Value::integer(7)))
-        );
+        assert_that!(extra_path.get_value(&fields), some(eq(&Value::integer(7))));
+        assert!(extra_path.delete(&mut fields));
 
         let emb = &fields["outer"].as_map().unwrap()["emb"];
         assert!(emb.is_vector());
@@ -635,9 +685,9 @@ mod tests {
 
         // 2. Transforming `"value"` on a malformed NonDoubleElement vector into valid doubles
         //    re-compacts it into a Vector.
-        let mut malformed_fields = HashMap::from([(
+        let mut malformed_fields = FieldMap::from([(
             "emb".to_string(),
-            Value::map(HashMap::from([
+            Value::map(FieldMap::from([
                 (
                     VECTOR_MAP_TYPE_KEY.to_string(),
                     Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -661,11 +711,11 @@ mod tests {
 
         // 3. Early `Err` in `try_transform_value` still triggers `CompactOnDrop` across ancestor
         //    maps when `"extra"` was already removed before the closure fails.
-        let mut err_fields = HashMap::from([(
+        let mut err_fields = FieldMap::from([(
             "outer".to_string(),
-            Value::map(HashMap::from([(
+            Value::map(FieldMap::from([(
                 "emb".to_string(),
-                Value::map(HashMap::from([
+                Value::map(FieldMap::from([
                     (
                         VECTOR_MAP_TYPE_KEY.to_string(),
                         Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -725,21 +775,21 @@ mod tests {
             name: DocumentRef::new(col.clone(), "empty"),
             create_time: Default::default(),
             update_time: Default::default(),
-            fields: HashMap::new(),
+            fields: FieldMap::new(),
         };
 
         let rich_doc = StoredDocumentVersion {
             name: DocumentRef::new(col, "rich"),
             create_time: Default::default(),
             update_time: Default::default(),
-            fields: HashMap::from([
+            fields: FieldMap::from([
                 ("scalar".to_string(), Value::integer(7)),
                 ("null_field".to_string(), Value::null()),
                 ("embedding".to_string(), Value::vector([1.0, 2.0])),
                 ("arr".to_string(), Value::array(vec![Value::integer(1)])),
                 (
                     "nested".to_string(),
-                    Value::map(HashMap::from([
+                    Value::map(FieldMap::from([
                         ("present".to_string(), Value::string("ok")),
                         ("null_leaf".to_string(), Value::null()),
                         ("x.y".to_string(), Value::boolean(true)),
@@ -795,10 +845,287 @@ mod tests {
         }
     }
 
-    mod proptests {
-        use std::collections::HashMap;
+    #[gtest]
+    fn cow_set_entry_shares_untouched_siblings_and_overwrites_non_map_intermediates() {
+        let mut base = FieldMap::from([
+            ("untouched".to_string(), Value::string("large-payload")),
+            ("non_map".to_string(), Value::string("shared-non-map")),
+            ("vec".to_string(), Value::vector([1.0, 2.0])),
+            (
+                "nested".to_string(),
+                Value::map(FieldMap::from([
+                    ("keep".to_string(), Value::string("keep-val")),
+                    ("leaf".to_string(), Value::integer(1)),
+                ])),
+            ),
+        ]);
 
-        use googleapis::google::firestore::v1::Value;
+        let mut mutated = base.clone();
+        let leaf_path: FieldPath = "nested.leaf".parse().unwrap();
+        let update_src = FieldMap::from([("leaf".to_string(), Value::integer(2))]);
+        let new_entry = Arc::clone(update_src.get_entry("leaf").unwrap());
+        leaf_path.set_entry(&mut mutated, new_entry);
+
+        // Untouched top-level and sibling nested entries remain pointer-shared.
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            mutated.get_entry("untouched").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base["nested"].as_map().unwrap().get_entry("keep").unwrap(),
+            mutated["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap()
+        ));
+        assert_eq!(leaf_path.get_value(&mutated), Some(&Value::integer(2)));
+
+        // Re-inserting the exact same leaf entry handle via set_entry is a zero-detach no-op.
+        let mut no_detach = mutated.clone();
+        let same_leaf = Arc::clone(leaf_path.get_entry(&mutated).unwrap());
+        leaf_path.set_entry(&mut no_detach, same_leaf);
+        assert!(no_detach.ptr_eq(&mutated));
+
+        // Overwriting shared non-map intermediates replaces only those keys without detaching
+        // siblings or breaking vector invariants.
+        let non_map_child: FieldPath = "non_map.child".parse().unwrap();
+        let vec_child: FieldPath = "vec.child".parse().unwrap();
+        non_map_child.set_value(&mut base, Value::integer(10));
+        vec_child.set_value(&mut base, Value::boolean(true));
+
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            mutated.get_entry("untouched").unwrap()
+        ));
+        assert_eq!(non_map_child.get_value(&base), Some(&Value::integer(10)));
+        assert_eq!(vec_child.get_value(&base), Some(&Value::boolean(true)));
+    }
+
+    #[gtest]
+    fn set_entry_if_changed_skips_equal_handles_and_replaces_repr_or_value_changes() {
+        let base = FieldMap::from([
+            ("untouched".to_string(), Value::string("stay")),
+            ("non_map".to_string(), Value::integer(9)),
+            ("vec".to_string(), Value::vector([1.0, 2.0])),
+            (
+                "nested".to_string(),
+                Value::map(FieldMap::from([
+                    ("keep".to_string(), Value::string("sib")),
+                    ("int_one".to_string(), Value::integer(1)),
+                    ("neg_zero".to_string(), Value::double(-0.0)),
+                    (
+                        "nan_val".to_string(),
+                        Value::double(f64::from_bits(0x7ff8_0000_0000_0001)),
+                    ),
+                    ("str".to_string(), Value::string("same")),
+                ])),
+            ),
+        ]);
+
+        let int_one_path: FieldPath = "nested.int_one".parse().unwrap();
+        let neg_zero_path: FieldPath = "nested.neg_zero".parse().unwrap();
+        let nan_path: FieldPath = "nested.nan_val".parse().unwrap();
+        let str_path: FieldPath = "nested.str".parse().unwrap();
+        let non_map_child_path: FieldPath = "non_map.child".parse().unwrap();
+        let vec_child_path: FieldPath = "vec.value".parse().unwrap();
+
+        // 1. Arc::ptr_eq is a zero-detach no-op.
+        let mut fields = base.clone();
+        let same_ptr = Arc::clone(str_path.get_entry(&base).unwrap());
+        str_path.set_entry_if_changed(&mut fields, &same_ptr);
+        assert!(fields.ptr_eq(&base));
+
+        // 2. Distinct-Arc bit-equal value is a zero-detach no-op that retains the existing handle.
+        let distinct_equal_src = FieldMap::from([("str".to_string(), Value::string("same"))]);
+        let distinct_equal_entry = distinct_equal_src.get_entry("str").unwrap();
+        assert!(!Arc::ptr_eq(&same_ptr, distinct_equal_entry));
+        str_path.set_entry_if_changed(&mut fields, distinct_equal_entry);
+        assert!(fields.ptr_eq(&base));
+        assert!(Arc::ptr_eq(str_path.get_entry(&fields).unwrap(), &same_ptr));
+
+        // 3. Integer(1) vs Double(1.0) replaces the entry while sharing untouched siblings.
+        let mut int_to_dbl = base.clone();
+        let dbl_one_src = FieldMap::from([("int_one".to_string(), Value::double(1.0))]);
+        let dbl_one_entry = dbl_one_src.get_entry("int_one").unwrap();
+        int_one_path.set_entry_if_changed(&mut int_to_dbl, dbl_one_entry);
+        assert!(!int_to_dbl.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            int_one_path.get_entry(&int_to_dbl).unwrap(),
+            dbl_one_entry
+        ));
+        assert!(
+            int_one_path
+                .get_value(&int_to_dbl)
+                .unwrap()
+                .storage_eq(&Value::double(1.0))
+        );
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            int_to_dbl.get_entry("untouched").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base["nested"].as_map().unwrap().get_entry("keep").unwrap(),
+            int_to_dbl["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap()
+        ));
+
+        // 4. Double(-0.0) vs Double(+0.0) replaces the entry and preserves +0.0 bits.
+        let mut zero_flip = base.clone();
+        let pos_zero_src = FieldMap::from([("neg_zero".to_string(), Value::double(0.0))]);
+        let pos_zero_entry = pos_zero_src.get_entry("neg_zero").unwrap();
+        neg_zero_path.set_entry_if_changed(&mut zero_flip, pos_zero_entry);
+        assert!(!zero_flip.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            neg_zero_path.get_entry(&zero_flip).unwrap(),
+            pos_zero_entry
+        ));
+        assert_eq!(
+            neg_zero_path
+                .get_value(&zero_flip)
+                .unwrap()
+                .as_double()
+                .unwrap()
+                .to_bits(),
+            0.0_f64.to_bits()
+        );
+
+        // 5. Changed value replaces the leaf handle while sharing untouched siblings.
+        let mut changed = base.clone();
+        let changed_src = FieldMap::from([("str".to_string(), Value::string("updated"))]);
+        let changed_entry = changed_src.get_entry("str").unwrap();
+        str_path.set_entry_if_changed(&mut changed, changed_entry);
+        assert!(!changed.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            str_path.get_entry(&changed).unwrap(),
+            changed_entry
+        ));
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            changed.get_entry("untouched").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base["nested"].as_map().unwrap().get_entry("keep").unwrap(),
+            changed["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap()
+        ));
+
+        // 6. Non-map intermediate is replaced with a map and receives the shared entry handle.
+        let mut non_map = base.clone();
+        let child_src = FieldMap::from([("child".to_string(), Value::boolean(true))]);
+        let child_entry = child_src.get_entry("child").unwrap();
+        non_map_child_path.set_entry_if_changed(&mut non_map, child_entry);
+        assert!(!non_map.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            non_map_child_path.get_entry(&non_map).unwrap(),
+            child_entry
+        ));
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            non_map.get_entry("untouched").unwrap()
+        ));
+        assert!(
+            base["nested"]
+                .as_map()
+                .unwrap()
+                .ptr_eq(non_map["nested"].as_map().unwrap())
+        );
+
+        // 7. Distinct NaN bit patterns replace the entry and preserve exact bits.
+        let mut nan_flip = base.clone();
+        let other_nan = f64::from_bits(0x7ff8_0000_0000_0002);
+        let nan_src = FieldMap::from([("nan_val".to_string(), Value::double(other_nan))]);
+        let nan_entry = nan_src.get_entry("nan_val").unwrap();
+        nan_path.set_entry_if_changed(&mut nan_flip, nan_entry);
+        assert!(!nan_flip.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            nan_path.get_entry(&nan_flip).unwrap(),
+            nan_entry
+        ));
+        assert_eq!(
+            nan_path
+                .get_value(&nan_flip)
+                .unwrap()
+                .as_double()
+                .unwrap()
+                .to_bits(),
+            other_nan.to_bits()
+        );
+
+        // 8. Vector intermediate is replaced with a map holding the shared child entry.
+        let mut vec_overwrite = base.clone();
+        let vec_child_src = FieldMap::from([("value".to_string(), Value::integer(42))]);
+        let vec_child_entry = vec_child_src.get_entry("value").unwrap();
+        vec_child_path.set_entry_if_changed(&mut vec_overwrite, vec_child_entry);
+        assert!(!vec_overwrite.ptr_eq(&base));
+        assert!(Arc::ptr_eq(
+            vec_child_path.get_entry(&vec_overwrite).unwrap(),
+            vec_child_entry
+        ));
+    }
+
+    #[gtest]
+    fn cow_delete_missing_paths_never_detach_and_existing_preserves_siblings() {
+        let base = FieldMap::from([
+            ("untouched".to_string(), Value::string("stay")),
+            ("scalar".to_string(), Value::integer(1)),
+            ("vec".to_string(), Value::vector([1.0, 2.0])),
+            (
+                "nested".to_string(),
+                Value::map(FieldMap::from([
+                    ("keep".to_string(), Value::string("k")),
+                    ("drop".to_string(), Value::string("d")),
+                ])),
+            ),
+        ]);
+
+        let mut fields = base.clone();
+        for missing in [
+            "missing",
+            "missing.deep",
+            "scalar.child",
+            "vec.value",
+            "nested.missing",
+            "nested.keep.deeper",
+        ] {
+            let path: FieldPath = missing.parse().unwrap();
+            assert!(!path.delete(&mut fields));
+            assert!(
+                fields.ptr_eq(&base),
+                "deleting missing path {missing:?} detached shared FieldMap"
+            );
+        }
+
+        let drop_path: FieldPath = "nested.drop".parse().unwrap();
+        assert!(drop_path.delete(&mut fields));
+        assert!(!fields.ptr_eq(&base));
+        assert_eq!(drop_path.get_value(&fields), None);
+        assert!(Arc::ptr_eq(
+            base.get_entry("untouched").unwrap(),
+            fields.get_entry("untouched").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base["nested"].as_map().unwrap().get_entry("keep").unwrap(),
+            fields["nested"]
+                .as_map()
+                .unwrap()
+                .get_entry("keep")
+                .unwrap()
+        ));
+
+        let after_first_delete = fields.clone();
+        assert!(!drop_path.delete(&mut fields));
+        assert!(fields.ptr_eq(&after_first_delete));
+    }
+
+    mod proptests {
+        use googleapis::{FieldMap, google::firestore::v1::Value};
         use proptest::prelude::*;
 
         use super::{DOC_NAME, FieldPath, FieldReference};
@@ -839,13 +1166,13 @@ mod tests {
                 let parsed: FieldPath = encoded.parse().unwrap();
                 prop_assert_eq!(&parsed.0, &segments);
 
-                // Exercise public get_value / set_value / delete_value at the parsed path.
-                let mut root = HashMap::new();
+                // Exercise public get_value / set_value / delete at the parsed path.
+                let mut root = FieldMap::new();
                 parsed.set_value(&mut root, Value::integer(leaf_val));
                 prop_assert_eq!(parsed.get_value(&root), Some(&Value::integer(leaf_val)));
-                let deleted = parsed.delete_value(&mut root);
-                prop_assert_eq!(deleted, Some(Value::integer(leaf_val)));
+                prop_assert!(parsed.delete(&mut root));
                 prop_assert_eq!(parsed.get_value(&root), None);
+                prop_assert!(!parsed.delete(&mut root));
             }
 
             #[test]

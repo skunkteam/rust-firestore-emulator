@@ -8,22 +8,26 @@ use bytes::Bytes;
 use emulator_database::FirestoreProject;
 use emulator_http::RouterBuilder;
 use emulator_tracing::DefaultTracing;
-use googleapis::google::{
-    firestore::v1::{
-        BatchGetDocumentsRequest, BatchWriteRequest, BatchWriteResponse, BeginTransactionRequest,
-        CommitRequest, CreateDocumentRequest, DeleteDocumentRequest, Document, DocumentMask,
-        ExecutePipelineRequest, GetDocumentRequest, ListCollectionIdsRequest,
-        ListCollectionIdsResponse, ListDocumentsRequest, ListDocumentsResponse, ListenRequest,
-        Precondition, RollbackRequest, RunAggregationQueryRequest, RunQueryRequest,
-        StructuredAggregationQuery, Target, TransactionOptions, UpdateDocumentRequest, Value,
-        Write, WriteResult, batch_get_documents_request, execute_pipeline_request,
-        firestore_client::FirestoreClient,
-        get_document_request, list_documents_request, listen_request,
-        run_aggregation_query_request, run_query_request,
-        target::{self, DocumentsTarget, QueryTarget, query_target},
-        transaction_options::{self, ReadOnly, ReadWrite, read_only},
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{
+            BatchGetDocumentsRequest, BatchWriteRequest, BatchWriteResponse,
+            BeginTransactionRequest, CommitRequest, CreateDocumentRequest, DeleteDocumentRequest,
+            Document, DocumentMask, ExecutePipelineRequest, GetDocumentRequest,
+            ListCollectionIdsRequest, ListCollectionIdsResponse, ListDocumentsRequest,
+            ListDocumentsResponse, ListenRequest, Precondition, RollbackRequest,
+            RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery, Target,
+            TransactionOptions, UpdateDocumentRequest, Write, WriteResult,
+            batch_get_documents_request, execute_pipeline_request,
+            firestore_client::FirestoreClient,
+            get_document_request, list_documents_request, listen_request,
+            run_aggregation_query_request, run_query_request,
+            target::{self, DocumentsTarget, QueryTarget, query_target},
+            transaction_options::{self, ReadOnly, ReadWrite, read_only},
+        },
+        protobuf::Timestamp,
     },
-    protobuf::Timestamp,
 };
 use http::{HeaderMap, Method, Request, StatusCode, Uri};
 use serde_json::json;
@@ -234,14 +238,14 @@ impl TestDb {
     pub(crate) async fn put(
         &mut self,
         rel_doc: &str,
-        fields: HashMap<String, Value>,
+        fields: impl Into<FieldMap>,
     ) -> Result<Document, Status> {
         let resp = self
             .grpc
             .update_document(UpdateDocumentRequest {
                 document: Some(Document {
                     name: doc_path(rel_doc),
-                    fields,
+                    fields: fields.into(),
                     create_time: None,
                     update_time: None,
                 }),
@@ -257,7 +261,7 @@ impl TestDb {
     pub(crate) async fn create(
         &mut self,
         rel_doc: &str,
-        fields: HashMap<String, Value>,
+        fields: impl Into<FieldMap>,
     ) -> Result<Document, Status> {
         let (parent, collection_id, document_id) = split_doc_parent_collection_id(rel_doc);
         let resp = self
@@ -268,7 +272,7 @@ impl TestDb {
                 document_id,
                 document: Some(Document {
                     name: String::new(),
-                    fields,
+                    fields: fields.into(),
                     create_time: None,
                     update_time: None,
                 }),
@@ -354,7 +358,7 @@ impl TestDb {
     pub(crate) async fn update(
         &mut self,
         rel_doc: &str,
-        fields: HashMap<String, Value>,
+        fields: impl Into<FieldMap>,
         update_mask: Option<DocumentMask>,
         current_document: Option<Precondition>,
         return_mask: Option<DocumentMask>,
@@ -364,7 +368,7 @@ impl TestDb {
             .update_document(UpdateDocumentRequest {
                 document: Some(Document {
                     name: doc_path(rel_doc),
-                    fields,
+                    fields: fields.into(),
                     create_time: None,
                     update_time: None,
                 }),

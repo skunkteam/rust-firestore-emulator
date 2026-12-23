@@ -1,6 +1,9 @@
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use googleapis::google::firestore::v1::{Document, DocumentMask, Value, structured_query};
+use googleapis::{
+    FieldMap,
+    google::firestore::v1::{Document, DocumentMask, Value, structured_query},
+};
 use itertools::Itertools;
 
 use super::field_path::{FieldPath, FieldReference};
@@ -21,7 +24,7 @@ fn project_fields(
     distance: Option<(&FieldPath, f64)>,
 ) -> Document {
     let mut doc = Document {
-        fields: HashMap::new(),
+        fields: FieldMap::new(),
         create_time: Some(version.create_time),
         update_time: Some(version.update_time),
         name: version.name.to_string(),
@@ -31,9 +34,9 @@ fn project_fields(
             continue;
         };
         if distance.is_none_or(|(dist_path, _)| !sel.starts_with(dist_path))
-            && let Some(val) = sel.get_value(&version.fields)
+            && let Some(entry) = sel.get_entry(&version.fields)
         {
-            sel.set_value(&mut doc.fields, val.clone());
+            sel.set_entry(&mut doc.fields, Arc::clone(entry));
         }
     }
     if let Some((dist_path, dist)) = distance
@@ -115,12 +118,15 @@ impl TryFrom<DocumentMask> for Projection {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use googleapis::google::{firestore::v1::Value, protobuf::Timestamp};
+    use googleapis::{
+        FieldMap,
+        google::{firestore::v1::Value, protobuf::Timestamp},
+    };
     use googletest::prelude::*;
 
-    use super::{Projection, project_with_distance};
+    use super::{Project, Projection, project_with_distance};
     use crate::{
         database::field_path::{FieldPath, FieldReference},
         document::StoredDocumentVersion,
@@ -137,12 +143,12 @@ mod tests {
                 seconds: 20,
                 nanos:   0,
             },
-            fields: HashMap::from([
+            fields: FieldMap::from([
                 ("title".to_string(), Value::string("hello")),
                 ("distance".to_string(), Value::double(999.0)),
                 (
                     "meta".to_string(),
-                    Value::map(HashMap::from([(
+                    Value::map(FieldMap::from([(
                         "author".to_string(),
                         Value::string("alice"),
                     )])),
@@ -229,6 +235,30 @@ mod tests {
         let proj = make_projection(&["meta.author"]);
         let doc = project_with_distance(&proj, &version, Some((&dist_path, 0.75)));
         expect_that!(doc.fields, is_empty());
+    }
+
+    #[gtest]
+    fn projection_shares_leaf_entries_by_pointer() {
+        let version = sample_version();
+        let proj = make_projection(&["title", "meta.author"]);
+        let projected = proj.project(&version);
+
+        expect_true!(Arc::ptr_eq(
+            version.fields.get_entry("title").unwrap(),
+            projected.fields.get_entry("title").unwrap(),
+        ));
+        expect_true!(Arc::ptr_eq(
+            version.fields["meta"]
+                .as_map()
+                .unwrap()
+                .get_entry("author")
+                .unwrap(),
+            projected.fields["meta"]
+                .as_map()
+                .unwrap()
+                .get_entry("author")
+                .unwrap(),
+        ));
     }
 
     #[gtest]

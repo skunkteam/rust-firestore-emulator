@@ -102,7 +102,10 @@ impl Collection {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use googleapis::google::{firestore::v1::Value, protobuf::Timestamp};
+    use googleapis::{
+        FieldMap,
+        google::{firestore::v1::Value, protobuf::Timestamp},
+    };
     use string_cache::DefaultAtom;
 
     use super::Collection;
@@ -131,7 +134,7 @@ mod tests {
         };
         let meta = Arc::new(DocumentMeta::from_imported_version(
             doc_ref.clone(),
-            HashMap::from([("v".to_string(), Value::integer(7))]),
+            FieldMap::from([("v".to_string(), Value::integer(7))]),
             ts,
         ));
         let populated = Collection::from_docs(

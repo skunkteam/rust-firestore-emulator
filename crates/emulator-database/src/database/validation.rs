@@ -1,7 +1,5 @@
-use std::collections::HashMap;
-
 use googleapis::{
-    MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS, VectorClassification,
+    FieldMap, MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS, VectorClassification,
     google::{
         firestore::v1::{
             DocumentMask, Precondition, Value, Write,
@@ -35,7 +33,7 @@ pub(crate) struct ValidatedWrite {
 #[derive(Debug)]
 pub(crate) enum ValidatedWriteOperation {
     Update {
-        fields: HashMap<String, Value>,
+        fields: FieldMap,
         update_mask: Option<Vec<FieldPath>>,
         update_transforms: Vec<ValidatedFieldTransform>,
     },
@@ -155,15 +153,16 @@ pub(crate) fn validate_timestamp(ts: &Timestamp) -> Result<()> {
 /// # Invariant (Compositional Checks Only)
 /// Every check performed here and in [`validate_writable_value`] is purely compositional over
 /// individual keys and values—validity of a merged map follows from validity of the existing stored
-/// fields, the incoming update fields, and non-reserved [`FieldPath`] segments. Consequently,
-/// `stage_write` skips re-validating the merged document when `update_transforms` is empty (guarded
-/// by a `debug_assert!` in debug/test builds).
+/// fields, the incoming update fields, non-reserved [`FieldPath`] segments, pre-validated
+/// `update_transforms` paths/operands, and `SetToRequestTime`'s O(1) `commit_time` timestamp check.
+/// Consequently, `stage_write` skips full-document `validate_writable_fields` re-validation for
+/// both non-transform and transformed writes (guarded by a `debug_assert!` in debug/test builds).
 ///
 /// **WARNING**: If you add any non-compositional document-wide invariant here (such as Cloud
 /// Firestore's 1 MiB total document size limit or 20-level nested map depth limit, which can be
 /// violated by combining valid existing fields with valid masked updates), you MUST restore
 /// unconditional post-merge validation in `commit.rs::FirestoreDatabase::stage_write`.
-pub(crate) fn validate_writable_fields(fields: &HashMap<String, Value>) -> Result<()> {
+pub(crate) fn validate_writable_fields(fields: &FieldMap) -> Result<()> {
     for (key, value) in fields {
         if key.is_empty() {
             return Err(GenericDatabaseError::invalid_argument(
@@ -320,10 +319,9 @@ pub(crate) fn validate_precondition(precondition: &Precondition) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use googleapis::{
-        MAX_VECTOR_DIMENSIONS, VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY,
+        FieldMap, MAX_VECTOR_DIMENSIONS, VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL,
+        VECTOR_MAP_VALUE_KEY,
         google::{
             firestore::v1::{ArrayValue, Document, DocumentTransform, Pipeline},
             protobuf::Timestamp,
@@ -333,13 +331,13 @@ mod tests {
 
     use super::*;
 
-    fn vector_map(fields: HashMap<String, Value>) -> Value {
+    fn vector_map(fields: FieldMap) -> Value {
         Value::map(fields)
     }
 
     #[gtest]
     fn accepts_valid_vectors_special_floats_arrays_and_four_underscores() {
-        let fields = HashMap::from([
+        let fields = FieldMap::from([
             ("____".to_string(), Value::integer(1)),
             (
                 "emb".to_string(),
@@ -357,7 +355,7 @@ mod tests {
     fn rejects_all_invalid_vector_formats_in_nested_maps() {
         let invalid_cases = [
             (
-                HashMap::from([
+                FieldMap::from([
                     (
                         VECTOR_MAP_TYPE_KEY.to_string(),
                         Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -371,14 +369,14 @@ mod tests {
                 "Vector value map has extraneous entries.",
             ),
             (
-                HashMap::from([(
+                FieldMap::from([(
                     VECTOR_MAP_TYPE_KEY.to_string(),
                     Value::string(VECTOR_MAP_TYPE_SENTINEL),
                 )]),
                 "Vector value map is missing 'value' array.",
             ),
             (
-                HashMap::from([
+                FieldMap::from([
                     (
                         VECTOR_MAP_TYPE_KEY.to_string(),
                         Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -388,7 +386,7 @@ mod tests {
                 "Cannot have a zero length vector.",
             ),
             (
-                HashMap::from([
+                FieldMap::from([
                     (
                         VECTOR_MAP_TYPE_KEY.to_string(),
                         Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -401,7 +399,7 @@ mod tests {
                 "Vectors must be at most 2048 dimensions.",
             ),
             (
-                HashMap::from([
+                FieldMap::from([
                     (
                         VECTOR_MAP_TYPE_KEY.to_string(),
                         Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -414,7 +412,7 @@ mod tests {
                 "Vector must only contain values of type 'double'",
             ),
             (
-                HashMap::from([
+                FieldMap::from([
                     (
                         VECTOR_MAP_TYPE_KEY.to_string(),
                         Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -429,7 +427,7 @@ mod tests {
         ];
 
         for (map_fields, expected_msg) in invalid_cases {
-            let doc_fields = HashMap::from([("emb".to_string(), vector_map(map_fields))]);
+            let doc_fields = FieldMap::from([("emb".to_string(), vector_map(map_fields))]);
             assert_that!(
                 validate_writable_fields(&doc_fields),
                 err(eq(&GenericDatabaseError::invalid_argument(expected_msg)))
@@ -439,7 +437,7 @@ mod tests {
 
     #[gtest]
     fn rejects_top_level_reserved_empty_keys_nested_arrays_none_and_query_variants() {
-        let top_level_vector_sentinel = HashMap::from([
+        let top_level_vector_sentinel = FieldMap::from([
             (
                 VECTOR_MAP_TYPE_KEY.to_string(),
                 Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -454,7 +452,7 @@ mod tests {
             err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
         );
 
-        let empty_key = HashMap::from([(String::new(), Value::integer(1))]);
+        let empty_key = FieldMap::from([(String::new(), Value::integer(1))]);
         assert_that!(
             validate_writable_fields(&empty_key),
             err(eq(&GenericDatabaseError::invalid_argument(
@@ -462,7 +460,7 @@ mod tests {
             )))
         );
 
-        let reserved_key = HashMap::from([("__custom__".to_string(), Value::integer(1))]);
+        let reserved_key = FieldMap::from([("__custom__".to_string(), Value::integer(1))]);
         assert_that!(
             validate_writable_fields(&reserved_key),
             err(eq(&GenericDatabaseError::invalid_argument(
@@ -471,7 +469,7 @@ mod tests {
         );
 
         let nested_array =
-            HashMap::from([("a".to_string(), Value::array(vec![Value::array(vec![])]))]);
+            FieldMap::from([("a".to_string(), Value::array(vec![Value::array(vec![])]))]);
         assert_that!(
             validate_writable_fields(&nested_array),
             err(eq(&GenericDatabaseError::invalid_argument(
@@ -479,7 +477,7 @@ mod tests {
             )))
         );
 
-        let missing_vt = HashMap::from([("a".to_string(), Value::default())]);
+        let missing_vt = FieldMap::from([("a".to_string(), Value::default())]);
         assert_that!(
             validate_writable_fields(&missing_vt),
             err(eq(&GenericDatabaseError::invalid_argument(
@@ -487,7 +485,7 @@ mod tests {
             )))
         );
 
-        let field_ref_val = HashMap::from([(
+        let field_ref_val = FieldMap::from([(
             "a".to_string(),
             Value {
                 value_type: Some(ValueType::FieldReferenceValue("x".to_string())),
@@ -500,7 +498,7 @@ mod tests {
             )))
         );
 
-        let var_ref_val = HashMap::from([(
+        let var_ref_val = FieldMap::from([(
             "a".to_string(),
             Value {
                 value_type: Some(ValueType::VariableReferenceValue("x".to_string())),
@@ -513,7 +511,7 @@ mod tests {
             )))
         );
 
-        let fn_val = HashMap::from([(
+        let fn_val = FieldMap::from([(
             "a".to_string(),
             Value {
                 value_type: Some(ValueType::FunctionValue(Box::default())),
@@ -526,7 +524,7 @@ mod tests {
             )))
         );
 
-        let pipe_val = HashMap::from([(
+        let pipe_val = FieldMap::from([(
             "a".to_string(),
             Value {
                 value_type: Some(ValueType::PipelineValue(Pipeline::default())),
@@ -574,7 +572,7 @@ mod tests {
             )))
         );
 
-        let invalid_vec = Value::map(HashMap::from([(
+        let invalid_vec = Value::map(FieldMap::from([(
             VECTOR_MAP_TYPE_KEY.to_string(),
             Value::string(VECTOR_MAP_TYPE_SENTINEL),
         )]));
@@ -642,7 +640,7 @@ mod tests {
             Value::boolean(true),
             Value::null(),
             Value::array(vec![Value::integer(1)]),
-            Value::map(HashMap::from([("k".to_string(), Value::integer(1))])),
+            Value::map(FieldMap::from([("k".to_string(), Value::integer(1))])),
         ] {
             assert_that!(
                 parse_field_transforms(vec![FieldTransform {
@@ -754,7 +752,7 @@ mod tests {
             Write {
                 operation: Some(write::Operation::Update(Document {
                     name: valid_doc,
-                    fields: HashMap::from([("emb".to_string(), Value::vector([1.0, 2.0]))]),
+                    fields: FieldMap::from([("emb".to_string(), Value::vector([1.0, 2.0]))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -779,7 +777,7 @@ mod tests {
                 nanos:   0,
             })),
         };
-        let bad_fields = HashMap::from([("__bad__".to_string(), Value::integer(1))]);
+        let bad_fields = FieldMap::from([("__bad__".to_string(), Value::integer(1))]);
         let bad_mask = DocumentMask {
             field_paths: vec!["__name__".to_string()],
         };
@@ -906,7 +904,7 @@ mod tests {
                     update_transforms: bad_transforms.clone(),
                     operation: Some(write::Operation::Update(Document {
                         name: valid_doc.clone(),
-                        fields: HashMap::from([("ok".to_string(), Value::integer(1))]),
+                        fields: FieldMap::from([("ok".to_string(), Value::integer(1))]),
                         ..Default::default()
                     })),
                     ..Default::default()
@@ -926,7 +924,7 @@ mod tests {
                     update_transforms: bad_transforms,
                     operation: Some(write::Operation::Update(Document {
                         name: valid_doc.clone(),
-                        fields: HashMap::from([("ok".to_string(), Value::integer(1))]),
+                        fields: FieldMap::from([("ok".to_string(), Value::integer(1))]),
                         ..Default::default()
                     })),
                     ..Default::default()
@@ -1132,7 +1130,7 @@ mod tests {
             (f64::NAN, 0.0),
             (0.0, f64::INFINITY),
         ] {
-            let fields = HashMap::from([(
+            let fields = FieldMap::from([(
                 "loc".to_string(),
                 Value::from(LatLng {
                     latitude,
@@ -1230,14 +1228,14 @@ mod tests {
             nanos:   999_999_999,
         };
 
-        let fields = HashMap::from([
+        let fields = FieldMap::from([
             ("min".to_string(), Value::timestamp(min_ts)),
             ("pre_epoch".to_string(), Value::timestamp(pre_epoch_ts)),
             ("epoch".to_string(), Value::timestamp(epoch_ts)),
             ("max".to_string(), Value::timestamp(max_ts)),
             (
                 "nested".to_string(),
-                Value::map(HashMap::from([
+                Value::map(FieldMap::from([
                     ("min".to_string(), Value::timestamp(min_ts)),
                     ("max".to_string(), Value::timestamp(max_ts)),
                 ])),
@@ -1248,7 +1246,7 @@ mod tests {
                     Value::timestamp(min_ts),
                     Value::timestamp(pre_epoch_ts),
                     Value::timestamp(max_ts),
-                    Value::map(HashMap::from([(
+                    Value::map(FieldMap::from([(
                         "inner".to_string(),
                         Value::timestamp(max_ts),
                     )])),
@@ -1268,7 +1266,7 @@ mod tests {
                         transform_type: Some(TransformType::AppendMissingElements(ArrayValue {
                             values: vec![
                                 Value::timestamp(min_ts),
-                                Value::map(HashMap::from([(
+                                Value::map(FieldMap::from([(
                                     "t".to_string(),
                                     Value::timestamp(max_ts),
                                 )])),
@@ -1359,14 +1357,14 @@ mod tests {
             }
             let bad_val = Value::timestamp(bad_ts);
             let nested_map_val =
-                Value::map(HashMap::from([("nested".to_string(), bad_val.clone())]));
+                Value::map(FieldMap::from([("nested".to_string(), bad_val.clone())]));
 
             // Top-level, nested map, array element, and map-in-array field values.
             for fields in [
-                HashMap::from([("ts".to_string(), bad_val.clone())]),
-                HashMap::from([("m".to_string(), nested_map_val.clone())]),
-                HashMap::from([("arr".to_string(), Value::array(vec![bad_val.clone()]))]),
-                HashMap::from([(
+                FieldMap::from([("ts".to_string(), bad_val.clone())]),
+                FieldMap::from([("m".to_string(), nested_map_val.clone())]),
+                FieldMap::from([("arr".to_string(), Value::array(vec![bad_val.clone()]))]),
+                FieldMap::from([(
                     "arr".to_string(),
                     Value::array(vec![nested_map_val.clone()]),
                 )]),
@@ -1446,28 +1444,28 @@ mod tests {
             seconds: MAX_TIMESTAMP_SECONDS,
             nanos:   999_999_999,
         };
-        let valid_fields = HashMap::from([
+        let valid_fields = FieldMap::from([
             ("min_ts".to_string(), Value::timestamp(min_ts)),
             ("max_ts".to_string(), Value::timestamp(max_ts)),
-            ("empty_map".to_string(), Value::map(HashMap::new())),
+            ("empty_map".to_string(), Value::map(FieldMap::new())),
             (
                 "arr".to_string(),
                 Value::array(vec![
                     Value::timestamp(min_ts),
                     Value::timestamp(max_ts),
-                    Value::map(HashMap::new()),
+                    Value::map(FieldMap::new()),
                 ]),
             ),
             (
                 "nested".to_string(),
-                Value::map(HashMap::from([(
+                Value::map(FieldMap::from([(
                     "inner_ts".to_string(),
                     Value::timestamp(max_ts),
                 )])),
             ),
         ]);
         assert_that!(validate_writable_fields(&valid_fields), ok(()));
-        assert_that!(validate_writable_fields(&HashMap::new()), ok(()));
+        assert_that!(validate_writable_fields(&FieldMap::new()), ok(()));
 
         for bad_ts in [
             Timestamp {
@@ -1487,13 +1485,13 @@ mod tests {
                 nanos:   1_000_000_000,
             },
         ] {
-            let direct = HashMap::from([("ts".to_string(), Value::timestamp(bad_ts))]);
+            let direct = FieldMap::from([("ts".to_string(), Value::timestamp(bad_ts))]);
             assert_that!(
                 validate_writable_fields(&direct),
                 err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
             );
 
-            let in_array = HashMap::from([(
+            let in_array = FieldMap::from([(
                 "arr".to_string(),
                 Value::array(vec![Value::timestamp(bad_ts)]),
             )]);
@@ -1502,9 +1500,9 @@ mod tests {
                 err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
             );
 
-            let in_map = HashMap::from([(
+            let in_map = FieldMap::from([(
                 "nested".to_string(),
-                Value::map(HashMap::from([(
+                Value::map(FieldMap::from([(
                     "ts".to_string(),
                     Value::timestamp(bad_ts),
                 )])),
@@ -1524,7 +1522,7 @@ mod tests {
         );
         assert_that!(
             validate_writable_value(
-                &Value::map(HashMap::from([(
+                &Value::map(FieldMap::from([(
                     "__reserved__".to_string(),
                     Value::integer(1)
                 )])),

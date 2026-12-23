@@ -1,8 +1,6 @@
-use std::collections::HashMap;
-
 use bytes::{BufMut, Bytes};
 use googleapis::{
-    MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS,
+    FieldMap, MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS,
     google::{firestore::v1::Value, protobuf::Timestamp, r#type::LatLng},
 };
 use prost::Message;
@@ -24,7 +22,7 @@ fn decode_bytes(bytes: &[u8], chunk_size: usize) -> Result<Vec<PreparedDatabase>
 pub(crate) fn encode_single_db_bytes(
     root: &RootRef,
     settings: DatabaseSettings,
-    docs: &[(&DocumentRef, &HashMap<String, Value>)],
+    docs: &[(&DocumentRef, &FieldMap)],
 ) -> Vec<u8> {
     let mut encoder = SnapshotEncoder::new(Timestamp {
         seconds: 1_700_000_000,
@@ -68,7 +66,7 @@ fn build_with_frames(frames: &[(u8, &[u8])]) -> Vec<u8> {
     finalize_raw_payload(&raw)
 }
 
-fn all_eleven_value_types_fields(root: &RootRef) -> HashMap<String, Value> {
+fn all_eleven_value_types_fields(root: &RootRef) -> FieldMap {
     let min_ts = Timestamp {
         seconds: MIN_TIMESTAMP_SECONDS,
         nanos:   0,
@@ -77,7 +75,7 @@ fn all_eleven_value_types_fields(root: &RootRef) -> HashMap<String, Value> {
         seconds: MAX_TIMESTAMP_SECONDS,
         nanos:   999_999_999,
     };
-    HashMap::from([
+    FieldMap::from([
         ("null_val".to_string(), Value::null()),
         ("bool_true".to_string(), Value::boolean(true)),
         ("bool_false".to_string(), Value::boolean(false)),
@@ -116,10 +114,10 @@ fn all_eleven_value_types_fields(root: &RootRef) -> HashMap<String, Value> {
                 Value::vector([1.5, -2.5, 0.0]),
             ]),
         ),
-        ("empty_map".to_string(), Value::map(HashMap::new())),
+        ("empty_map".to_string(), Value::map(FieldMap::new())),
         (
             "nested_map".to_string(),
-            Value::map(HashMap::from([(
+            Value::map(FieldMap::from([(
                 "vec".to_string(),
                 Value::vector([0.25, -0.5, f64::INFINITY]),
             )])),
@@ -154,8 +152,8 @@ fn lossless_roundtrip_all_value_types_zero_field_subcol_empty_db_and_zero_db() {
     );
 
     let all_fields = all_eleven_value_types_fields(&root_a);
-    let zero_fields = HashMap::new();
-    let sub_fields = HashMap::from([("body".to_string(), Value::string("hi"))]);
+    let zero_fields = FieldMap::new();
+    let sub_fields = FieldMap::from([("body".to_string(), Value::string("hi"))]);
 
     let mut encoder = SnapshotEncoder::new(Timestamp {
         seconds: 1_700_000_123,
@@ -231,7 +229,7 @@ fn encoder_slices_multi_64kib_frames_and_rejects_oversized_frames() {
     let root = RootRef::try_new("proj", "(default)").unwrap();
     let doc_ref = DocumentRef::new(CollectionRef::new(root.clone(), "blobs"), "large");
     let large_bytes = vec![0xABu8; 200 * 1024];
-    let fields = HashMap::from([("payload".to_string(), Value::bytes(large_bytes))]);
+    let fields = FieldMap::from([("payload".to_string(), Value::bytes(large_bytes))]);
 
     let mut encoder = SnapshotEncoder::new(Timestamp {
         seconds: 10,
@@ -266,7 +264,7 @@ fn encoder_slices_multi_64kib_frames_and_rejects_oversized_frames() {
     ));
 
     // Frame exceeding MAX_FRAME_BYTES is rejected by encoder before encoding.
-    let oversized_fields = HashMap::from([(
+    let oversized_fields = FieldMap::from([(
         "huge".to_string(),
         Value::bytes(vec![0u8; MAX_FRAME_BYTES + 1]),
     )]);
@@ -296,7 +294,7 @@ fn encoder_slices_multi_64kib_frames_and_rejects_oversized_frames() {
 fn decoder_rejects_truncation_and_single_bit_corruption_at_every_byte_offset() {
     let root = RootRef::try_new("proj", "(default)").unwrap();
     let doc = DocumentRef::new(CollectionRef::new(root.clone(), "c"), "d");
-    let fields = HashMap::from([("k".to_string(), Value::string("value"))]);
+    let fields = FieldMap::from([("k".to_string(), Value::string("value"))]);
     let bytes = encode_single_db_bytes(
         &root,
         DatabaseSettings::for_edition(DatabaseEdition::Enterprise),
@@ -337,7 +335,7 @@ fn decoder_rejects_truncation_and_single_bit_corruption_at_every_byte_offset() {
 fn decoder_rejects_invalid_headers_versions_tags_enums_trailing_and_oversized_prefixes() {
     let root = RootRef::try_new("proj", "(default)").unwrap();
     let doc = DocumentRef::new(CollectionRef::new(root.clone(), "c"), "d");
-    let fields = HashMap::from([("k".to_string(), Value::integer(1))]);
+    let fields = FieldMap::from([("k".to_string(), Value::integer(1))]);
     let valid = encode_single_db_bytes(
         &root,
         DatabaseSettings::for_edition(DatabaseEdition::Standard),
@@ -458,12 +456,12 @@ fn decoder_rejects_duplicates_invalid_paths_timestamps_and_grammar_violations() 
     .encode_to_vec();
     let doc_1 = DocumentRecord {
         document_path: "c/d1".to_string(),
-        fields: HashMap::new(),
+        fields: FieldMap::new(),
     }
     .encode_to_vec();
     let doc_2 = DocumentRecord {
         document_path: "c/d2".to_string(),
-        fields: HashMap::new(),
+        fields: FieldMap::new(),
     }
     .encode_to_vec();
 
@@ -566,7 +564,7 @@ fn decoder_rejects_duplicates_invalid_paths_timestamps_and_grammar_violations() 
     for bad_path in ["", "/c/d", "c/d/", "c", "c/__bad__", "../d"] {
         let bad_doc_frame = DocumentRecord {
             document_path: bad_path.to_string(),
-            fields: HashMap::new(),
+            fields: FieldMap::new(),
         }
         .encode_to_vec();
         let bad = build_with_frames(&[
@@ -583,7 +581,7 @@ fn decoder_rejects_duplicates_invalid_paths_timestamps_and_grammar_violations() 
     // Out-of-range timestamp inside DocumentRecord -> SnapshotError::Validation
     let bad_ts_doc = DocumentRecord {
         document_path: "c/d".to_string(),
-        fields: HashMap::from([(
+        fields: FieldMap::from([(
             "ts".to_string(),
             Value::timestamp(Timestamp {
                 seconds: MIN_TIMESTAMP_SECONDS - 1,
@@ -611,13 +609,13 @@ fn borrowed_document_record_encoding_matches_prost_message() {
         (
             "items",
             "single",
-            HashMap::from([("k".to_string(), Value::string("v"))]),
+            FieldMap::from([("k".to_string(), Value::string("v"))]),
         ),
-        ("flags", "empty", HashMap::new()),
+        ("flags", "empty", FieldMap::new()),
         (
             "edge",
             "empty_key",
-            HashMap::from([(String::new(), Value::integer(7))]),
+            FieldMap::from([(String::new(), Value::integer(7))]),
         ),
         ("all", "doc1", all_eleven),
     ];
@@ -666,6 +664,216 @@ fn borrowed_document_record_encoding_matches_prost_message() {
         assert_eq!(payload_len, expected.len());
         assert_eq!(&frame_slice[5..], expected.as_slice());
     }
+}
+
+#[test]
+fn document_record_differential_against_prost_message() {
+    use std::collections::HashMap;
+
+    use prost::encoding::{WireType, encode_key, encode_varint, string};
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ProstRefDocumentRecord {
+        #[prost(string, tag = "1")]
+        document_path: String,
+        #[prost(map = "string, message", tag = "2")]
+        fields: HashMap<String, Value>,
+    }
+
+    fn to_hash_map(fields: &FieldMap) -> HashMap<String, Value> {
+        fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn encode_raw_map_entry(key_bytes: &[u8], value: &Value, dst: &mut Vec<u8>) {
+        let val_bytes = value.encode_to_vec();
+        let entry_len = prost::encoding::key_len(1)
+            + prost::encoding::encoded_len_varint(key_bytes.len() as u64)
+            + key_bytes.len()
+            + prost::encoding::key_len(2)
+            + prost::encoding::encoded_len_varint(val_bytes.len() as u64)
+            + val_bytes.len();
+        encode_key(2, WireType::LengthDelimited, dst);
+        encode_varint(entry_len as u64, dst);
+        encode_key(1, WireType::LengthDelimited, dst);
+        encode_varint(key_bytes.len() as u64, dst);
+        dst.extend_from_slice(key_bytes);
+        encode_key(2, WireType::LengthDelimited, dst);
+        encode_varint(val_bytes.len() as u64, dst);
+        dst.extend_from_slice(&val_bytes);
+    }
+
+    let root = RootRef::try_new("proj", "(default)").unwrap();
+    let long_key = "k".repeat(200);
+    let long_val = "v".repeat(200);
+    let large_fields: FieldMap = (0..40)
+        .map(|i| (format!("f_{i:02}"), Value::integer(i)))
+        .collect();
+
+    let cases = [
+        ("", "", FieldMap::new()),
+        (
+            "edge",
+            "empty_key",
+            FieldMap::from([(String::new(), Value::integer(7))]),
+        ),
+        (
+            "wide",
+            "varints_ge_128",
+            FieldMap::from([(long_key, Value::string(long_val))]),
+        ),
+        ("all", "types", all_eleven_value_types_fields(&root)),
+        ("tier", "large_40", large_fields),
+    ];
+
+    for (col_id, doc_id, fields) in cases {
+        let document_path = if col_id.is_empty() && doc_id.is_empty() {
+            String::new()
+        } else {
+            format!("{col_id}/{doc_id}")
+        };
+        let parts: Vec<&str> = if document_path.is_empty() {
+            vec![]
+        } else {
+            vec![col_id, "/", doc_id]
+        };
+
+        let custom = DocumentRecord {
+            document_path: document_path.clone(),
+            fields: fields.clone(),
+        };
+        let oracle = ProstRefDocumentRecord {
+            document_path: document_path.clone(),
+            fields: to_hash_map(&fields),
+        };
+
+        assert_eq!(custom.encoded_len(), oracle.encoded_len());
+        assert_eq!(
+            wire::document_record_encoded_len_parts(&parts, &fields),
+            oracle.encoded_len()
+        );
+
+        let custom_bytes = custom.encode_to_vec();
+        let oracle_bytes = oracle.encode_to_vec();
+        let mut parts_buf = BytesMut::new();
+        wire::encode_document_record_parts(&parts, &fields, &mut parts_buf);
+        assert_eq!(parts_buf.as_ref(), custom_bytes.as_slice());
+
+        // Raw byte order is unique when `fields.len() <= 1`; for multi-entry maps (including the
+        // 40-entry `Large` tier), `HashMap` iteration order is unspecified so verify `encoded_len`
+        // parity above and bidirectional cross-decode with `Value::fields_storage_eq` below.
+        if fields.len() <= 1 {
+            assert_eq!(custom_bytes, oracle_bytes);
+            assert_eq!(parts_buf.as_ref(), oracle_bytes.as_slice());
+        }
+
+        let oracle_from_custom = ProstRefDocumentRecord::decode(custom_bytes.as_slice()).unwrap();
+        assert_eq!(oracle_from_custom.document_path, document_path);
+        assert!(Value::fields_storage_eq(
+            &FieldMap::from(oracle_from_custom.fields),
+            &fields
+        ));
+
+        let custom_from_oracle = DocumentRecord::decode(oracle_bytes.as_slice()).unwrap();
+        assert_eq!(custom_from_oracle.document_path, document_path);
+        assert!(Value::fields_storage_eq(
+            &custom_from_oracle.fields,
+            &fields
+        ));
+    }
+
+    // Duplicate keys: last entry wins in both implementations.
+    let mut dup_bytes = Vec::new();
+    string::encode(1, &"c/dup".to_string(), &mut dup_bytes);
+    encode_raw_map_entry(b"dup", &Value::integer(1), &mut dup_bytes);
+    encode_raw_map_entry(b"other", &Value::boolean(true), &mut dup_bytes);
+    encode_raw_map_entry(b"dup", &Value::string("winner"), &mut dup_bytes);
+
+    let custom_dup = DocumentRecord::decode(dup_bytes.as_slice()).unwrap();
+    let oracle_dup = ProstRefDocumentRecord::decode(dup_bytes.as_slice()).unwrap();
+    let expected_dup = FieldMap::from([
+        ("dup".to_string(), Value::string("winner")),
+        ("other".to_string(), Value::boolean(true)),
+    ]);
+    assert_eq!(custom_dup.document_path, oracle_dup.document_path);
+    assert!(Value::fields_storage_eq(&custom_dup.fields, &expected_dup));
+    assert!(Value::fields_storage_eq(
+        &FieldMap::from(oracle_dup.fields),
+        &expected_dup
+    ));
+
+    // Invalid UTF-8 keys: both decoders return Err.
+    let mut bad_utf8_bytes = Vec::new();
+    string::encode(1, &"c/bad_utf8".to_string(), &mut bad_utf8_bytes);
+    encode_raw_map_entry(&[0xff, 0xfe], &Value::integer(1), &mut bad_utf8_bytes);
+    assert!(DocumentRecord::decode(bad_utf8_bytes.as_slice()).is_err());
+    assert!(ProstRefDocumentRecord::decode(bad_utf8_bytes.as_slice()).is_err());
+
+    // Truncated map entries: both decoders return Err at every truncation point inside the entry.
+    let mut single_entry_bytes = Vec::new();
+    encode_raw_map_entry(b"hello", &Value::string("world"), &mut single_entry_bytes);
+    for cut in 1..single_entry_bytes.len() {
+        let slice = &single_entry_bytes[..cut];
+        assert!(
+            DocumentRecord::decode(slice).is_err(),
+            "DocumentRecord unexpectedly decoded truncated entry at {cut}/{}",
+            single_entry_bytes.len()
+        );
+        assert!(
+            ProstRefDocumentRecord::decode(slice).is_err(),
+            "ProstRefDocumentRecord unexpectedly decoded truncated entry at {cut}/{}",
+            single_entry_bytes.len()
+        );
+    }
+
+    // Merge into already-populated messages (both overwriting `document_path` and preserving it
+    // when omitted, while merging/overwriting `fields`).
+    let base_fields = FieldMap::from([
+        ("keep".to_string(), Value::integer(1)),
+        ("replace".to_string(), Value::string("old")),
+    ]);
+    let delta_with_path = ProstRefDocumentRecord {
+        document_path: "new/doc".to_string(),
+        fields: to_hash_map(&FieldMap::from([
+            ("replace".to_string(), Value::string("new")),
+            ("added".to_string(), Value::boolean(true)),
+        ])),
+    }
+    .encode_to_vec();
+    let delta_fields_only = ProstRefDocumentRecord {
+        document_path: String::new(),
+        fields: to_hash_map(&FieldMap::from([(
+            "added".to_string(),
+            Value::double(-0.0),
+        )])),
+    }
+    .encode_to_vec();
+
+    let mut custom_merged = DocumentRecord {
+        document_path: "old/doc".to_string(),
+        fields: base_fields.clone(),
+    };
+    let mut oracle_merged = ProstRefDocumentRecord {
+        document_path: "old/doc".to_string(),
+        fields: to_hash_map(&base_fields),
+    };
+    custom_merged.merge(delta_with_path.as_slice()).unwrap();
+    oracle_merged.merge(delta_with_path.as_slice()).unwrap();
+    assert_eq!(custom_merged.document_path, oracle_merged.document_path);
+    assert_eq!(custom_merged.document_path, "new/doc");
+    assert!(Value::fields_storage_eq(
+        &custom_merged.fields,
+        &FieldMap::from(oracle_merged.fields.clone())
+    ));
+    assert_eq!(custom_merged.encoded_len(), oracle_merged.encoded_len());
+
+    custom_merged.merge(delta_fields_only.as_slice()).unwrap();
+    oracle_merged.merge(delta_fields_only.as_slice()).unwrap();
+    assert_eq!(custom_merged.document_path, "new/doc");
+    assert_eq!(oracle_merged.document_path, "new/doc");
+    assert!(Value::fields_storage_eq(
+        &custom_merged.fields,
+        &FieldMap::from(oracle_merged.fields)
+    ));
 }
 
 #[test]
@@ -859,7 +1067,7 @@ fn golden_v1_snapshot_decodes_and_matches_encoder() {
         edition: DatabaseEdition::Enterprise,
         concurrency_mode: DatabaseConcurrencyMode::Pessimistic,
     };
-    let expected_fields = HashMap::from([("k".to_string(), Value::string("v"))]);
+    let expected_fields = FieldMap::from([("k".to_string(), Value::string("v"))]);
 
     for chunk_size in [1, 7, GOLDEN_V1_SNAPSHOT.len()] {
         let decoded = decode_bytes(GOLDEN_V1_SNAPSHOT, chunk_size).unwrap();
@@ -926,7 +1134,7 @@ mod proptests {
 
     use bytes::Bytes;
     use googleapis::{
-        MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS,
+        FieldMap, MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS,
         google::{firestore::v1::Value, protobuf::Timestamp, r#type::LatLng},
     };
     use proptest::{prelude::*, sample::select};
@@ -985,8 +1193,9 @@ mod proptests {
         })
     }
 
-    fn arb_doc_fields() -> impl Strategy<Value = HashMap<String, Value>> {
+    fn arb_doc_fields() -> impl Strategy<Value = FieldMap> {
         prop::collection::hash_map("[a-z][a-z0-9_]{0,5}", arb_writable_value(), 0..5)
+            .prop_map(FieldMap::from)
     }
 
     proptest! {
@@ -1069,9 +1278,9 @@ fn order1_vector_snapshot_export_is_deterministic_and_roundtrips() {
     let doc_1536d = DocumentRef::new(CollectionRef::new(root.clone(), "vecs"), "d_1536d");
     let doc_special = DocumentRef::new(CollectionRef::new(root.clone(), "vecs"), "d_special");
 
-    let f_1d = HashMap::from([("emb".to_string(), Value::vector(vec_1d.clone()))]);
-    let f_1536d = HashMap::from([("emb".to_string(), Value::vector(vec_1536d.clone()))]);
-    let f_special = HashMap::from([("emb".to_string(), Value::vector(vec_special.clone()))]);
+    let f_1d = FieldMap::from([("emb".to_string(), Value::vector(vec_1d.clone()))]);
+    let f_1536d = FieldMap::from([("emb".to_string(), Value::vector(vec_1536d.clone()))]);
+    let f_special = FieldMap::from([("emb".to_string(), Value::vector(vec_special.clone()))]);
 
     let docs = [
         (&doc_1d, &f_1d),
@@ -1226,8 +1435,8 @@ fn legacy_order2_vector_snapshot_frame_decodes_and_compacts() {
         (TAG_END_OF_SNAPSHOT, &eos),
     ]);
 
-    let expected_special = HashMap::from([("emb".to_string(), Value::vector(special_coords))]);
-    let expected_large = HashMap::from([("emb".to_string(), Value::vector(large_coords))]);
+    let expected_special = FieldMap::from([("emb".to_string(), Value::vector(special_coords))]);
+    let expected_large = FieldMap::from([("emb".to_string(), Value::vector(large_coords))]);
 
     for chunk_size in [1, 7, 16 * 1024, raw_snapshot.len()] {
         let decoded = decode_bytes(&raw_snapshot, chunk_size).unwrap();

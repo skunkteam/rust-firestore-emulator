@@ -13,7 +13,7 @@ use emulator_database::{DatabaseUsageSummary, FirestoreProject};
 use emulator_http::{GrpcRpcSnapshot, RpcOutcomeCounts};
 use emulator_tracing::DefaultTracing;
 use googleapis::{
-    fields,
+    FieldMap, fields,
     google::firestore::v1::{
         BatchGetDocumentsRequest, BatchWriteRequest, BeginTransactionRequest, CommitRequest,
         CreateDocumentRequest, DeleteDocumentRequest, Document, ExecutePipelineRequest,
@@ -239,14 +239,14 @@ fn decode_summary_parts(json: &JsonValue) -> (Vec<DatabaseUsageSummary>, GrpcRpc
     (dbs, grpc)
 }
 
-fn upsert_write(full_doc_name: String, fields: HashMap<String, Value>) -> Write {
+fn upsert_write(full_doc_name: String, fields: impl Into<FieldMap>) -> Write {
     Write {
         update_mask: None,
         update_transforms: vec![],
         current_document: None,
         operation: Some(write::Operation::Update(Document {
             name: full_doc_name,
-            fields,
+            fields: fields.into(),
             create_time: None,
             update_time: None,
         })),
@@ -1433,14 +1433,14 @@ async fn e2e_pointer_dedup_deep_cloned_headroom_template_folding_and_privacy() {
         .await
         .unwrap();
 
-    let v1_fields = HashMap::from([
+    let v1_fields = FieldMap::from([
         (
             "blob".to_string(),
             Value::bytes(Bytes::from(vec![0xABu8; BIG_BLOB_LEN])),
         ),
         (
             "nested_map".to_string(),
-            Value::map(HashMap::from([
+            Value::map(FieldMap::from([
                 ("inner_vec".to_string(), Value::vector(vec![0.5f64; 1536])),
                 (
                     "inner_blob".to_string(),
@@ -1571,7 +1571,7 @@ async fn e2e_pointer_dedup_deep_cloned_headroom_template_folding_and_privacy() {
         .update_document(UpdateDocumentRequest {
             document: Some(Document {
                 name: doc_path(bob_order),
-                fields: HashMap::from([
+                fields: FieldMap::from([
                     ("vec".to_string(), Value::vector(vec![2.0f64; 768])),
                     ("note".to_string(), Value::string(BOB_NOTE)),
                 ]),
@@ -1658,9 +1658,9 @@ async fn e2e_pointer_dedup_deep_cloned_headroom_template_folding_and_privacy() {
         BTreeMap::from([(768usize, 2u64), (1536usize, 1u64)])
     );
 
-    // Adjacent-version comparisons: `comparedDeepClonedLogicalBytes` and
-    // `unchangedDeepClonedLogicalBytes` exclude both top-level and nested refcount-backed
-    // `BytesValue` and `VectorValue` payloads (`blob`, `top_vec`, `inner_blob`, `inner_vec`).
+    // Adjacent-version comparisons: structural sharing (`Arc::ptr_eq` on untouched top-level
+    // `FieldEntry`s `blob`, `nested_map`, `top_vec`, `title`) yields `0` deep-cloned bytes for
+    // unchanged fields across both masked updates, leaving only the mutated `counter` field.
     let expected_per_transition_logical: u64 = ("blob".len() + BIG_BLOB_LEN) as u64
         + ("nested_map".len()
             + "inner_vec".len()
@@ -1673,15 +1673,6 @@ async fn e2e_pointer_dedup_deep_cloned_headroom_template_folding_and_privacy() {
         + ("title".len() + TITLE_STR.len()) as u64
         + ("counter".len() + 8) as u64;
     let expected_counter_bytes: u64 = ("counter".len() + 8) as u64;
-    let expected_per_transition_deep_cloned: u64 = "blob".len() as u64
-        + ("nested_map".len()
-            + "inner_vec".len()
-            + "inner_blob".len()
-            + "inner_str".len()
-            + INNER_STR.len()) as u64
-        + "top_vec".len() as u64
-        + ("title".len() + TITLE_STR.len()) as u64
-        + expected_counter_bytes;
 
     expect_eq!(
         orders_tpl.adjacent_version_comparisons.compared_transitions,
@@ -1705,13 +1696,13 @@ async fn e2e_pointer_dedup_deep_cloned_headroom_template_folding_and_privacy() {
         orders_tpl
             .adjacent_version_comparisons
             .compared_deep_cloned_logical_bytes,
-        2 * expected_per_transition_deep_cloned
+        2 * expected_counter_bytes
     );
     expect_eq!(
         orders_tpl
             .adjacent_version_comparisons
             .unchanged_deep_cloned_logical_bytes,
-        2 * (expected_per_transition_deep_cloned - expected_counter_bytes)
+        0
     );
 
     // Privacy assertions on raw JSON output: zero doc IDs, field values, or ContentionEvent IDs.
@@ -1760,7 +1751,7 @@ async fn e2e_concurrent_fast_writers_during_large_scan_and_tcp_disconnect_releas
             .map(|d| {
                 upsert_write(
                     doc_path(&format!("heavy/d{d:03}")),
-                    HashMap::from([
+                    FieldMap::from([
                         ("rev".to_string(), Value::integer(rev as i64)),
                         ("items".to_string(), payload_array.clone()),
                     ]),

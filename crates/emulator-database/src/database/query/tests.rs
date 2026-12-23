@@ -3,9 +3,12 @@
 
 use std::{fmt::Display, sync::Arc};
 
-use googleapis::google::firestore::v1::{
-    Cursor, Document, Precondition, TransactionOptions, Value, Write, precondition,
-    structured_query::CollectionSelector, transaction_options, write,
+use googleapis::{
+    FieldMap,
+    google::firestore::v1::{
+        Cursor, Document, Precondition, TransactionOptions, Value, Write, precondition,
+        structured_query::CollectionSelector, transaction_options, write,
+    },
 };
 use googletest::prelude::*;
 use itertools::Itertools;
@@ -583,15 +586,13 @@ async fn implicit_order_by_matches_firestore_semantics() -> Result<()> {
 
 #[gtest]
 fn query_operand_vector_validation() {
-    use std::collections::HashMap;
-
     use googleapis::{VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY};
 
     use super::validate_query_operand_value;
 
     let zero_d = Value::vector([]);
     let over_2048 = Value::vector(std::iter::repeat_n(1.0, 2049));
-    let non_double = Value::map(HashMap::from([
+    let non_double = Value::map(FieldMap::from([
         (
             VECTOR_MAP_TYPE_KEY.to_string(),
             Value::string(VECTOR_MAP_TYPE_SENTINEL),
@@ -629,7 +630,7 @@ fn query_operand_vector_validation() {
                 "Cannot have a zero length vector."
             )))
         );
-        let nested_map = Value::map(HashMap::from([("v".to_string(), zero_d.clone())]));
+        let nested_map = Value::map(FieldMap::from([("v".to_string(), zero_d.clone())]));
         assert_that!(
             validate_query_operand_value(&nested_map, enterprise),
             err(eq(&GenericDatabaseError::invalid_argument(
@@ -654,7 +655,7 @@ fn query_operand_vector_validation() {
                 validate_query_operand_value(&arr_ref, enterprise),
                 err(matches_pattern!(GenericDatabaseError::InvalidArgument(_)))
             );
-            let map_ref = Value::map(HashMap::from([(
+            let map_ref = Value::map(FieldMap::from([(
                 "r".to_string(),
                 Value::reference(bad_ref.to_string()),
             )]));
@@ -972,10 +973,7 @@ async fn query_builder_validation_and_escaped_dot_sorting() -> Result<()> {
             [
                 (
                     "a",
-                    Value::map(std::collections::HashMap::from([(
-                        "b".to_string(),
-                        Value::integer(20),
-                    )])),
+                    Value::map(FieldMap::from([("b".to_string(), Value::integer(20))])),
                 ),
                 ("a.b", Value::integer(1)),
                 ("emb", Value::vector([1.0, 0.0])),
@@ -984,10 +982,7 @@ async fn query_builder_validation_and_escaped_dot_sorting() -> Result<()> {
             [
                 (
                     "a",
-                    Value::map(std::collections::HashMap::from([(
-                        "b".to_string(),
-                        Value::integer(10),
-                    )])),
+                    Value::map(FieldMap::from([("b".to_string(), Value::integer(10))])),
                 ),
                 ("a.b", Value::integer(99)),
                 ("emb", Value::vector([1.0, 0.0])),
@@ -1616,8 +1611,6 @@ fn collection_cache_guards_against_foreign_database_roots() -> Result<()> {
 #[tokio::test]
 async fn enterprise_all_descendants_empty_order_by_is_deterministic_in_firestore_order()
 -> Result<()> {
-    use std::collections::HashMap;
-
     use googleapis::google::firestore::v1::{
         Document, TransactionOptions, Write, transaction_options, write,
     };
@@ -1639,7 +1632,7 @@ async fn enterprise_all_descendants_empty_order_by_is_deterministic_in_firestore
         database
             .update_doc(
                 &doc_ref,
-                HashMap::from([("tag".to_string(), Value::string("keep"))]),
+                FieldMap::from([("tag".to_string(), Value::string("keep"))]),
                 None,
                 None,
                 None,
@@ -1712,7 +1705,7 @@ async fn enterprise_all_descendants_empty_order_by_is_deterministic_in_firestore
         database
             .update_doc(
                 &noise_ref,
-                HashMap::from([("tag".to_string(), Value::string("noise"))]),
+                FieldMap::from([("tag".to_string(), Value::string("noise"))]),
                 None,
                 None,
                 None,
@@ -1726,7 +1719,7 @@ async fn enterprise_all_descendants_empty_order_by_is_deterministic_in_firestore
             vec![Write {
                 operation: Some(write::Operation::Update(Document {
                     name: other_ref.to_string(),
-                    fields: HashMap::from([("ok".to_string(), Value::boolean(true))]),
+                    fields: FieldMap::from([("ok".to_string(), Value::boolean(true))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1925,8 +1918,6 @@ async fn missing_docs_and_list_docs_default_do_not_block_on_held_write_locks() -
 #[tokio::test(start_paused = true)]
 async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rejects_inactive_txns()
 -> Result<()> {
-    use std::collections::HashMap;
-
     use googleapis::google::protobuf::Timestamp;
 
     use crate::database::DocumentRef;
@@ -1947,7 +1938,7 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
     for doc_ref in [&alice_ref, &p_multi_s1, &p_multi_s2, &p_del_sub] {
         db.update_doc(
             doc_ref,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -1981,7 +1972,7 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
     // - Materialize `p_multi` (MUST STILL be phantom at `t_past` / `ro_implicit`)
     db.update_doc(
         &p_after_sub,
-        HashMap::from([("v".to_string(), Value::integer(2))]),
+        FieldMap::from([("v".to_string(), Value::integer(2))]),
         None,
         None,
         None,
@@ -1990,7 +1981,7 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
     db.delete_doc(&p_del_sub, None).await?;
     db.update_doc(
         &p_multi_ref,
-        HashMap::from([("materialized".to_string(), Value::boolean(true))]),
+        FieldMap::from([("materialized".to_string(), Value::boolean(true))]),
         None,
         None,
         None,
@@ -2035,7 +2026,7 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
         ent_db
             .update_doc(
                 doc_ref,
-                HashMap::from([("v".to_string(), Value::integer(1))]),
+                FieldMap::from([("v".to_string(), Value::integer(1))]),
                 None,
                 None,
                 None,
@@ -2053,7 +2044,7 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
     ent_db
         .update_doc(
             &ent_p_after_sub,
-            HashMap::from([("v".to_string(), Value::integer(2))]),
+            FieldMap::from([("v".to_string(), Value::integer(2))]),
             None,
             None,
             None,
@@ -2076,7 +2067,7 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
     ent_db
         .update_doc(
             &ent_p_keep,
-            HashMap::from([("materialized".to_string(), Value::boolean(true))]),
+            FieldMap::from([("materialized".to_string(), Value::boolean(true))]),
             None,
             None,
             None,
@@ -2088,7 +2079,7 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
             vec![Write {
                 operation: Some(write::Operation::Update(Document {
                     name: summary_ref.to_string(),
-                    fields: HashMap::from([("ok".to_string(), Value::boolean(true))]),
+                    fields: FieldMap::from([("ok".to_string(), Value::boolean(true))]),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -2143,13 +2134,11 @@ async fn missing_docs_at_respects_readonly_and_optimistic_mvcc_snapshots_and_rej
 #[gtest]
 fn require_existing_fields_filters_missing_fields_and_preserves_explicit_nulls_in_prefilters()
 -> Result<()> {
-    use std::collections::HashMap;
-
     use crate::document::StoredDocumentVersion;
 
     let root: RootRef = "projects/p/databases/(default)".parse()?;
     let col = CollectionRef::new(root, "items");
-    let make_doc = |id: &str, fields: HashMap<String, Value>| StoredDocumentVersion {
+    let make_doc = |id: &str, fields: FieldMap| StoredDocumentVersion {
         name: crate::reference::DocumentRef::new(col.clone(), id),
         create_time: Default::default(),
         update_time: Default::default(),
@@ -2166,28 +2155,28 @@ fn require_existing_fields_filters_missing_fields_and_preserves_explicit_nulls_i
 
     let has_both_null = make_doc(
         "d1",
-        HashMap::from([
+        FieldMap::from([
             ("a".to_string(), Value::null()),
             ("b".to_string(), Value::integer(1)),
             (
                 "nested".to_string(),
-                Value::map(HashMap::from([("x".to_string(), Value::null())])),
+                Value::map(FieldMap::from([("x".to_string(), Value::null())])),
             ),
         ]),
     );
     let missing_b = make_doc(
         "d2",
-        HashMap::from([
+        FieldMap::from([
             ("a".to_string(), Value::integer(1)),
             (
                 "nested".to_string(),
-                Value::map(HashMap::from([("x".to_string(), Value::integer(2))])),
+                Value::map(FieldMap::from([("x".to_string(), Value::integer(2))])),
             ),
         ]),
     );
     let non_map_nested = make_doc(
         "d3",
-        HashMap::from([
+        FieldMap::from([
             ("a".to_string(), Value::integer(1)),
             ("b".to_string(), Value::integer(2)),
             ("nested".to_string(), Value::integer(42)),
@@ -2362,7 +2351,7 @@ async fn seed_collection_doc(db: &Arc<FirestoreDatabase>, col: &str, val: Value)
     let doc_ref: crate::database::DocumentRef = format!("{}/{col}/document-1", db.name).parse()?;
     db.update_doc(
         &doc_ref,
-        std::collections::HashMap::from([("v".to_string(), val)]),
+        FieldMap::from([("v".to_string(), val)]),
         None,
         None,
         None,
@@ -2716,8 +2705,6 @@ async fn applicable_collections_parity_and_edge_cases() -> Result<()> {
 
 #[gtest]
 fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<()> {
-    use std::collections::HashMap;
-
     use super::{FieldReference, QueryMatch, StoredDocumentVersion};
     use crate::reference::DocumentRef;
 
@@ -2729,25 +2716,25 @@ fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<
         name: DocumentRef::new(col.clone(), "empty"),
         create_time: Default::default(),
         update_time: Default::default(),
-        fields: HashMap::new(),
+        fields: FieldMap::new(),
     };
     let scored_null = StoredDocumentVersion {
         name: DocumentRef::new(col.clone(), "scored-null"),
         create_time: Default::default(),
         update_time: Default::default(),
-        fields: HashMap::from([("score".to_string(), Value::null())]),
+        fields: FieldMap::from([("score".to_string(), Value::null())]),
     };
     let scored_int = StoredDocumentVersion {
         name: DocumentRef::new(col.clone(), "scored-int"),
         create_time: Default::default(),
         update_time: Default::default(),
-        fields: HashMap::from([("score".to_string(), Value::integer(10))]),
+        fields: FieldMap::from([("score".to_string(), Value::integer(10))]),
     };
     let wrong_col_doc = StoredDocumentVersion {
         name: DocumentRef::new(other_col, "empty"),
         create_time: Default::default(),
         update_time: Default::default(),
-        fields: HashMap::from([("score".to_string(), Value::integer(10))]),
+        fields: FieldMap::from([("score".to_string(), Value::integer(10))]),
     };
 
     // Standard Edition default query synthesizes `ORDER BY __name__ ASC`.
@@ -2784,7 +2771,7 @@ fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<
         name: DocumentRef::new(col.clone(), "typed"),
         create_time: Default::default(),
         update_time: Default::default(),
-        fields: HashMap::from([
+        fields: FieldMap::from([
             ("int_val".to_string(), Value::integer(10)),
             ("dbl_val".to_string(), Value::double(2.5)),
             ("nan_val".to_string(), Value::double(f64::NAN)),
@@ -2793,7 +2780,7 @@ fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<
             ("bool_val".to_string(), Value::boolean(true)),
             (
                 "map_val".to_string(),
-                Value::map(HashMap::from([("nested".to_string(), Value::integer(7))])),
+                Value::map(FieldMap::from([("nested".to_string(), Value::integer(7))])),
             ),
             ("dist".to_string(), Value::string("shadowed-by-distance")),
         ]),
@@ -2923,7 +2910,7 @@ fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<
             let name: DocumentRef = format!("{root}/{rel}").parse().unwrap();
             let fields = tie
                 .as_ref()
-                .map(|v| HashMap::from([("tie".to_string(), v.clone())]))
+                .map(|v| FieldMap::from([("tie".to_string(), v.clone())]))
                 .unwrap_or_default();
             Arc::new(StoredDocumentVersion {
                 name,
@@ -3022,8 +3009,6 @@ fn matches_prefilters_and_find_nearest_tie_cmp_document_name_parity() -> Result<
 
 #[gtest]
 fn doc_on_left_of_cursor_document_name_matches_value_cmp() -> Result<()> {
-    use std::collections::HashMap;
-
     use googleapis::google::{firestore::v1::value::ValueType, r#type::LatLng};
 
     use super::{FieldReference, StoredDocumentVersion};
@@ -3062,7 +3047,7 @@ fn doc_on_left_of_cursor_document_name_matches_value_cmp() -> Result<()> {
         create_time: Default::default(),
         update_time: Default::default(),
         fields: score
-            .map(|v| HashMap::from([("score".to_string(), v)]))
+            .map(|v| FieldMap::from([("score".to_string(), v)]))
             .unwrap_or_default(),
     })
     .collect();
@@ -3094,7 +3079,7 @@ fn doc_on_left_of_cursor_document_name_matches_value_cmp() -> Result<()> {
         },
         Value::array(vec![]),
         Value::vector([1.0, 2.0]),
-        Value::map(HashMap::new()),
+        Value::map(FieldMap::new()),
     ];
 
     for dir in [Direction::Ascending, Direction::Descending] {
