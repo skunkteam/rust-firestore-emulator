@@ -1,8 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
-use googleapis::google::{
-    firestore::v1::{Document, StructuredPipeline, Value, pipeline::Stage},
-    protobuf::Timestamp,
+use googleapis::{
+    FieldMap,
+    google::{
+        firestore::v1::{Document, StructuredPipeline, Value, pipeline::Stage},
+        protobuf::Timestamp,
+    },
 };
 use itertools::Itertools;
 
@@ -108,10 +111,7 @@ fn single_arg_stage<'a>(stage: &'a Stage, expected_name: &str) -> Result<&'a Val
 }
 
 /// Validates a single-argument stage whose argument must be a non-vector `MapValue`.
-fn single_map_stage<'a>(
-    stage: &'a Stage,
-    expected_name: &str,
-) -> Result<&'a HashMap<String, Value>> {
+fn single_map_stage<'a>(stage: &'a Stage, expected_name: &str) -> Result<&'a FieldMap> {
     single_arg_stage(stage, expected_name)?
         .as_map()
         .ok_or_else(|| {
@@ -141,7 +141,7 @@ fn parse_non_negative_count(stage: &Stage, expected_name: &str, label: &str) -> 
 /// Parses and validates projection/add-fields target paths deterministically, rejecting
 /// overlapping ancestor/descendant or duplicate-representation paths in the same stage.
 pub(super) fn parse_projection_paths(
-    projection_map: &HashMap<String, Value>,
+    projection_map: &FieldMap,
 ) -> Result<Vec<(FieldPath, &Value)>> {
     let mut entries: Vec<(&String, FieldPath, &Value)> = Vec::with_capacity(projection_map.len());
     for (alias, expr) in projection_map {
@@ -170,6 +170,8 @@ pub(super) fn parse_projection_paths(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use googleapis::google::firestore::v1::{
         Function, Pipeline, pipeline::Stage, value::ValueType,
     };
@@ -197,7 +199,7 @@ mod tests {
     fn remove_fields_document_name_treats_name_as_absent_in_subsequent_stages() {
         let doc = Document {
             name: "projects/p/databases/(default)/documents/c/d1".to_string(),
-            fields: HashMap::from([("x".to_string(), Value::integer(1))]),
+            fields: FieldMap::from([("x".to_string(), Value::integer(1))]),
             create_time: None,
             update_time: None,
         };
@@ -215,7 +217,7 @@ mod tests {
         let selected = select::execute(
             Stage {
                 name:    "select".to_string(),
-                args:    vec![Value::map(HashMap::from([
+                args:    vec![Value::map(FieldMap::from([
                     (
                         "name_absent".to_string(),
                         fn_val("is_absent", vec![field_ref("__name__")]),
@@ -254,7 +256,7 @@ mod tests {
 
         db.update_doc(
             &doc_ref,
-            HashMap::from([("v".to_string(), Value::integer(1))]),
+            FieldMap::from([("v".to_string(), Value::integer(1))]),
             None,
             None,
             None,
@@ -284,7 +286,7 @@ mod tests {
         let write_ts = db
             .update_doc(
                 &doc_ref,
-                HashMap::from([("v".to_string(), Value::integer(2))]),
+                FieldMap::from([("v".to_string(), Value::integer(2))]),
                 None,
                 None,
                 None,
@@ -332,7 +334,7 @@ mod tests {
         let write_ts2 = db
             .update_doc(
                 &doc_ref,
-                HashMap::from([("v".to_string(), Value::integer(3))]),
+                FieldMap::from([("v".to_string(), Value::integer(3))]),
                 None,
                 None,
                 None,

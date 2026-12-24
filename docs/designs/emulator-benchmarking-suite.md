@@ -10,7 +10,7 @@
 > Superseded in part by [`compact-vector-memory.md`](./compact-vector-memory.md) (PR 1): `MapValue`'s uncompacted `Vec<Value>` vector representation has been replaced by encapsulated `MapValue` storing valid vectors as `Arc<[f64]>`, and Standard Edition Cosine `findNearest` candidate scanning has been fused into a single contiguous `&[f64]` pass.
 
 > [!NOTE]
-> Extended by [`empirical-workload-benchmarks.md`](./empirical-workload-benchmarks.md): expands `crates/emulator-bench` from `21` to `25` canonical scenarios (adding scenarios `22`–`25` for nested-map MVCC updates, single-doc `BatchGetDocuments`, high-collection-cardinality queries, and cross-service listener fan-out) and records updated empirical workload findings and optimization priorities from `GET /emulator/v1/usage-summary`.
+> Extended by [`empirical-workload-benchmarks.md`](./empirical-workload-benchmarks.md) (expanding `crates/emulator-bench` from `21` to `25` canonical scenarios, `#22`–`#25`, and recording empirical workload findings from `GET /emulator/v1/usage-summary`) and by PR 3a and PR 3b in [`mvcc-structural-sharing.md`](./mvcc-structural-sharing.md) (PR 3a expanding `crates/emulator-bench` from `25` to `28` canonical scenarios, `#1`–`#28`, adding `#26`–`#28` for dotted nested-subfield updates, full `set()` overwrites, and single-version nested-map inserts while keeping existing scenarios unchanged; PR 3b adopting copy-on-write `FieldMap` storage, `.extern_path` `Document`, `16 B` `MapValue`, and `40 B` `Value`, with PR 3b benchmark targets and comparison results linked in [`mvcc-structural-sharing.md`](./mvcc-structural-sharing.md)).
 
 ## Overview
 

@@ -22,7 +22,7 @@ pub(super) fn execute(stage: Stage, mut docs: Vec<Document>) -> Result<Vec<Docum
 mod tests {
     use std::collections::HashMap;
 
-    use googleapis::google::firestore::v1::Value;
+    use googleapis::{FieldMap, google::firestore::v1::Value};
 
     use super::*;
     use crate::GenericDatabaseError;
@@ -32,7 +32,7 @@ mod tests {
             .into_iter()
             .map(|id| Document {
                 name: format!("projects/p/databases/(default)/documents/c/{id}"),
-                fields: HashMap::new(),
+                fields: FieldMap::new(),
                 create_time: None,
                 update_time: None,
             })

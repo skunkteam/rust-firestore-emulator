@@ -1,7 +1,13 @@
-use std::collections::HashMap;
-
 use bytes::BufMut;
-use googleapis::google::{firestore::v1::Value, protobuf::Timestamp};
+use googleapis::{FieldMap, google::protobuf::Timestamp};
+use prost::{
+    DecodeError, Message,
+    bytes::Buf,
+    encoding::{
+        DecodeContext, WireType, encode_key, encode_varint, encoded_len_varint, key_len,
+        skip_field, string,
+    },
+};
 
 use super::SnapshotError;
 use crate::config::{DatabaseConcurrencyMode, DatabaseEdition};
@@ -107,12 +113,60 @@ pub(super) struct DatabaseStart {
     pub(super) concurrency_mode: i32,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+const DOCUMENT_RECORD_PATH_TAG: u32 = 1;
+const DOCUMENT_RECORD_FIELDS_TAG: u32 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct DocumentRecord {
-    #[prost(string, tag = "1")]
     pub(super) document_path: String,
-    #[prost(map = "string, message", tag = "2")]
-    pub(super) fields: HashMap<String, Value>,
+    pub(super) fields: FieldMap,
+}
+
+impl Message for DocumentRecord {
+    fn encode_raw(&self, buf: &mut impl BufMut) {
+        if !self.document_path.is_empty() {
+            string::encode(DOCUMENT_RECORD_PATH_TAG, &self.document_path, buf);
+        }
+        self.fields.proto_encode(DOCUMENT_RECORD_FIELDS_TAG, buf);
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        match tag {
+            DOCUMENT_RECORD_PATH_TAG => string::merge(wire_type, &mut self.document_path, buf, ctx)
+                .map_err(|mut err| {
+                    err.push("DocumentRecord", "document_path");
+                    err
+                }),
+            DOCUMENT_RECORD_FIELDS_TAG => self
+                .fields
+                .proto_merge_entry(wire_type, buf, ctx)
+                .map_err(|mut err| {
+                    err.push("DocumentRecord", "fields");
+                    err
+                }),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        let path_len = if self.document_path.is_empty() {
+            0
+        } else {
+            string::encoded_len(DOCUMENT_RECORD_PATH_TAG, &self.document_path)
+        };
+        path_len + self.fields.proto_encoded_len(DOCUMENT_RECORD_FIELDS_TAG)
+    }
+
+    fn clear(&mut self) {
+        self.document_path.clear();
+        self.fields.clear();
+    }
 }
 
 fn encoded_len_str_parts(tag: u32, parts: &[&str]) -> usize {
@@ -120,49 +174,33 @@ fn encoded_len_str_parts(tag: u32, parts: &[&str]) -> usize {
     if len == 0 {
         0
     } else {
-        prost::encoding::key_len(tag) + prost::encoding::encoded_len_varint(len as u64) + len
+        key_len(tag) + encoded_len_varint(len as u64) + len
     }
 }
 
 fn encode_str_parts(tag: u32, parts: &[&str], buf: &mut impl BufMut) {
     let len: usize = parts.iter().map(|part| part.len()).sum();
     if len != 0 {
-        prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, buf);
-        prost::encoding::encode_varint(len as u64, buf);
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(len as u64, buf);
         for part in parts {
             buf.put_slice(part.as_bytes());
         }
     }
 }
 
-pub(super) fn document_record_encoded_len_parts(
-    parts: &[&str],
-    fields: &HashMap<String, Value>,
-) -> usize {
-    encoded_len_str_parts(1, parts)
-        + prost::encoding::hash_map::encoded_len(
-            prost::encoding::string::encoded_len,
-            prost::encoding::message::encoded_len,
-            2,
-            fields,
-        )
+pub(super) fn document_record_encoded_len_parts(parts: &[&str], fields: &FieldMap) -> usize {
+    encoded_len_str_parts(DOCUMENT_RECORD_PATH_TAG, parts)
+        + fields.proto_encoded_len(DOCUMENT_RECORD_FIELDS_TAG)
 }
 
 pub(super) fn encode_document_record_parts(
     parts: &[&str],
-    fields: &HashMap<String, Value>,
+    fields: &FieldMap,
     buf: &mut impl BufMut,
 ) {
-    encode_str_parts(1, parts, buf);
-    prost::encoding::hash_map::encode(
-        prost::encoding::string::encode,
-        prost::encoding::string::encoded_len,
-        prost::encoding::message::encode,
-        prost::encoding::message::encoded_len,
-        2,
-        fields,
-        buf,
-    );
+    encode_str_parts(DOCUMENT_RECORD_PATH_TAG, parts, buf);
+    fields.proto_encode(DOCUMENT_RECORD_FIELDS_TAG, buf);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -171,4 +209,56 @@ pub(super) struct EndOfSnapshot {
     pub(super) total_databases: u64,
     #[prost(uint64, tag = "2")]
     pub(super) total_documents: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use googleapis::google::firestore::v1::Value;
+    use prost::encoding::{encode_key, encode_varint};
+
+    use super::*;
+
+    #[test]
+    fn document_record_wire_unknown_tags_clear_and_error_attribution() {
+        let mut unknown_ok = Vec::new();
+        encode_key(99, WireType::Varint, &mut unknown_ok);
+        encode_varint(42, &mut unknown_ok);
+        string::encode(
+            DOCUMENT_RECORD_PATH_TAG,
+            &"c/d".to_string(),
+            &mut unknown_ok,
+        );
+
+        let mut decoded = DocumentRecord::decode(unknown_ok.as_slice()).unwrap();
+        assert_eq!(decoded.document_path, "c/d");
+
+        decoded.fields.insert("k".to_string(), Value::integer(7));
+        assert!(decoded.encoded_len() > 0);
+        decoded.clear();
+        assert_eq!(decoded, DocumentRecord::default());
+        assert_eq!(decoded.encoded_len(), 0);
+
+        let mut unknown_bad = Vec::new();
+        encode_key(99, WireType::Varint, &mut unknown_bad);
+        let err_unknown = DocumentRecord::decode(unknown_bad.as_slice())
+            .unwrap_err()
+            .to_string();
+        assert!(!err_unknown.contains("DocumentRecord."));
+
+        for (tag, field_name) in [
+            (DOCUMENT_RECORD_PATH_TAG, "DocumentRecord.document_path"),
+            (DOCUMENT_RECORD_FIELDS_TAG, "DocumentRecord.fields"),
+        ] {
+            let mut bad = Vec::new();
+            encode_key(tag, WireType::Varint, &mut bad);
+            encode_varint(1, &mut bad);
+            let err = DocumentRecord::decode(bad.as_slice())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(field_name),
+                "expected {field_name} in error {err:?}"
+            );
+        }
+    }
 }
