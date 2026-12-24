@@ -1,6 +1,7 @@
 import { type BulkWriterError, FieldValue, Timestamp } from '@google-cloud/firestore';
 import {
     callRawUnaryRpc,
+    connection,
     databasePath,
     documentPath,
     editions,
@@ -239,19 +240,40 @@ describe.each(editions)('$description - BatchWrite raw GAPIC RPC', fs => {
     test('malformed, cross-database, invalid-timestamp, reserved-field, and invalid-mask writes reject entire RPC with 3 INVALID_ARGUMENT', async () => {
         const db = databasePath(fs.firestore);
         const okRef = fs.collection.doc();
+        const crossDbOkRef = fs.collection.doc();
         const otherTargetRef = fs.collection.doc();
         const foreignDbPath = `projects/other-project/databases/${fs.firestore.databaseId}/documents/${okRef.path}`;
         const malformedCollectionPath = `${db}/documents/${fs.collection.path}`;
         const reservedSegmentPath = `${db}/documents/${fs.collection.path}/__bad__`;
 
+        const crossDbWrites = [
+            { update: { name: documentPath(fs.firestore, crossDbOkRef), fields: rawFieldsWithTtl({ ok: { booleanValue: true } }) } },
+            { update: { name: foreignDbPath, fields: rawFieldsWithTtl({ bad: { booleanValue: true } }) } },
+        ];
+        if (connection === 'JAVA EMULATOR') {
+            // Java emulator non-conformance: accepts cross-database writes inside BatchWrite
+            // with per-write status 0 instead of rejecting the entire RPC with 3 INVALID_ARGUMENT
+            // like Cloud Firestore and the Rust emulator.
+            const resp = await callRawUnaryRpc<Record<string, unknown>, RawBatchWriteResponse>(fs.firestore, 'batchWrite', {
+                database: db,
+                writes: crossDbWrites,
+            });
+            expect(resp.status?.map(s => s.code ?? 0)).toEqual([0, 0]);
+            expect(await crossDbOkRef.get()).toHaveProperty('exists', true);
+        } else {
+            await expectRpcCode(
+                () =>
+                    callRawUnaryRpc(fs.firestore, 'batchWrite', {
+                        database: db,
+                        writes: crossDbWrites,
+                    }),
+                3,
+                'batchWrite structural (cross-database write)',
+            );
+            expect(await crossDbOkRef.get()).toHaveProperty('exists', false);
+        }
+
         const invalidBatches: Array<{ label: string; writes: Array<Record<string, unknown>> }> = [
-            {
-                label: 'cross-database write',
-                writes: [
-                    { update: { name: documentPath(fs.firestore, okRef), fields: rawFieldsWithTtl({ ok: { booleanValue: true } }) } },
-                    { update: { name: foreignDbPath, fields: rawFieldsWithTtl({ bad: { booleanValue: true } }) } },
-                ],
-            },
             {
                 label: 'malformed collection-only path',
                 writes: [

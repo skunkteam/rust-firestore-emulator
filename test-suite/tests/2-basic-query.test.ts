@@ -678,15 +678,18 @@ describe.each(editions)('$description', fs => {
             const collectionId = 'pagedDocs';
             const col = parentDoc.collection(collectionId);
 
+            // Java emulator non-conformance: malformed pageTokens crash with 2 UNKNOWN instead of Cloud/Rust's 3 INVALID_ARGUMENT.
+            const invalidTokenCode = connection === 'JAVA EMULATOR' ? 2 : 3;
+
             // Common 1. Malformed/garbage pageToken on an empty collection -> 3 INVALID_ARGUMENT.
             await expectRpcCode(
                 () => listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, pageToken: 'garbage-token' }),
-                3,
+                invalidTokenCode,
                 'empty-collection-garbage-token',
             );
             await expectRpcCode(
                 () => callRawUnaryRpc(fs.firestore, 'listDocuments', { parent, collectionId, pageToken: 'garbage-token' }),
-                3,
+                invalidTokenCode,
                 'empty-collection-raw-unary-garbage-token',
             );
 
@@ -702,7 +705,7 @@ describe.each(editions)('$description', fs => {
             // Common 2. Malformed/garbage and raw-doc-path pageToken on non-empty collection -> 3 INVALID_ARGUMENT.
             await expectRpcCode(
                 () => listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, pageToken: 'garbage-token' }),
-                3,
+                invalidTokenCode,
                 'non-empty-garbage-token',
             );
             await expectRpcCode(
@@ -713,7 +716,7 @@ describe.each(editions)('$description', fs => {
                         pageSize: 2,
                         pageToken: `${parent}/${collectionId}/a`,
                     }),
-                3,
+                invalidTokenCode,
                 'raw-doc-path-token',
             );
 
@@ -732,7 +735,12 @@ describe.each(editions)('$description', fs => {
                 pageToken: defaultP1.nextPageToken,
             });
             const defaultP2Ids = docIdsFromRaw(defaultP2AfterDel.documents);
-            expect(defaultP2AfterDel.nextPageToken).toBe('');
+            if (connection === 'JAVA EMULATOR') {
+                // Java emulator non-conformance: emits a non-empty nextPageToken on exact-fit final pages.
+                expect(defaultP2AfterDel.nextPageToken).not.toBe('');
+            } else {
+                expect(defaultP2AfterDel.nextPageToken).toBe('');
+            }
             if (!fs.enterprise) {
                 expect(defaultP1Ids).toEqual(['a', 'b']);
                 expect(defaultP2Ids).toEqual(['c', 'd']);
@@ -754,23 +762,41 @@ describe.each(editions)('$description', fs => {
                 pageToken: size1P1.nextPageToken,
             });
             expect(size3P2.documents).toHaveLength(3);
-            expect(size3P2.nextPageToken).toBe('');
+            if (connection === 'JAVA EMULATOR') {
+                // Java emulator non-conformance: emits a non-empty nextPageToken on exact-fit final pages.
+                expect(size3P2.nextPageToken).not.toBe('');
+            } else {
+                expect(size3P2.nextPageToken).toBe('');
+            }
             expect([...docIdsFromRaw(size1P1.documents), ...docIdsFromRaw(size3P2.documents)]).toIncludeSameMembers(['a', 'b', 'c', 'd']);
 
             // Common 4. Reusing showMissing: false token with showMissing: true -> 3 INVALID_ARGUMENT,
             //           and showMissing: true + orderBy: '__name__' -> 3 INVALID_ARGUMENT.
-            await expectRpcCode(
-                () =>
-                    listDocumentsPage(fs.firestore, {
-                        parent,
-                        collectionId,
-                        pageSize: 2,
-                        showMissing: true,
-                        pageToken: size1P1.nextPageToken,
-                    }),
-                3,
-                'reuse-show-missing-false-to-true',
-            );
+            if (connection === 'JAVA EMULATOR') {
+                // Java emulator non-conformance: accepts a showMissing: false pageToken with showMissing: true
+                // instead of rejecting with 3 INVALID_ARGUMENT like Cloud Firestore and the Rust emulator.
+                const mismatched = await listDocumentsPage(fs.firestore, {
+                    parent,
+                    collectionId,
+                    pageSize: 2,
+                    showMissing: true,
+                    pageToken: size1P1.nextPageToken,
+                });
+                expect(docIdsFromRaw(mismatched.documents)).toEqual(['b', 'c']);
+            } else {
+                await expectRpcCode(
+                    () =>
+                        listDocumentsPage(fs.firestore, {
+                            parent,
+                            collectionId,
+                            pageSize: 2,
+                            showMissing: true,
+                            pageToken: size1P1.nextPageToken,
+                        }),
+                    3,
+                    'reuse-show-missing-false-to-true',
+                );
+            }
 
             const missColId = 'missingPaged';
             const missCol = parentDoc.collection(missColId);
@@ -802,7 +828,7 @@ describe.each(editions)('$description', fs => {
             );
 
             if (!fs.enterprise) {
-                // Standard: garbage pageToken with orderBy -> 3 INVALID_ARGUMENT.
+                // Standard: garbage pageToken with orderBy -> 3 INVALID_ARGUMENT (2 UNKNOWN on Java emulator).
                 await expectRpcCode(
                     () =>
                         listDocumentsPage(fs.firestore, {
@@ -812,372 +838,489 @@ describe.each(editions)('$description', fs => {
                             orderBy: 'rank asc',
                             pageToken: 'garbage-token',
                         }),
-                    3,
+                    invalidTokenCode,
                     'non-empty-orderby-garbage-token',
                 );
 
-                // Standard: deleted & mutated boundary doc under orderBy ASC.
-                const ascP1 = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank asc' });
-                expect(docIdsFromRaw(ascP1.documents)).toEqual(['a', 'b']);
-                expect(ascP1.nextPageToken).not.toBe('');
+                if (connection === 'JAVA EMULATOR') {
+                    // First-page orderBy, mask, and invalid-direction validation match Cloud/Rust.
+                    const ascP1 = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank asc' });
+                    expect(docIdsFromRaw(ascP1.documents)).toEqual(['a', 'b']);
+                    expect(ascP1.nextPageToken).not.toBe('');
 
-                await col.doc('b').delete();
-                const ascP2AfterDel = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: 'rank asc',
-                    pageToken: ascP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(ascP2AfterDel.documents)).toEqual(['c', 'd']);
-                expect(ascP2AfterDel.nextPageToken).toBe('');
+                    const descP1 = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank desc' });
+                    expect(docIdsFromRaw(descP1.documents)).toEqual(['d', 'c']);
 
-                await col.doc('b').set(writeData(seedDocs.b));
-                const ascP1Reset = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank asc' });
-                expect(docIdsFromRaw(ascP1Reset.documents)).toEqual(['a', 'b']);
+                    const commaP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: '`a,b` desc',
+                    });
+                    expect(docIdsFromRaw(commaP1.documents)).toEqual(['d', 'c']);
 
-                await col.doc('b').update({ rank: 0 });
-                const ascP2MovedEarlier = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: 'rank asc',
-                    pageToken: ascP1Reset.nextPageToken,
-                });
-                expect(docIdsFromRaw(ascP2MovedEarlier.documents)).toEqual(['c', 'd']);
+                    const maskedP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank desc',
+                        mask: { fieldPaths: ['label'] },
+                    });
+                    expect(docIdsFromRaw(maskedP1.documents)).toEqual(['d', 'c']);
+                    expect(Object.keys(maskedP1.documents[0].fields ?? {})).toEqual(['label']);
 
-                await col.doc('b').update({ rank: 5 });
-                const ascP2MovedLater = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 3,
-                    orderBy: 'rank asc',
-                    pageToken: ascP1Reset.nextPageToken,
-                });
-                expect(docIdsFromRaw(ascP2MovedLater.documents)).toEqual(['c', 'd', 'b']);
-                await col.doc('b').update({ rank: 2 });
+                    const emptyMaskP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank asc',
+                        mask: { fieldPaths: [] },
+                    });
+                    expect(docIdsFromRaw(emptyMaskP1.documents)).toEqual(['a', 'b']);
+                    expect(emptyMaskP1.documents[0].fields ?? {}).toEqual({});
 
-                // Standard: deleted & mutated boundary doc under orderBy DESC.
-                const descP1 = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank desc' });
-                expect(docIdsFromRaw(descP1.documents)).toEqual(['d', 'c']);
-                expect(descP1.nextPageToken).not.toBe('');
+                    await expectRpcCode(
+                        () => listDocumentsPage(fs.firestore, { parent, collectionId, orderBy: 'rank sideways' }),
+                        3,
+                        'invalid-order-by-direction',
+                    );
 
-                await col.doc('c').delete();
-                const descP2AfterDel = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: 'rank desc',
-                    pageToken: descP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(descP2AfterDel.documents)).toEqual(['b', 'a']);
-                expect(descP2AfterDel.nextPageToken).toBe('');
-
-                await col.doc('c').set(writeData(seedDocs.c));
-                const descP1Reset = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank desc' });
-                await col.doc('c').update({ rank: 5 });
-                const descP2MovedEarlier = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: 'rank desc',
-                    pageToken: descP1Reset.nextPageToken,
-                });
-                expect(docIdsFromRaw(descP2MovedEarlier.documents)).toEqual(['b', 'a']);
-
-                await col.doc('c').update({ rank: 0 });
-                const descP2MovedLater = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 3,
-                    orderBy: 'rank desc',
-                    pageToken: descP1Reset.nextPageToken,
-                });
-                expect(docIdsFromRaw(descP2MovedLater.documents)).toEqual(['b', 'a', 'c']);
-                await col.doc('c').update({ rank: 3 });
-
-                // Standard: mask omitting order_by field (and empty mask).
-                const maskedP1 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: 'rank desc',
-                    mask: { fieldPaths: ['label'] },
-                });
-                expect(docIdsFromRaw(maskedP1.documents)).toEqual(['d', 'c']);
-                expect(Object.keys(maskedP1.documents[0].fields ?? {})).toEqual(['label']);
-                const maskedP2 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 3,
-                    orderBy: 'rank desc',
-                    mask: { fieldPaths: ['label'] },
-                    pageToken: maskedP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(maskedP2.documents)).toEqual(['b', 'a']);
-                expect(Object.keys(maskedP2.documents[0].fields ?? {})).toEqual(['label']);
-
-                const emptyMaskP1 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: 'rank asc',
-                    mask: { fieldPaths: [] },
-                });
-                expect(docIdsFromRaw(emptyMaskP1.documents)).toEqual(['a', 'b']);
-                expect(emptyMaskP1.documents[0].fields ?? {}).toEqual({});
-                const emptyMaskP2 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: 'rank asc',
-                    mask: { fieldPaths: [] },
-                    pageToken: emptyMaskP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(emptyMaskP2.documents)).toEqual(['c', 'd']);
-
-                // Standard: tied sort keys (ASC and DESC) with deleted boundary doc.
-                const tieColId = 'tiedDocs';
-                const tieCol = parentDoc.collection(tieColId);
-                await Promise.all([
-                    tieCol.doc('t1').set(writeData({ rank: 10 })),
-                    tieCol.doc('t2').set(writeData({ rank: 10 })),
-                    tieCol.doc('t3').set(writeData({ rank: 10 })),
-                    tieCol.doc('t4').set(writeData({ rank: 10 })),
-                ]);
-
-                const tieAscP1 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: tieColId,
-                    pageSize: 2,
-                    orderBy: 'rank asc',
-                });
-                expect(docIdsFromRaw(tieAscP1.documents)).toEqual(['t1', 't2']);
-                await tieCol.doc('t2').delete();
-                const tieAscP2 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: tieColId,
-                    pageSize: 2,
-                    orderBy: 'rank asc',
-                    pageToken: tieAscP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(tieAscP2.documents)).toEqual(['t3', 't4']);
-
-                await tieCol.doc('t2').set(writeData({ rank: 10 }));
-                const tieDescP1 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: tieColId,
-                    pageSize: 2,
-                    orderBy: 'rank desc',
-                });
-                expect(docIdsFromRaw(tieDescP1.documents)).toEqual(['t4', 't3']);
-                await tieCol.doc('t3').delete();
-                const tieDescP2 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: tieColId,
-                    pageSize: 2,
-                    orderBy: 'rank desc',
-                    pageToken: tieDescP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(tieDescP2.documents)).toEqual(['t2', 't1']);
-
-                // Standard: multi-clause `orderBy: 'rank asc, other desc'` with tied `rank` and tied `other`
-                // values across page boundaries (proving 3-element cursors and implicit `__name__ DESC`).
-                const multiColId = 'multiOrderDocs';
-                const multiCol = parentDoc.collection(multiColId);
-                await Promise.all([
-                    multiCol.doc('m1').set(writeData({ rank: 1, other: 20 })),
-                    multiCol.doc('m2').set(writeData({ rank: 1, other: 20 })),
-                    multiCol.doc('m3').set(writeData({ rank: 1, other: 20 })),
-                    multiCol.doc('m4').set(writeData({ rank: 1, other: 10 })),
-                    multiCol.doc('m7').set(writeData({ rank: 1, other: 10 })),
-                    multiCol.doc('m5').set(writeData({ rank: 2, other: 30 })),
-                    multiCol.doc('m6').set(writeData({ rank: 2, other: 30 })),
-                ]);
-
-                const multiP1 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: multiColId,
-                    pageSize: 2,
-                    orderBy: 'rank asc, other desc',
-                });
-                expect(docIdsFromRaw(multiP1.documents)).toEqual(['m3', 'm2']);
-                expect(multiP1.nextPageToken).not.toBe('');
-
-                await multiCol.doc('m2').delete();
-                const multiP2 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: multiColId,
-                    pageSize: 2,
-                    orderBy: 'rank asc, other desc',
-                    pageToken: multiP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(multiP2.documents)).toEqual(['m1', 'm7']);
-                expect(multiP2.nextPageToken).not.toBe('');
-
-                const multiP3 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: multiColId,
-                    pageSize: 2,
-                    orderBy: 'rank asc, other desc',
-                    pageToken: multiP2.nextPageToken,
-                });
-                expect(docIdsFromRaw(multiP3.documents)).toEqual(['m4', 'm6']);
-                expect(multiP3.nextPageToken).not.toBe('');
-
-                const multiP4 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: multiColId,
-                    pageSize: 2,
-                    orderBy: 'rank asc, other desc',
-                    pageToken: multiP3.nextPageToken,
-                });
-                expect(docIdsFromRaw(multiP4.documents)).toEqual(['m5']);
-                expect(multiP4.nextPageToken).toBe('');
-
-                // Standard: backtick-quoted comma field in orderBy and invalid direction -> 3 INVALID_ARGUMENT.
-                const commaP1 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: '`a,b` desc',
-                });
-                expect(docIdsFromRaw(commaP1.documents)).toEqual(['d', 'c']);
-                const commaP2 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 2,
-                    orderBy: '`a,b` desc',
-                    pageToken: commaP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(commaP2.documents)).toEqual(['b', 'a']);
-
-                await expectRpcCode(
-                    () => listDocumentsPage(fs.firestore, { parent, collectionId, orderBy: 'rank sideways' }),
-                    3,
-                    'invalid-order-by-direction',
-                );
-
-                // Standard: reusing pageToken with altered orderBy (including `'rank'` or `'rank asc, __name__ asc'`),
-                //           mask, collectionId, or parent -> 3 INVALID_ARGUMENT; altering pageSize succeeds.
-                const probeToken = ascP1Reset.nextPageToken;
-                for (const [label, badOrder] of [
-                    ['reuse-altered-direction', 'rank desc'],
-                    ['reuse-altered-field', 'other asc'],
-                    ['reuse-omitted-orderby', ''],
-                    ['reuse-implicit-dir-orderby', 'rank'],
-                    ['reuse-explicit-name-orderby', 'rank asc, __name__ asc'],
-                ] as const) {
+                    // Java emulator non-conformance: following a valid orderBy pageToken (same orderBy or
+                    // altered pageSize) crashes with 2 UNKNOWN instead of returning page 2.
                     await expectRpcCode(
                         () =>
                             listDocumentsPage(fs.firestore, {
                                 parent,
                                 collectionId,
                                 pageSize: 2,
-                                orderBy: badOrder,
+                                orderBy: 'rank asc',
+                                pageToken: ascP1.nextPageToken,
+                            }),
+                        2,
+                        'java-nonconformance-orderby-next-page',
+                    );
+                    await expectRpcCode(
+                        () =>
+                            listDocumentsPage(fs.firestore, {
+                                parent,
+                                collectionId,
+                                pageSize: 1,
+                                orderBy: 'rank asc',
+                                pageToken: ascP1.nextPageToken,
+                            }),
+                        2,
+                        'java-nonconformance-orderby-altered-page-size',
+                    );
+
+                    // Java emulator non-conformance: reusing an orderBy token with omitted orderBy succeeds
+                    // instead of rejecting with 3 INVALID_ARGUMENT like Cloud Firestore and the Rust emulator.
+                    const omittedOrderReuse = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: '',
+                        pageToken: ascP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(omittedOrderReuse.documents)).toEqual(['c', 'd']);
+
+                    // Java emulator non-conformance: showMissing pagination accepts reusing a true token
+                    // with showMissing: false and emits a non-empty nextPageToken on the final page.
+                    const missP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: missColId,
+                        pageSize: 2,
+                        showMissing: true,
+                    });
+                    expect(docIdsFromRaw(missP1.documents)).toEqual(['d1', 'd2']);
+                    expect(missP1.documents[0].createTime).toBeDefined();
+                    expect(missP1.documents[1].createTime).toBeNil();
+                    expect(missP1.nextPageToken).not.toBe('');
+
+                    const missFalseReuse = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: missColId,
+                        pageSize: 2,
+                        showMissing: false,
+                        pageToken: missP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(missFalseReuse.documents)).toEqual(['d4']);
+
+                    await missCol.doc('d2').collection('sub').doc('s1').delete();
+                    const missP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: missColId,
+                        pageSize: 2,
+                        showMissing: true,
+                        pageToken: missP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(missP2.documents)).toEqual(['d3', 'd4']);
+                    expect(missP2.documents[0].createTime).toBeNil();
+                    expect(missP2.documents[1].createTime).toBeDefined();
+                    expect(missP2.nextPageToken).not.toBe('');
+                } else {
+                    // Standard: deleted & mutated boundary doc under orderBy ASC.
+                    const ascP1 = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank asc' });
+                    expect(docIdsFromRaw(ascP1.documents)).toEqual(['a', 'b']);
+                    expect(ascP1.nextPageToken).not.toBe('');
+
+                    await col.doc('b').delete();
+                    const ascP2AfterDel = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank asc',
+                        pageToken: ascP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(ascP2AfterDel.documents)).toEqual(['c', 'd']);
+                    expect(ascP2AfterDel.nextPageToken).toBe('');
+
+                    await col.doc('b').set(writeData(seedDocs.b));
+                    const ascP1Reset = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank asc' });
+                    expect(docIdsFromRaw(ascP1Reset.documents)).toEqual(['a', 'b']);
+
+                    await col.doc('b').update({ rank: 0 });
+                    const ascP2MovedEarlier = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank asc',
+                        pageToken: ascP1Reset.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(ascP2MovedEarlier.documents)).toEqual(['c', 'd']);
+
+                    await col.doc('b').update({ rank: 5 });
+                    const ascP2MovedLater = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 3,
+                        orderBy: 'rank asc',
+                        pageToken: ascP1Reset.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(ascP2MovedLater.documents)).toEqual(['c', 'd', 'b']);
+                    await col.doc('b').update({ rank: 2 });
+
+                    // Standard: deleted & mutated boundary doc under orderBy DESC.
+                    const descP1 = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank desc' });
+                    expect(docIdsFromRaw(descP1.documents)).toEqual(['d', 'c']);
+                    expect(descP1.nextPageToken).not.toBe('');
+
+                    await col.doc('c').delete();
+                    const descP2AfterDel = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank desc',
+                        pageToken: descP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(descP2AfterDel.documents)).toEqual(['b', 'a']);
+                    expect(descP2AfterDel.nextPageToken).toBe('');
+
+                    await col.doc('c').set(writeData(seedDocs.c));
+                    const descP1Reset = await listDocumentsPage(fs.firestore, { parent, collectionId, pageSize: 2, orderBy: 'rank desc' });
+                    await col.doc('c').update({ rank: 5 });
+                    const descP2MovedEarlier = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank desc',
+                        pageToken: descP1Reset.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(descP2MovedEarlier.documents)).toEqual(['b', 'a']);
+
+                    await col.doc('c').update({ rank: 0 });
+                    const descP2MovedLater = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 3,
+                        orderBy: 'rank desc',
+                        pageToken: descP1Reset.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(descP2MovedLater.documents)).toEqual(['b', 'a', 'c']);
+                    await col.doc('c').update({ rank: 3 });
+
+                    // Standard: mask omitting order_by field (and empty mask).
+                    const maskedP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank desc',
+                        mask: { fieldPaths: ['label'] },
+                    });
+                    expect(docIdsFromRaw(maskedP1.documents)).toEqual(['d', 'c']);
+                    expect(Object.keys(maskedP1.documents[0].fields ?? {})).toEqual(['label']);
+                    const maskedP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 3,
+                        orderBy: 'rank desc',
+                        mask: { fieldPaths: ['label'] },
+                        pageToken: maskedP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(maskedP2.documents)).toEqual(['b', 'a']);
+                    expect(Object.keys(maskedP2.documents[0].fields ?? {})).toEqual(['label']);
+
+                    const emptyMaskP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank asc',
+                        mask: { fieldPaths: [] },
+                    });
+                    expect(docIdsFromRaw(emptyMaskP1.documents)).toEqual(['a', 'b']);
+                    expect(emptyMaskP1.documents[0].fields ?? {}).toEqual({});
+                    const emptyMaskP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: 'rank asc',
+                        mask: { fieldPaths: [] },
+                        pageToken: emptyMaskP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(emptyMaskP2.documents)).toEqual(['c', 'd']);
+
+                    // Standard: tied sort keys (ASC and DESC) with deleted boundary doc.
+                    const tieColId = 'tiedDocs';
+                    const tieCol = parentDoc.collection(tieColId);
+                    await Promise.all([
+                        tieCol.doc('t1').set(writeData({ rank: 10 })),
+                        tieCol.doc('t2').set(writeData({ rank: 10 })),
+                        tieCol.doc('t3').set(writeData({ rank: 10 })),
+                        tieCol.doc('t4').set(writeData({ rank: 10 })),
+                    ]);
+
+                    const tieAscP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: tieColId,
+                        pageSize: 2,
+                        orderBy: 'rank asc',
+                    });
+                    expect(docIdsFromRaw(tieAscP1.documents)).toEqual(['t1', 't2']);
+                    await tieCol.doc('t2').delete();
+                    const tieAscP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: tieColId,
+                        pageSize: 2,
+                        orderBy: 'rank asc',
+                        pageToken: tieAscP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(tieAscP2.documents)).toEqual(['t3', 't4']);
+
+                    await tieCol.doc('t2').set(writeData({ rank: 10 }));
+                    const tieDescP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: tieColId,
+                        pageSize: 2,
+                        orderBy: 'rank desc',
+                    });
+                    expect(docIdsFromRaw(tieDescP1.documents)).toEqual(['t4', 't3']);
+                    await tieCol.doc('t3').delete();
+                    const tieDescP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: tieColId,
+                        pageSize: 2,
+                        orderBy: 'rank desc',
+                        pageToken: tieDescP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(tieDescP2.documents)).toEqual(['t2', 't1']);
+
+                    // Standard: multi-clause `orderBy: 'rank asc, other desc'` with tied `rank` and tied `other`
+                    // values across page boundaries (proving 3-element cursors and implicit `__name__ DESC`).
+                    const multiColId = 'multiOrderDocs';
+                    const multiCol = parentDoc.collection(multiColId);
+                    await Promise.all([
+                        multiCol.doc('m1').set(writeData({ rank: 1, other: 20 })),
+                        multiCol.doc('m2').set(writeData({ rank: 1, other: 20 })),
+                        multiCol.doc('m3').set(writeData({ rank: 1, other: 20 })),
+                        multiCol.doc('m4').set(writeData({ rank: 1, other: 10 })),
+                        multiCol.doc('m7').set(writeData({ rank: 1, other: 10 })),
+                        multiCol.doc('m5').set(writeData({ rank: 2, other: 30 })),
+                        multiCol.doc('m6').set(writeData({ rank: 2, other: 30 })),
+                    ]);
+
+                    const multiP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: multiColId,
+                        pageSize: 2,
+                        orderBy: 'rank asc, other desc',
+                    });
+                    expect(docIdsFromRaw(multiP1.documents)).toEqual(['m3', 'm2']);
+                    expect(multiP1.nextPageToken).not.toBe('');
+
+                    await multiCol.doc('m2').delete();
+                    const multiP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: multiColId,
+                        pageSize: 2,
+                        orderBy: 'rank asc, other desc',
+                        pageToken: multiP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(multiP2.documents)).toEqual(['m1', 'm7']);
+                    expect(multiP2.nextPageToken).not.toBe('');
+
+                    const multiP3 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: multiColId,
+                        pageSize: 2,
+                        orderBy: 'rank asc, other desc',
+                        pageToken: multiP2.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(multiP3.documents)).toEqual(['m4', 'm6']);
+                    expect(multiP3.nextPageToken).not.toBe('');
+
+                    const multiP4 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: multiColId,
+                        pageSize: 2,
+                        orderBy: 'rank asc, other desc',
+                        pageToken: multiP3.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(multiP4.documents)).toEqual(['m5']);
+                    expect(multiP4.nextPageToken).toBe('');
+
+                    // Standard: backtick-quoted comma field in orderBy and invalid direction -> 3 INVALID_ARGUMENT.
+                    const commaP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: '`a,b` desc',
+                    });
+                    expect(docIdsFromRaw(commaP1.documents)).toEqual(['d', 'c']);
+                    const commaP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 2,
+                        orderBy: '`a,b` desc',
+                        pageToken: commaP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(commaP2.documents)).toEqual(['b', 'a']);
+
+                    await expectRpcCode(
+                        () => listDocumentsPage(fs.firestore, { parent, collectionId, orderBy: 'rank sideways' }),
+                        3,
+                        'invalid-order-by-direction',
+                    );
+
+                    // Standard: reusing pageToken with altered orderBy (including `'rank'` or `'rank asc, __name__ asc'`),
+                    //           mask, collectionId, or parent -> 3 INVALID_ARGUMENT; altering pageSize succeeds.
+                    const probeToken = ascP1Reset.nextPageToken;
+                    for (const [label, badOrder] of [
+                        ['reuse-altered-direction', 'rank desc'],
+                        ['reuse-altered-field', 'other asc'],
+                        ['reuse-omitted-orderby', ''],
+                        ['reuse-implicit-dir-orderby', 'rank'],
+                        ['reuse-explicit-name-orderby', 'rank asc, __name__ asc'],
+                    ] as const) {
+                        await expectRpcCode(
+                            () =>
+                                listDocumentsPage(fs.firestore, {
+                                    parent,
+                                    collectionId,
+                                    pageSize: 2,
+                                    orderBy: badOrder,
+                                    pageToken: probeToken,
+                                }),
+                            3,
+                            label,
+                        );
+                    }
+                    await expectRpcCode(
+                        () =>
+                            listDocumentsPage(fs.firestore, {
+                                parent,
+                                collectionId,
+                                pageSize: 2,
+                                orderBy: 'rank desc',
+                                mask: { fieldPaths: ['other'] },
+                                pageToken: maskedP1.nextPageToken,
+                            }),
+                        3,
+                        'reuse-altered-mask',
+                    );
+                    await expectRpcCode(
+                        () =>
+                            listDocumentsPage(fs.firestore, {
+                                parent,
+                                collectionId,
+                                pageSize: 2,
+                                orderBy: 'rank desc',
+                                pageToken: maskedP1.nextPageToken,
+                            }),
+                        3,
+                        'reuse-omitted-mask',
+                    );
+                    await expectRpcCode(
+                        () =>
+                            listDocumentsPage(fs.firestore, {
+                                parent,
+                                collectionId: tieColId,
+                                pageSize: 2,
+                                orderBy: 'rank asc',
                                 pageToken: probeToken,
                             }),
                         3,
-                        label,
+                        'reuse-altered-collection-id',
                     );
+                    const otherParent = `${dbRoot}/documents/${fs.collection.doc().path}`;
+                    await expectRpcCode(
+                        () =>
+                            listDocumentsPage(fs.firestore, {
+                                parent: otherParent,
+                                collectionId,
+                                pageSize: 2,
+                                orderBy: 'rank asc',
+                                pageToken: probeToken,
+                            }),
+                        3,
+                        'reuse-altered-parent',
+                    );
+
+                    const alteredPageSize = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId,
+                        pageSize: 1,
+                        orderBy: 'rank asc',
+                        pageToken: probeToken,
+                    });
+                    expect(docIdsFromRaw(alteredPageSize.documents)).toEqual(['c']);
+
+                    // Standard: showMissing = true pagination across phantom docs + deleted phantom boundary doc.
+                    const missP1 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: missColId,
+                        pageSize: 2,
+                        showMissing: true,
+                    });
+                    expect(docIdsFromRaw(missP1.documents)).toEqual(['d1', 'd2']);
+                    expect(missP1.documents[0].createTime).toBeDefined();
+                    expect(missP1.documents[1].createTime).toBeNil();
+                    expect(missP1.nextPageToken).not.toBe('');
+
+                    await expectRpcCode(
+                        () =>
+                            listDocumentsPage(fs.firestore, {
+                                parent,
+                                collectionId: missColId,
+                                pageSize: 2,
+                                showMissing: false,
+                                pageToken: missP1.nextPageToken,
+                            }),
+                        3,
+                        'reuse-show-missing-true-to-false',
+                    );
+
+                    await missCol.doc('d2').collection('sub').doc('s1').delete();
+                    const missP2 = await listDocumentsPage(fs.firestore, {
+                        parent,
+                        collectionId: missColId,
+                        pageSize: 2,
+                        showMissing: true,
+                        pageToken: missP1.nextPageToken,
+                    });
+                    expect(docIdsFromRaw(missP2.documents)).toEqual(['d3', 'd4']);
+                    expect(missP2.documents[0].createTime).toBeNil();
+                    expect(missP2.documents[1].createTime).toBeDefined();
+                    expect(missP2.nextPageToken).toBe('');
                 }
-                await expectRpcCode(
-                    () =>
-                        listDocumentsPage(fs.firestore, {
-                            parent,
-                            collectionId,
-                            pageSize: 2,
-                            orderBy: 'rank desc',
-                            mask: { fieldPaths: ['other'] },
-                            pageToken: maskedP1.nextPageToken,
-                        }),
-                    3,
-                    'reuse-altered-mask',
-                );
-                await expectRpcCode(
-                    () =>
-                        listDocumentsPage(fs.firestore, {
-                            parent,
-                            collectionId,
-                            pageSize: 2,
-                            orderBy: 'rank desc',
-                            pageToken: maskedP1.nextPageToken,
-                        }),
-                    3,
-                    'reuse-omitted-mask',
-                );
-                await expectRpcCode(
-                    () =>
-                        listDocumentsPage(fs.firestore, {
-                            parent,
-                            collectionId: tieColId,
-                            pageSize: 2,
-                            orderBy: 'rank asc',
-                            pageToken: probeToken,
-                        }),
-                    3,
-                    'reuse-altered-collection-id',
-                );
-                const otherParent = `${dbRoot}/documents/${fs.collection.doc().path}`;
-                await expectRpcCode(
-                    () =>
-                        listDocumentsPage(fs.firestore, {
-                            parent: otherParent,
-                            collectionId,
-                            pageSize: 2,
-                            orderBy: 'rank asc',
-                            pageToken: probeToken,
-                        }),
-                    3,
-                    'reuse-altered-parent',
-                );
-
-                const alteredPageSize = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId,
-                    pageSize: 1,
-                    orderBy: 'rank asc',
-                    pageToken: probeToken,
-                });
-                expect(docIdsFromRaw(alteredPageSize.documents)).toEqual(['c']);
-
-                // Standard: showMissing = true pagination across phantom docs + deleted phantom boundary doc.
-                const missP1 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: missColId,
-                    pageSize: 2,
-                    showMissing: true,
-                });
-                expect(docIdsFromRaw(missP1.documents)).toEqual(['d1', 'd2']);
-                expect(missP1.documents[0].createTime).toBeDefined();
-                expect(missP1.documents[1].createTime).toBeNil();
-                expect(missP1.nextPageToken).not.toBe('');
-
-                await expectRpcCode(
-                    () =>
-                        listDocumentsPage(fs.firestore, {
-                            parent,
-                            collectionId: missColId,
-                            pageSize: 2,
-                            showMissing: false,
-                            pageToken: missP1.nextPageToken,
-                        }),
-                    3,
-                    'reuse-show-missing-true-to-false',
-                );
-
-                await missCol.doc('d2').collection('sub').doc('s1').delete();
-                const missP2 = await listDocumentsPage(fs.firestore, {
-                    parent,
-                    collectionId: missColId,
-                    pageSize: 2,
-                    showMissing: true,
-                    pageToken: missP1.nextPageToken,
-                });
-                expect(docIdsFromRaw(missP2.documents)).toEqual(['d3', 'd4']);
-                expect(missP2.documents[0].createTime).toBeNil();
-                expect(missP2.documents[1].createTime).toBeDefined();
-                expect(missP2.nextPageToken).toBe('');
             } else {
                 // Enterprise Edition rejects ALL non-empty orderBy in ListDocuments.
                 for (const badOrder of ['__name__', 'rank asc', '`a,b` desc', 'rank sideways']) {
@@ -1307,10 +1450,14 @@ describe.each(editions)('$description', fs => {
 
             // (b) Exact fit (pageSize == total), pageSize > total, and pageSize == 0 return empty nextPageToken.
             for (const pageSize of [5, 6, 0]) {
-                expect(await listCollectionIdsPage(fs.firestore, { parent, pageSize })).toEqual({
-                    collectionIds: ['c1', 'c2', 'c3', 'c4', 'c5'],
-                    nextPageToken: '',
-                });
+                const page = await listCollectionIdsPage(fs.firestore, { parent, pageSize });
+                expect(page.collectionIds).toEqual(['c1', 'c2', 'c3', 'c4', 'c5']);
+                if (connection === 'JAVA EMULATOR' && pageSize === 5) {
+                    // Java emulator non-conformance: emits a non-empty nextPageToken on exact-fit pageSize == total.
+                    expect(page.nextPageToken).not.toBe('');
+                } else {
+                    expect(page.nextPageToken).toBe('');
+                }
             }
 
             // (c) Negative pageSize -> 3 INVALID_ARGUMENT.
@@ -1322,9 +1469,12 @@ describe.each(editions)('$description', fs => {
 
             // (d) Arbitrary / raw-string pageTokens -> 3 INVALID_ARGUMENT.
             for (const badToken of ['not-a-valid-token', 'c2']) {
+                // Java emulator non-conformance: non-base64 pageTokens crash with 2 UNKNOWN instead of
+                // Cloud Firestore and the Rust emulator's 3 INVALID_ARGUMENT.
+                const expectedCode = connection === 'JAVA EMULATOR' && badToken === 'not-a-valid-token' ? 2 : 3;
                 await expectRpcCode(
                     () => listCollectionIdsPage(fs.firestore, { parent, pageSize: 2, pageToken: badToken }),
-                    3,
+                    expectedCode,
                     `list-collection-ids-bad-token-${badToken}`,
                 );
             }

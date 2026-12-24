@@ -835,9 +835,12 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
                 ]);
             }
 
-            test.concurrent('deadlock (ref1 < ref2)', async () => runDeadlockTest('ref1 < ref2'), 45_000);
+            // Java emulator non-conformance: lacks Cloud Firestore and the Rust emulator's deterministic
+            // Wound-Wait deadlock resolution (wounds older txn A on ref1 < ref2 and produces
+            // non-deterministic interleavings on ref2 < ref1).
+            notImplementedInJava || test.concurrent('deadlock (ref1 < ref2)', async () => runDeadlockTest('ref1 < ref2'), 45_000);
 
-            test.concurrent('deadlock (ref2 < ref1)', async () => runDeadlockTest('ref2 < ref1'), 45_000);
+            notImplementedInJava || test.concurrent('deadlock (ref2 < ref1)', async () => runDeadlockTest('ref2 < ref1'), 45_000);
 
             // Skip these tests because queries seem to behave differently in Enterprise Edition
             // (as if they automatically opt into optimistic concurrency).
@@ -1303,20 +1306,40 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
                         ]);
 
                         assert(earlyCommitOutcome && lateCommitOutcome);
-                        expect({
-                            earlySettledWhileLateOpen,
-                            earlyOk: earlyCommitOutcome.ok,
-                            earlyCode: earlyCommitOutcome.ok ? undefined : earlyCommitOutcome.code,
-                            lateOk: lateCommitOutcome.ok,
-                            lateCode: lateCommitOutcome.ok ? undefined : lateCommitOutcome.code,
-                        }).toEqual({
-                            earlySettledWhileLateOpen: true,
-                            earlyOk: true,
-                            earlyCode: undefined,
-                            lateOk: false,
-                            lateCode: 10,
-                        });
-                        expect(await getData(docA.get())).toEqual({ value: 'from early' });
+                        if (connection === 'JAVA EMULATOR') {
+                            // Java emulator non-conformance: lacks Wound-Wait, so older txnEarly times out
+                            // with 10 ABORTED instead of wounding younger txnLate like Cloud Firestore and
+                            // the Rust emulator.
+                            expect({
+                                earlySettledWhileLateOpen,
+                                earlyOk: earlyCommitOutcome.ok,
+                                earlyCode: earlyCommitOutcome.ok ? undefined : earlyCommitOutcome.code,
+                                lateOk: lateCommitOutcome.ok,
+                                lateCode: lateCommitOutcome.ok ? undefined : lateCommitOutcome.code,
+                            }).toEqual({
+                                earlySettledWhileLateOpen: true,
+                                earlyOk: false,
+                                earlyCode: 10,
+                                lateOk: true,
+                                lateCode: undefined,
+                            });
+                            expect(await getData(docA.get())).toEqual({ value: 'from late' });
+                        } else {
+                            expect({
+                                earlySettledWhileLateOpen,
+                                earlyOk: earlyCommitOutcome.ok,
+                                earlyCode: earlyCommitOutcome.ok ? undefined : earlyCommitOutcome.code,
+                                lateOk: lateCommitOutcome.ok,
+                                lateCode: lateCommitOutcome.ok ? undefined : lateCommitOutcome.code,
+                            }).toEqual({
+                                earlySettledWhileLateOpen: true,
+                                earlyOk: true,
+                                earlyCode: undefined,
+                                lateOk: false,
+                                lateCode: 10,
+                            });
+                            expect(await getData(docA.get())).toEqual({ value: 'from early' });
+                        }
                     } finally {
                         if (txnEarly && !earlyCommitOutcome?.ok) await rawRollback(txnEarly).catch(() => undefined);
                         if (txnLate && !lateCommitOutcome?.ok) await rawRollback(txnLate).catch(() => undefined);
@@ -1325,279 +1348,296 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
                 30_000,
             );
 
-            test.concurrent(
-                'probe B1: retryTransaction token wire bytes and inherited original priority',
-                async () => {
-                    const [docSeedOldest, docSeedMid] = refs();
-                    const [docA, docB] = refs();
-                    await Promise.all([
-                        docSeedOldest.set(writeData({ value: 'initial' })),
-                        docSeedMid.set(writeData({ value: 'initial' })),
-                        docA.set(writeData({ value: 'initial' })),
-                        docB.set(writeData({ value: 'initial' })),
-                    ]);
-
-                    let txnOldest: Uint8Array | undefined;
-                    let txnTarget1: Uint8Array | undefined;
-                    let txnTarget2: Uint8Array | undefined;
-                    let txnMid: Uint8Array | undefined;
-                    let oldestCommitted = false;
-                    let target2Committed = false;
-                    let midCommitted = false;
-
-                    try {
-                        txnOldest = await rawBeginTxn();
-                        await rawReadDoc(docSeedOldest, txnOldest);
-                        await time(50);
-
-                        txnTarget1 = await rawBeginTxn();
-                        await rawReadDoc(docA, txnTarget1);
-                        await time(50);
-
-                        txnMid = await rawBeginTxn();
-                        await rawReadDoc(docSeedMid, txnMid);
-
-                        await rawReadDoc(docA, txnOldest);
-                        const oldestOutcome = await captureRpcOutcome(() =>
-                            rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from oldest' } }, ['value'])], txnOldest),
-                        );
-                        expect(oldestOutcome.ok).toBe(true);
-                        oldestCommitted = oldestOutcome.ok;
-
-                        const attempt1Outcome = await captureRpcOutcome(() =>
-                            rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from target1' } }, ['value'])], txnTarget1),
-                        );
-                        const attempt1Code = attempt1Outcome.ok ? undefined : attempt1Outcome.code;
-
-                        txnTarget2 = await rawBeginTxn(txnTarget1);
-                        const sameTokenBytes = Buffer.from(txnTarget2).equals(Buffer.from(txnTarget1));
-                        const activeTarget2 = txnTarget2;
-                        const activeMid = txnMid;
-
-                        const midReadDocB = Promise.withResolvers<void>();
-                        const target2Settled = Promise.withResolvers<void>();
-                        let midOutcome: RpcOutcome<RawCommitResponse> | undefined;
-                        let target2Outcome: RpcOutcome<RawCommitResponse> | undefined;
-                        let target2SettledWhileMidOpen = false;
-
+            // Java emulator non-conformance: lacks Wound-Wait, so the setup step (txnOldest committing
+            // while younger txnTarget1 holds a read lock) aborts txnOldest with 10 ABORTED: Transaction
+            // lock timeout instead of wounding the younger transaction, preventing retry lineage tests.
+            notImplementedInJava ||
+                test.concurrent(
+                    'probe B1: retryTransaction token wire bytes and inherited original priority',
+                    async () => {
+                        const [docSeedOldest, docSeedMid] = refs();
+                        const [docA, docB] = refs();
                         await Promise.all([
-                            (async () => {
-                                await rawReadDoc(docB, activeMid);
-                                midReadDocB.resolve();
-                                target2SettledWhileMidOpen = await waitOrTimeout(target2Settled.promise, 4_000);
-                                midOutcome = await captureRpcOutcome(() =>
-                                    rawCommit([rawUpdateWrite(docB, { value: { stringValue: 'from mid' } }, ['value'])], activeMid),
-                                );
-                                midCommitted = midOutcome.ok;
-                            })(),
-                            (async () => {
-                                await midReadDocB.promise;
-                                await rawReadDoc(docB, activeTarget2);
-                                target2Outcome = await captureRpcOutcome(() =>
-                                    rawCommit([rawUpdateWrite(docB, { value: { stringValue: 'from target2' } }, ['value'])], activeTarget2),
-                                );
-                                target2Committed = target2Outcome.ok;
-                                target2Settled.resolve();
-                            })(),
+                            docSeedOldest.set(writeData({ value: 'initial' })),
+                            docSeedMid.set(writeData({ value: 'initial' })),
+                            docA.set(writeData({ value: 'initial' })),
+                            docB.set(writeData({ value: 'initial' })),
                         ]);
 
-                        assert(midOutcome && target2Outcome);
-                        expect({
-                            sameTokenBytes,
-                            attempt1Code,
-                            target2SettledWhileMidOpen,
-                            target2Ok: target2Outcome.ok,
-                            target2Code: target2Outcome.ok ? undefined : target2Outcome.code,
-                            midOk: midOutcome.ok,
-                            midCode: midOutcome.ok ? undefined : midOutcome.code,
-                        }).toEqual({
-                            sameTokenBytes: false,
-                            attempt1Code: 10,
-                            target2SettledWhileMidOpen: true,
-                            target2Ok: true,
-                            target2Code: undefined,
-                            midOk: false,
-                            midCode: 10,
-                        });
-                        expect(await getData(docB.get())).toEqual({ value: 'from target2' });
-                    } finally {
-                        if (txnOldest && !oldestCommitted) await rawRollback(txnOldest).catch(() => undefined);
-                        if (txnTarget1 && !txnTarget2) await rawRollback(txnTarget1).catch(() => undefined);
-                        if (txnTarget2 && !target2Committed) await rawRollback(txnTarget2).catch(() => undefined);
-                        if (txnMid && !midCommitted) await rawRollback(txnMid).catch(() => undefined);
-                    }
-                },
-                30_000,
-            );
+                        let txnOldest: Uint8Array | undefined;
+                        let txnTarget1: Uint8Array | undefined;
+                        let txnTarget2: Uint8Array | undefined;
+                        let txnMid: Uint8Array | undefined;
+                        let oldestCommitted = false;
+                        let target2Committed = false;
+                        let midCommitted = false;
 
-            test.concurrent(
-                'probe B2: delayed rollback(attempt_1) after retryTransaction attempt_2 is active',
-                async () => {
-                    const [docA, docB] = refs();
-                    await Promise.all([docA.set(writeData({ value: 'initial' })), docB.set(writeData({ value: 'initial' }))]);
+                        try {
+                            txnOldest = await rawBeginTxn();
+                            await rawReadDoc(docSeedOldest, txnOldest);
+                            await time(50);
 
-                    let txnOldest: Uint8Array | undefined;
-                    let attempt1: Uint8Array | undefined;
-                    let attempt2: Uint8Array | undefined;
-                    let oldestCommitted = false;
-                    let attempt2Committed = false;
+                            txnTarget1 = await rawBeginTxn();
+                            await rawReadDoc(docA, txnTarget1);
+                            await time(50);
 
-                    try {
-                        txnOldest = await rawBeginTxn();
-                        await rawReadDoc(docA, txnOldest);
-                        await time(50);
+                            txnMid = await rawBeginTxn();
+                            await rawReadDoc(docSeedMid, txnMid);
 
-                        attempt1 = await rawBeginTxn();
-                        await rawReadDoc(docA, attempt1);
+                            await rawReadDoc(docA, txnOldest);
+                            const oldestOutcome = await captureRpcOutcome(() =>
+                                rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from oldest' } }, ['value'])], txnOldest),
+                            );
+                            expect(oldestOutcome.ok).toBe(true);
+                            oldestCommitted = oldestOutcome.ok;
 
-                        const oldestOutcome = await captureRpcOutcome(() =>
-                            rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from oldest' } }, ['value'])], txnOldest),
-                        );
-                        expect(oldestOutcome.ok).toBe(true);
-                        oldestCommitted = oldestOutcome.ok;
+                            const attempt1Outcome = await captureRpcOutcome(() =>
+                                rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from target1' } }, ['value'])], txnTarget1),
+                            );
+                            const attempt1Code = attempt1Outcome.ok ? undefined : attempt1Outcome.code;
 
-                        const attempt1Outcome = await captureRpcOutcome(() =>
-                            rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from attempt1' } }, ['value'])], attempt1),
-                        );
-                        expect(attempt1Outcome.ok ? undefined : attempt1Outcome.code).toBe(10);
+                            txnTarget2 = await rawBeginTxn(txnTarget1);
+                            const sameTokenBytes = Buffer.from(txnTarget2).equals(Buffer.from(txnTarget1));
+                            const activeTarget2 = txnTarget2;
+                            const activeMid = txnMid;
 
-                        attempt2 = await rawBeginTxn(attempt1);
-                        const sameTokenBytes = Buffer.from(attempt2).equals(Buffer.from(attempt1));
-                        await rawReadDoc(docB, attempt2);
+                            const midReadDocB = Promise.withResolvers<void>();
+                            const target2Settled = Promise.withResolvers<void>();
+                            let midOutcome: RpcOutcome<RawCommitResponse> | undefined;
+                            let target2Outcome: RpcOutcome<RawCommitResponse> | undefined;
+                            let target2SettledWhileMidOpen = false;
 
-                        const delayedRollbackTarget = attempt1;
-                        const delayedRollbackOutcome = await captureRpcOutcome(() => rawRollback(delayedRollbackTarget));
-                        const activeAttempt2 = attempt2;
-                        const attempt2CommitOutcome = await captureRpcOutcome(() =>
-                            rawCommit([rawUpdateWrite(docB, { value: { stringValue: 'from attempt2' } }, ['value'])], activeAttempt2),
-                        );
-                        attempt2Committed = attempt2CommitOutcome.ok;
+                            await Promise.all([
+                                (async () => {
+                                    await rawReadDoc(docB, activeMid);
+                                    midReadDocB.resolve();
+                                    target2SettledWhileMidOpen = await waitOrTimeout(target2Settled.promise, 4_000);
+                                    midOutcome = await captureRpcOutcome(() =>
+                                        rawCommit([rawUpdateWrite(docB, { value: { stringValue: 'from mid' } }, ['value'])], activeMid),
+                                    );
+                                    midCommitted = midOutcome.ok;
+                                })(),
+                                (async () => {
+                                    await midReadDocB.promise;
+                                    await rawReadDoc(docB, activeTarget2);
+                                    target2Outcome = await captureRpcOutcome(() =>
+                                        rawCommit(
+                                            [rawUpdateWrite(docB, { value: { stringValue: 'from target2' } }, ['value'])],
+                                            activeTarget2,
+                                        ),
+                                    );
+                                    target2Committed = target2Outcome.ok;
+                                    target2Settled.resolve();
+                                })(),
+                            ]);
 
-                        expect({
-                            sameTokenBytes,
-                            delayedRollbackOk: delayedRollbackOutcome.ok,
-                            delayedRollbackCode: delayedRollbackOutcome.ok ? undefined : delayedRollbackOutcome.code,
-                            attempt2CommitOk: attempt2CommitOutcome.ok,
-                            attempt2CommitCode: attempt2CommitOutcome.ok ? undefined : attempt2CommitOutcome.code,
-                        }).toEqual({
-                            sameTokenBytes: false,
-                            delayedRollbackOk: true,
-                            delayedRollbackCode: undefined,
-                            attempt2CommitOk: true,
-                            attempt2CommitCode: undefined,
-                        });
-                        expect(await getData(docB.get())).toEqual({ value: 'from attempt2' });
-                    } finally {
-                        if (txnOldest && !oldestCommitted) await rawRollback(txnOldest).catch(() => undefined);
-                        if (attempt1 && !attempt2) await rawRollback(attempt1).catch(() => undefined);
-                        if (attempt2 && !attempt2Committed) await rawRollback(attempt2).catch(() => undefined);
-                    }
-                },
-                30_000,
-            );
+                            assert(midOutcome && target2Outcome);
+                            expect({
+                                sameTokenBytes,
+                                attempt1Code,
+                                target2SettledWhileMidOpen,
+                                target2Ok: target2Outcome.ok,
+                                target2Code: target2Outcome.ok ? undefined : target2Outcome.code,
+                                midOk: midOutcome.ok,
+                                midCode: midOutcome.ok ? undefined : midOutcome.code,
+                            }).toEqual({
+                                sameTokenBytes: false,
+                                attempt1Code: 10,
+                                target2SettledWhileMidOpen: true,
+                                target2Ok: true,
+                                target2Code: undefined,
+                                midOk: false,
+                                midCode: 10,
+                            });
+                            expect(await getData(docB.get())).toEqual({ value: 'from target2' });
+                        } finally {
+                            if (txnOldest && !oldestCommitted) await rawRollback(txnOldest).catch(() => undefined);
+                            if (txnTarget1 && !txnTarget2) await rawRollback(txnTarget1).catch(() => undefined);
+                            if (txnTarget2 && !target2Committed) await rawRollback(txnTarget2).catch(() => undefined);
+                            if (txnMid && !midCommitted) await rawRollback(txnMid).catch(() => undefined);
+                        }
+                    },
+                    30_000,
+                );
 
-            test.concurrent(
-                'probe C1: older writer wounds younger granted holder without wounding conflicting blind write waiter',
-                async () => {
-                    const [docSeed, docA] = refs();
-                    await Promise.all([docSeed.set(writeData({ value: 'initial' })), docA.set(writeData({ value: 'initial' }))]);
+            // Java emulator non-conformance: lacks Wound-Wait, so the setup step (txnOldest committing
+            // while younger attempt1 holds a read lock) aborts txnOldest with 10 ABORTED: Transaction
+            // lock timeout instead of wounding attempt1.
+            notImplementedInJava ||
+                test.concurrent(
+                    'probe B2: delayed rollback(attempt_1) after retryTransaction attempt_2 is active',
+                    async () => {
+                        const [docA, docB] = refs();
+                        await Promise.all([docA.set(writeData({ value: 'initial' })), docB.set(writeData({ value: 'initial' }))]);
 
-                    let txnOld: Uint8Array | undefined;
-                    let txnMid: Uint8Array | undefined;
-                    let txnYoung: Uint8Array | undefined;
-                    let oldCommitted = false;
-                    let midCommitted = false;
-                    let youngCommitted = false;
+                        let txnOldest: Uint8Array | undefined;
+                        let attempt1: Uint8Array | undefined;
+                        let attempt2: Uint8Array | undefined;
+                        let oldestCommitted = false;
+                        let attempt2Committed = false;
 
-                    try {
-                        txnOld = await rawBeginTxn();
-                        await rawReadDoc(docSeed, txnOld);
-                        await time(50);
+                        try {
+                            txnOldest = await rawBeginTxn();
+                            await rawReadDoc(docA, txnOldest);
+                            await time(50);
 
-                        txnMid = await rawBeginTxn();
-                        await time(50);
-                        txnYoung = await rawBeginTxn();
+                            attempt1 = await rawBeginTxn();
+                            await rawReadDoc(docA, attempt1);
 
-                        const activeOld = txnOld;
-                        const activeMid = txnMid;
-                        const activeYoung = txnYoung;
+                            const oldestOutcome = await captureRpcOutcome(() =>
+                                rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from oldest' } }, ['value'])], txnOldest),
+                            );
+                            expect(oldestOutcome.ok).toBe(true);
+                            oldestCommitted = oldestOutcome.ok;
 
-                        const midReadDocA = Promise.withResolvers<void>();
-                        const youngQueued = Promise.withResolvers<void>();
-                        const oldSettled = Promise.withResolvers<void>();
+                            const attempt1Outcome = await captureRpcOutcome(() =>
+                                rawCommit([rawUpdateWrite(docA, { value: { stringValue: 'from attempt1' } }, ['value'])], attempt1),
+                            );
+                            expect(attempt1Outcome.ok ? undefined : attempt1Outcome.code).toBe(10);
 
-                        let oldOutcome: RpcOutcome<RawCommitResponse> | undefined;
-                        let midOutcome: RpcOutcome<RawCommitResponse> | undefined;
-                        let youngOutcome: RpcOutcome<RawCommitResponse> | undefined;
-                        let youngBlockedInitially = false;
-                        let oldSettledWhileMidOpen = false;
+                            attempt2 = await rawBeginTxn(attempt1);
+                            const sameTokenBytes = Buffer.from(attempt2).equals(Buffer.from(attempt1));
+                            await rawReadDoc(docB, attempt2);
 
-                        await Promise.all([
-                            (async () => {
-                                await rawReadDoc(docA, activeMid);
-                                midReadDocA.resolve();
-                                oldSettledWhileMidOpen = await waitOrTimeout(oldSettled.promise, 4_000);
-                                midOutcome = await captureRpcOutcome(() =>
-                                    rawCommit([rawUpdateWrite(docA, { fromMid: { booleanValue: true } }, ['fromMid'])], activeMid),
-                                );
-                                midCommitted = midOutcome.ok;
-                            })(),
-                            (async () => {
-                                await midReadDocA.promise;
-                                let youngDone = false;
-                                const youngPromise = captureRpcOutcome(() =>
-                                    rawCommit([rawUpdateWrite(docA, { fromYoung: { booleanValue: true } }, ['fromYoung'])], activeYoung),
-                                ).then(res => {
-                                    youngDone = true;
-                                    return res;
-                                });
-                                await time(250);
-                                youngBlockedInitially = !youngDone;
-                                youngQueued.resolve();
-                                youngOutcome = await youngPromise;
-                                youngCommitted = youngOutcome.ok;
-                            })(),
-                            (async () => {
-                                await youngQueued.promise;
-                                oldOutcome = await captureRpcOutcome(() =>
-                                    rawCommit([rawUpdateWrite(docA, { fromOld: { booleanValue: true } }, ['fromOld'])], activeOld),
-                                );
-                                oldCommitted = oldOutcome.ok;
-                                oldSettled.resolve();
-                            })(),
-                        ]);
+                            const delayedRollbackTarget = attempt1;
+                            const delayedRollbackOutcome = await captureRpcOutcome(() => rawRollback(delayedRollbackTarget));
+                            const activeAttempt2 = attempt2;
+                            const attempt2CommitOutcome = await captureRpcOutcome(() =>
+                                rawCommit([rawUpdateWrite(docB, { value: { stringValue: 'from attempt2' } }, ['value'])], activeAttempt2),
+                            );
+                            attempt2Committed = attempt2CommitOutcome.ok;
 
-                        assert(oldOutcome && midOutcome && youngOutcome);
-                        expect({
-                            youngBlockedInitially,
-                            oldSettledWhileMidOpen,
-                            oldOk: oldOutcome.ok,
-                            oldCode: oldOutcome.ok ? undefined : oldOutcome.code,
-                            midOk: midOutcome.ok,
-                            midCode: midOutcome.ok ? undefined : midOutcome.code,
-                            youngOk: youngOutcome.ok,
-                            youngCode: youngOutcome.ok ? undefined : youngOutcome.code,
-                        }).toEqual({
-                            youngBlockedInitially: true,
-                            oldSettledWhileMidOpen: true,
-                            oldOk: true,
-                            oldCode: undefined,
-                            midOk: false,
-                            midCode: 10,
-                            youngOk: true,
-                            youngCode: undefined,
-                        });
-                        assert(oldOutcome.ok && youngOutcome.ok);
-                        expect(commitTimeNs(oldOutcome.value)).toBeLessThan(commitTimeNs(youngOutcome.value));
-                        expect(await getData(docA.get())).toEqual({ value: 'initial', fromOld: true, fromYoung: true });
-                    } finally {
-                        if (txnOld && !oldCommitted) await rawRollback(txnOld).catch(() => undefined);
-                        if (txnMid && !midCommitted) await rawRollback(txnMid).catch(() => undefined);
-                        if (txnYoung && !youngCommitted) await rawRollback(txnYoung).catch(() => undefined);
-                    }
-                },
-                30_000,
-            );
+                            expect({
+                                sameTokenBytes,
+                                delayedRollbackOk: delayedRollbackOutcome.ok,
+                                delayedRollbackCode: delayedRollbackOutcome.ok ? undefined : delayedRollbackOutcome.code,
+                                attempt2CommitOk: attempt2CommitOutcome.ok,
+                                attempt2CommitCode: attempt2CommitOutcome.ok ? undefined : attempt2CommitOutcome.code,
+                            }).toEqual({
+                                sameTokenBytes: false,
+                                delayedRollbackOk: true,
+                                delayedRollbackCode: undefined,
+                                attempt2CommitOk: true,
+                                attempt2CommitCode: undefined,
+                            });
+                            expect(await getData(docB.get())).toEqual({ value: 'from attempt2' });
+                        } finally {
+                            if (txnOldest && !oldestCommitted) await rawRollback(txnOldest).catch(() => undefined);
+                            if (attempt1 && !attempt2) await rawRollback(attempt1).catch(() => undefined);
+                            if (attempt2 && !attempt2Committed) await rawRollback(attempt2).catch(() => undefined);
+                        }
+                    },
+                    30_000,
+                );
+
+            // Java emulator non-conformance: lacks Wound-Wait and aborts both old and young via lock
+            // timeouts rather than wounding mid as Cloud Firestore and the Rust emulator do.
+            notImplementedInJava ||
+                test.concurrent(
+                    'probe C1: older writer wounds younger granted holder without wounding conflicting blind write waiter',
+                    async () => {
+                        const [docSeed, docA] = refs();
+                        await Promise.all([docSeed.set(writeData({ value: 'initial' })), docA.set(writeData({ value: 'initial' }))]);
+
+                        let txnOld: Uint8Array | undefined;
+                        let txnMid: Uint8Array | undefined;
+                        let txnYoung: Uint8Array | undefined;
+                        let oldCommitted = false;
+                        let midCommitted = false;
+                        let youngCommitted = false;
+
+                        try {
+                            txnOld = await rawBeginTxn();
+                            await rawReadDoc(docSeed, txnOld);
+                            await time(50);
+
+                            txnMid = await rawBeginTxn();
+                            await time(50);
+                            txnYoung = await rawBeginTxn();
+
+                            const activeOld = txnOld;
+                            const activeMid = txnMid;
+                            const activeYoung = txnYoung;
+
+                            const midReadDocA = Promise.withResolvers<void>();
+                            const youngQueued = Promise.withResolvers<void>();
+                            const oldSettled = Promise.withResolvers<void>();
+
+                            let oldOutcome: RpcOutcome<RawCommitResponse> | undefined;
+                            let midOutcome: RpcOutcome<RawCommitResponse> | undefined;
+                            let youngOutcome: RpcOutcome<RawCommitResponse> | undefined;
+                            let youngBlockedInitially = false;
+                            let oldSettledWhileMidOpen = false;
+
+                            await Promise.all([
+                                (async () => {
+                                    await rawReadDoc(docA, activeMid);
+                                    midReadDocA.resolve();
+                                    oldSettledWhileMidOpen = await waitOrTimeout(oldSettled.promise, 4_000);
+                                    midOutcome = await captureRpcOutcome(() =>
+                                        rawCommit([rawUpdateWrite(docA, { fromMid: { booleanValue: true } }, ['fromMid'])], activeMid),
+                                    );
+                                    midCommitted = midOutcome.ok;
+                                })(),
+                                (async () => {
+                                    await midReadDocA.promise;
+                                    let youngDone = false;
+                                    const youngPromise = captureRpcOutcome(() =>
+                                        rawCommit(
+                                            [rawUpdateWrite(docA, { fromYoung: { booleanValue: true } }, ['fromYoung'])],
+                                            activeYoung,
+                                        ),
+                                    ).then(res => {
+                                        youngDone = true;
+                                        return res;
+                                    });
+                                    await time(250);
+                                    youngBlockedInitially = !youngDone;
+                                    youngQueued.resolve();
+                                    youngOutcome = await youngPromise;
+                                    youngCommitted = youngOutcome.ok;
+                                })(),
+                                (async () => {
+                                    await youngQueued.promise;
+                                    oldOutcome = await captureRpcOutcome(() =>
+                                        rawCommit([rawUpdateWrite(docA, { fromOld: { booleanValue: true } }, ['fromOld'])], activeOld),
+                                    );
+                                    oldCommitted = oldOutcome.ok;
+                                    oldSettled.resolve();
+                                })(),
+                            ]);
+
+                            assert(oldOutcome && midOutcome && youngOutcome);
+                            expect({
+                                youngBlockedInitially,
+                                oldSettledWhileMidOpen,
+                                oldOk: oldOutcome.ok,
+                                oldCode: oldOutcome.ok ? undefined : oldOutcome.code,
+                                midOk: midOutcome.ok,
+                                midCode: midOutcome.ok ? undefined : midOutcome.code,
+                                youngOk: youngOutcome.ok,
+                                youngCode: youngOutcome.ok ? undefined : youngOutcome.code,
+                            }).toEqual({
+                                youngBlockedInitially: true,
+                                oldSettledWhileMidOpen: true,
+                                oldOk: true,
+                                oldCode: undefined,
+                                midOk: false,
+                                midCode: 10,
+                                youngOk: true,
+                                youngCode: undefined,
+                            });
+                            assert(oldOutcome.ok && youngOutcome.ok);
+                            expect(commitTimeNs(oldOutcome.value)).toBeLessThan(commitTimeNs(youngOutcome.value));
+                            expect(await getData(docA.get())).toEqual({ value: 'initial', fromOld: true, fromYoung: true });
+                        } finally {
+                            if (txnOld && !oldCommitted) await rawRollback(txnOld).catch(() => undefined);
+                            if (txnMid && !midCommitted) await rawRollback(txnMid).catch(() => undefined);
+                            if (txnYoung && !youngCommitted) await rawRollback(txnYoung).catch(() => undefined);
+                        }
+                    },
+                    30_000,
+                );
 
             test.concurrent(
                 'probe C2a: intermediate reader vs younger queued write waiter',
@@ -1772,19 +1812,38 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
 
                         assert(t1Outcome && t2ReadOutcome);
                         const t2ReadValue = t2ReadOutcome.ok ? t2ReadOutcome.value.found?.fields?.value?.stringValue : undefined;
-                        expect({
-                            t1BlockedInitially,
-                            t2BlockedWhileT0Open,
-                            t1Ok: t1Outcome.ok,
-                            t2ReadOk: t2ReadOutcome.ok,
-                            t2ReadValue,
-                        }).toEqual({
-                            t1BlockedInitially: true,
-                            t2BlockedWhileT0Open: true,
-                            t1Ok: true,
-                            t2ReadOk: true,
-                            t2ReadValue: 'from t1',
-                        });
+                        if (connection === 'JAVA EMULATOR') {
+                            // Java emulator non-conformance: allows younger reader t2 to bypass queued
+                            // write waiter t1 and read the stale pre-t1 value instead of blocking behind t1
+                            // like Cloud Firestore and the Rust emulator.
+                            expect({
+                                t1BlockedInitially,
+                                t2BlockedWhileT0Open,
+                                t1Ok: t1Outcome.ok,
+                                t2ReadOk: t2ReadOutcome.ok,
+                                t2ReadValue,
+                            }).toEqual({
+                                t1BlockedInitially: true,
+                                t2BlockedWhileT0Open: false,
+                                t1Ok: true,
+                                t2ReadOk: true,
+                                t2ReadValue: 'initial',
+                            });
+                        } else {
+                            expect({
+                                t1BlockedInitially,
+                                t2BlockedWhileT0Open,
+                                t1Ok: t1Outcome.ok,
+                                t2ReadOk: t2ReadOutcome.ok,
+                                t2ReadValue,
+                            }).toEqual({
+                                t1BlockedInitially: true,
+                                t2BlockedWhileT0Open: true,
+                                t1Ok: true,
+                                t2ReadOk: true,
+                                t2ReadValue: 'from t1',
+                            });
+                        }
                     } finally {
                         if (t0 && !t0Committed) await rawRollback(t0).catch(() => undefined);
                         if (t1 && !t1Committed) await rawRollback(t1).catch(() => undefined);
@@ -1844,25 +1903,48 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
                     );
 
                     assert(txnOlderOutcome && batchOutcome);
-                    expect({
-                        order,
-                        batchBlockedInitially,
-                        txnOlderOk: txnOlderOutcome.ok,
-                        txnOlderCode: txnOlderOutcome.ok ? undefined : txnOlderOutcome.code,
-                        batchOk: batchOutcome.ok,
-                        batchCode: batchOutcome.ok ? undefined : batchOutcome.code,
-                    }).toEqual({
-                        order,
-                        batchBlockedInitially: true,
-                        txnOlderOk: true,
-                        txnOlderCode: undefined,
-                        batchOk: true,
-                        batchCode: undefined,
-                    });
-                    assert(txnOlderOutcome.ok && batchOutcome.ok);
-                    expect(commitTimeNs(txnOlderOutcome.value)).toBeLessThan(commitTimeNs(batchOutcome.value));
-                    expect(await getData(doc1.get())).toEqual({ value: 'initial', fromTxn: true, fromBatch: true });
-                    expect(await getData(doc2.get())).toEqual({ value: 'initial', fromTxn: true, fromBatch: true });
+                    if (connection === 'JAVA EMULATOR' && order === 'ref2 < ref1') {
+                        // Java emulator non-conformance: acquires WriteBatch locks sequentially in sorted
+                        // key order without atomic reservation/Wound-Wait, deadlocking and aborting the
+                        // batch with 10 ABORTED when doc2 < doc1.
+                        expect({
+                            order,
+                            batchBlockedInitially,
+                            txnOlderOk: txnOlderOutcome.ok,
+                            txnOlderCode: txnOlderOutcome.ok ? undefined : txnOlderOutcome.code,
+                            batchOk: batchOutcome.ok,
+                            batchCode: batchOutcome.ok ? undefined : batchOutcome.code,
+                        }).toEqual({
+                            order,
+                            batchBlockedInitially: true,
+                            txnOlderOk: true,
+                            txnOlderCode: undefined,
+                            batchOk: false,
+                            batchCode: 10,
+                        });
+                        expect(await getData(doc1.get())).toEqual({ value: 'initial', fromTxn: true });
+                        expect(await getData(doc2.get())).toEqual({ value: 'initial', fromTxn: true });
+                    } else {
+                        expect({
+                            order,
+                            batchBlockedInitially,
+                            txnOlderOk: txnOlderOutcome.ok,
+                            txnOlderCode: txnOlderOutcome.ok ? undefined : txnOlderOutcome.code,
+                            batchOk: batchOutcome.ok,
+                            batchCode: batchOutcome.ok ? undefined : batchOutcome.code,
+                        }).toEqual({
+                            order,
+                            batchBlockedInitially: true,
+                            txnOlderOk: true,
+                            txnOlderCode: undefined,
+                            batchOk: true,
+                            batchCode: undefined,
+                        });
+                        assert(txnOlderOutcome.ok && batchOutcome.ok);
+                        expect(commitTimeNs(txnOlderOutcome.value)).toBeLessThan(commitTimeNs(batchOutcome.value));
+                        expect(await getData(doc1.get())).toEqual({ value: 'initial', fromTxn: true, fromBatch: true });
+                        expect(await getData(doc2.get())).toEqual({ value: 'initial', fromTxn: true, fromBatch: true });
+                    }
                 } finally {
                     if (txnOlder && !txnOlderCommitted) await rawRollback(txnOlder).catch(() => undefined);
                 }
@@ -1963,35 +2045,68 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
                     const youngerReadSawFromBatch = youngerReadOutcome.ok
                         ? youngerReadOutcome.value.found?.fields?.fromBatch?.booleanValue
                         : undefined;
-                    expect({
-                        order,
-                        batchBlockedInitially,
-                        youngerReadDoc2WhileBlockerOpen,
-                        youngerReadSawFromBatch,
-                        batchSettledWhileYoungerOpen,
-                        youngerReadOk: youngerReadOutcome.ok,
-                        youngerReadCode: youngerReadOutcome.ok ? undefined : youngerReadOutcome.code,
-                        youngerCommitOk: youngerCommitOutcome?.ok ?? false,
-                        youngerCommitCode: youngerCommitOutcome && !youngerCommitOutcome.ok ? youngerCommitOutcome.code : undefined,
-                        batchOk: batchOutcome.ok,
-                        batchCode: batchOutcome.ok ? undefined : batchOutcome.code,
-                    }).toEqual({
-                        order,
-                        batchBlockedInitially: true,
-                        youngerReadDoc2WhileBlockerOpen: false,
-                        youngerReadSawFromBatch: true,
-                        batchSettledWhileYoungerOpen: true,
-                        youngerReadOk: true,
-                        youngerReadCode: undefined,
-                        youngerCommitOk: true,
-                        youngerCommitCode: undefined,
-                        batchOk: true,
-                        batchCode: undefined,
-                    });
-                    assert(batchOutcome.ok && youngerCommitOutcome?.ok);
-                    expect(commitTimeNs(batchOutcome.value)).toBeLessThan(commitTimeNs(youngerCommitOutcome.value));
-                    expect(await getData(doc1.get())).toEqual({ value: 'initial', fromYounger: true, fromBatch: true });
-                    expect(await getData(doc2.get())).toEqual({ value: 'initial', fromYounger: true, fromBatch: true });
+                    if (connection === 'JAVA EMULATOR' && order === 'ref1 < ref2') {
+                        // Java emulator non-conformance: does not reserve doc2 behind the blocked
+                        // WriteBatch when doc1 < doc2, letting younger read doc2 immediately and then
+                        // deadlocking/aborting the batch with 10 ABORTED.
+                        expect({
+                            order,
+                            batchBlockedInitially,
+                            youngerReadDoc2WhileBlockerOpen,
+                            youngerReadSawFromBatch,
+                            batchSettledWhileYoungerOpen,
+                            youngerReadOk: youngerReadOutcome.ok,
+                            youngerReadCode: youngerReadOutcome.ok ? undefined : youngerReadOutcome.code,
+                            youngerCommitOk: youngerCommitOutcome?.ok ?? false,
+                            youngerCommitCode: youngerCommitOutcome && !youngerCommitOutcome.ok ? youngerCommitOutcome.code : undefined,
+                            batchOk: batchOutcome.ok,
+                            batchCode: batchOutcome.ok ? undefined : batchOutcome.code,
+                        }).toEqual({
+                            order,
+                            batchBlockedInitially: true,
+                            youngerReadDoc2WhileBlockerOpen: true,
+                            youngerReadSawFromBatch: undefined,
+                            batchSettledWhileYoungerOpen: false,
+                            youngerReadOk: true,
+                            youngerReadCode: undefined,
+                            youngerCommitOk: true,
+                            youngerCommitCode: undefined,
+                            batchOk: false,
+                            batchCode: 10,
+                        });
+                        expect(await getData(doc1.get())).toEqual({ value: 'initial', fromYounger: true });
+                        expect(await getData(doc2.get())).toEqual({ value: 'initial', fromYounger: true });
+                    } else {
+                        expect({
+                            order,
+                            batchBlockedInitially,
+                            youngerReadDoc2WhileBlockerOpen,
+                            youngerReadSawFromBatch,
+                            batchSettledWhileYoungerOpen,
+                            youngerReadOk: youngerReadOutcome.ok,
+                            youngerReadCode: youngerReadOutcome.ok ? undefined : youngerReadOutcome.code,
+                            youngerCommitOk: youngerCommitOutcome?.ok ?? false,
+                            youngerCommitCode: youngerCommitOutcome && !youngerCommitOutcome.ok ? youngerCommitOutcome.code : undefined,
+                            batchOk: batchOutcome.ok,
+                            batchCode: batchOutcome.ok ? undefined : batchOutcome.code,
+                        }).toEqual({
+                            order,
+                            batchBlockedInitially: true,
+                            youngerReadDoc2WhileBlockerOpen: false,
+                            youngerReadSawFromBatch: true,
+                            batchSettledWhileYoungerOpen: true,
+                            youngerReadOk: true,
+                            youngerReadCode: undefined,
+                            youngerCommitOk: true,
+                            youngerCommitCode: undefined,
+                            batchOk: true,
+                            batchCode: undefined,
+                        });
+                        assert(batchOutcome.ok && youngerCommitOutcome?.ok);
+                        expect(commitTimeNs(batchOutcome.value)).toBeLessThan(commitTimeNs(youngerCommitOutcome.value));
+                        expect(await getData(doc1.get())).toEqual({ value: 'initial', fromYounger: true, fromBatch: true });
+                        expect(await getData(doc2.get())).toEqual({ value: 'initial', fromYounger: true, fromBatch: true });
+                    }
                 } finally {
                     if (txnBlocker && !blockerCommitted) await rawRollback(txnBlocker).catch(() => undefined);
                     if (txnYounger && !youngerCommitted) await rawRollback(txnYounger).catch(() => undefined);
@@ -2195,18 +2310,36 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
                         );
                         txnBCommitted = txnBOutcome.ok;
 
-                        expect({
-                            txnAOk: txnAOutcome.ok,
-                            txnACode: txnAOutcome.ok ? undefined : txnAOutcome.code,
-                            txnBOk: txnBOutcome.ok,
-                            txnBCode: txnBOutcome.ok ? undefined : txnBOutcome.code,
-                        }).toEqual({
-                            txnAOk: true,
-                            txnACode: undefined,
-                            txnBOk: false,
-                            txnBCode: 10,
-                        });
-                        expect(await unrelatedRef.get()).toHaveProperty('exists', false);
+                        if (connection === 'JAVA EMULATOR') {
+                            // Java emulator non-conformance: lacks Wound-Wait, so older txnA's missing-doc
+                            // delete aborts with 10 ABORTED instead of wounding younger txnB like Cloud
+                            // Firestore and the Rust emulator.
+                            expect({
+                                txnAOk: txnAOutcome.ok,
+                                txnACode: txnAOutcome.ok ? undefined : txnAOutcome.code,
+                                txnBOk: txnBOutcome.ok,
+                                txnBCode: txnBOutcome.ok ? undefined : txnBOutcome.code,
+                            }).toEqual({
+                                txnAOk: false,
+                                txnACode: 10,
+                                txnBOk: true,
+                                txnBCode: undefined,
+                            });
+                            expect(await getData(unrelatedRef.get())).toEqual({ value: 'from B' });
+                        } else {
+                            expect({
+                                txnAOk: txnAOutcome.ok,
+                                txnACode: txnAOutcome.ok ? undefined : txnAOutcome.code,
+                                txnBOk: txnBOutcome.ok,
+                                txnBCode: txnBOutcome.ok ? undefined : txnBOutcome.code,
+                            }).toEqual({
+                                txnAOk: true,
+                                txnACode: undefined,
+                                txnBOk: false,
+                                txnBCode: 10,
+                            });
+                            expect(await unrelatedRef.get()).toHaveProperty('exists', false);
+                        }
                     } finally {
                         if (txnA && !txnACommitted) await rawRollback(txnA).catch(() => undefined);
                         if (txnB && !txnBCommitted) await rawRollback(txnB).catch(() => undefined);
@@ -2372,13 +2505,20 @@ describe.each(editions.filter(e => e.concurrencyMode === 'pessimistic'))('$descr
                         });
                         assert(txnAOutcome.ok && txnBOutcome.ok);
 
-                        expect(commitTimeNs(txnAOutcome.value)).toBeLessThan(commitTimeNs(txnBOutcome.value));
+                        if (connection === 'JAVA EMULATOR') {
+                            // Java emulator non-conformance: omits commitTime on empty-write CommitResponse
+                            // instead of reporting commitTime(A) < commitTime(B) like Cloud Firestore and the
+                            // Rust emulator.
+                            expect(txnAOutcome.value.commitTime ?? null).toBeNull();
+                        } else {
+                            expect(commitTimeNs(txnAOutcome.value)).toBeLessThan(commitTimeNs(txnBOutcome.value));
 
-                        const snapAtA = await fs.firestore.runTransaction(txn => txn.get(doc1), {
-                            readOnly: true,
-                            readTime: commitTimeToTimestamp(txnAOutcome.value),
-                        });
-                        expect(readData(snapAtA.data())).toEqual({ value: 'initial' });
+                            const snapAtA = await fs.firestore.runTransaction(txn => txn.get(doc1), {
+                                readOnly: true,
+                                readTime: commitTimeToTimestamp(txnAOutcome.value),
+                            });
+                            expect(readData(snapAtA.data())).toEqual({ value: 'initial' });
+                        }
 
                         const snapAtB = await fs.firestore.runTransaction(txn => txn.get(doc1), {
                             readOnly: true,
