@@ -33,9 +33,11 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Code, Request, Response, Result, Status, async_trait, codec::CompressionEncoding};
 use tracing::{Instrument, Level, Span, debug, debug_span, field::display, instrument};
 use utils::error_in_stream;
+pub use write_stream::write_stream;
 
 #[macro_use]
 mod utils;
+mod write_stream;
 
 const MAX_MESSAGE_SIZE: usize = 50 * 1024 * 1024;
 const MAX_PIPELINE_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -851,16 +853,19 @@ impl Firestore for FirestoreEmulator {
     }
 
     /// Server streaming response type for the Write method.
-    type WriteStream = tonic::Streaming<WriteResponse>;
+    type WriteStream = BoxStream<'static, Result<WriteResponse>>;
 
     /// Streams batches of document updates and deletes, in order. This method is
     /// only available via gRPC or WebChannel (not REST).
     #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]
     async fn write(
         &self,
-        _request: Request<tonic::Streaming<WriteRequest>>,
+        request: Request<tonic::Streaming<WriteRequest>>,
     ) -> Result<Response<Self::WriteStream>> {
-        unimplemented!("write");
+        Ok(Response::new(Box::pin(write_stream(
+            self.project,
+            request.into_inner(),
+        ))))
     }
 
     /// Server streaming response type for the Listen method.
