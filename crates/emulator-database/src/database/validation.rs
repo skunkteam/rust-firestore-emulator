@@ -38,6 +38,8 @@ pub(crate) enum ValidatedWriteOperation {
         update_transforms: Vec<ValidatedFieldTransform>,
     },
     Delete,
+    /// Only checks the precondition; the document stays as it is.
+    Verify,
 }
 
 #[derive(Debug)]
@@ -60,7 +62,7 @@ pub(crate) enum ValidatedTransformOp {
 pub(crate) fn write_operation_doc_name(op: &write::Operation) -> &str {
     match op {
         write::Operation::Update(doc) => &doc.name,
-        write::Operation::Delete(name) => name,
+        write::Operation::Delete(name) | write::Operation::Verify(name) => name,
         write::Operation::Transform(trans) => &trans.document,
     }
 }
@@ -100,6 +102,11 @@ impl ValidatedWrite {
                 unimplemented_option!(write.update_mask);
                 unimplemented_collection!(write.update_transforms);
                 ValidatedWriteOperation::Delete
+            }
+            write::Operation::Verify(_) => {
+                unimplemented_option!(write.update_mask);
+                unimplemented_collection!(write.update_transforms);
+                ValidatedWriteOperation::Verify
             }
             write::Operation::Transform(_) => crate::unimplemented!("transform"),
         };

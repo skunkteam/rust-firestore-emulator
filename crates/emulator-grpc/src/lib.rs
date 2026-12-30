@@ -229,7 +229,7 @@ fn check_doc_belongs_to_db(doc_ref: &DocumentRef, expected_db: &RootRef) -> Resu
 fn check_write_database(write: &Write, expected_db: &RootRef) -> Result<()> {
     let name = match &write.operation {
         Some(write::Operation::Update(doc)) => &doc.name,
-        Some(write::Operation::Delete(name)) => name,
+        Some(write::Operation::Delete(name) | write::Operation::Verify(name)) => name,
         Some(write::Operation::Transform(trans)) => &trans.document,
         None => return Ok(()),
     };
