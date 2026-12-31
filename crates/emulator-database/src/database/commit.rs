@@ -449,6 +449,8 @@ impl FirestoreDatabase {
             let persists = match write.operation {
                 ValidatedWriteOperation::Update { .. } => true,
                 ValidatedWriteOperation::Delete => false,
+                // Leaves the document as the preceding writes staged it.
+                ValidatedWriteOperation::Verify => continue,
             };
             last_write_persists.insert(&write.doc_ref, persists);
         }
@@ -583,6 +585,7 @@ impl FirestoreDatabase {
                 debug!(name = %document.name, "Delete");
                 document.stage_delete(commit_time);
             }
+            ValidatedWriteOperation::Verify => debug!(name = %document.name, "Verify"),
         }
         Ok(transform_results)
     }

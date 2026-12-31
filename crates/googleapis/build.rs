@@ -9,14 +9,18 @@ use prost_types::{
     field_descriptor_proto::{Label, Type},
 };
 
-/// Strips `prost-build`'s derived `PartialEq` from `Value`, `value::ValueType`, and `LatLng`
-/// so `crate::value_ext` can implement Firestore-semantic equality (`1 == 1.0`, `-0.0 == +0.0`,
-/// `NaN == NaN`) consistent with `Ord` (`a == b` iff `a.cmp(b) == Equal`).
+/// Applies exact string replacements to generated code. Used for:
 ///
-/// This string replacement is coupled to `prost-build`'s exact generated `#[derive(...)]`
-/// attribute order and formatting; the `assert_eq!` fails the build immediately if a future
-/// `prost-build` upgrade alters that layout (#234).
-fn strip_partial_eq_derives(path: &Path, replacements: &[(&str, &str)]) {
+/// - Stripping `prost-build`'s derived `PartialEq` from `Value`, `value::ValueType`, and `LatLng`
+///   so `crate::value_ext` can implement Firestore-semantic equality (`1 == 1.0`, `-0.0 == +0.0`,
+///   `NaN == NaN`) consistent with `Ord` (`a == b` iff `a.cmp(b) == Equal`).
+/// - Adding `Write.operation.verify` (`string`, tag 5), which the published protos omit but the web
+///   and mobile client SDKs send for every document a transaction read without writing it.
+///
+/// These replacements are coupled to `prost-build`'s exact generated attribute order and
+/// formatting; the `assert_eq!` fails the build immediately if a future `prost-build` upgrade
+/// alters that layout (#234).
+fn replace_generated(path: &Path, replacements: &[(&str, &str)]) {
     let mut contents = fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
     for &(target, replacement) in replacements {
@@ -370,7 +374,7 @@ fn main() {
 
     assert_extern_message_descriptors(&descriptor_path);
     let v1_path = out_dir.join("google.firestore.v1.rs");
-    strip_partial_eq_derives(
+    replace_generated(
         &v1_path,
         &[
             (
@@ -380,6 +384,18 @@ fn main() {
             (
                 "    #[derive(Clone, PartialEq, ::prost::Oneof)]\n    pub enum ValueType",
                 "    #[derive(Clone, ::prost::Oneof)]\n    pub enum ValueType",
+            ),
+            (
+                "oneof = \"write::Operation\", tags = \"1, 2, 6\"",
+                "oneof = \"write::Operation\", tags = \"1, 2, 5, 6\"",
+            ),
+            (
+                "        /// Applies a transformation to a document.\n        #[prost(message, \
+                 tag = \"6\")]",
+                "        /// A document name whose `current_document` precondition is checked \
+                 without writing.\n        #[prost(string, tag = \"5\")]\n        \
+                 Verify(::prost::alloc::string::String),\n        /// Applies a transformation to \
+                 a document.\n        #[prost(message, tag = \"6\")]",
             ),
         ],
     );
@@ -391,7 +407,7 @@ fn main() {
         ],
     );
     assert_boxed_function_value(&v1_path);
-    strip_partial_eq_derives(
+    replace_generated(
         &out_dir.join("google.r#type.rs"),
         &[(
             "#[derive(Clone, Copy, PartialEq, ::prost::Message)]\npub struct LatLng",

@@ -747,3 +747,45 @@ async fn batch_write_rejects_duplicate_documents_and_handles_empty_and_mixed_dis
         &fields!({ "v": 2i64 }),
     );
 }
+
+/// The client SDKs send a `verify` for every document a transaction read but did not write.
+#[gtest]
+#[tokio::test]
+async fn verify_checks_the_precondition_without_writing() {
+    let mut db = TestEnv::new().build_db();
+    let doc = db.put("c/a", fields!({ "v": 1i64 })).await.unwrap();
+    let read_at = doc.update_time.unwrap();
+
+    db.commit_writes(
+        WriteBatchSpec::new()
+            .verify("c/a", Some(pre_update_time(read_at)))
+            .verify("c/missing", Some(pre_exists(false)))
+            .put("c/b", fields!({ "v": 1i64 })),
+    )
+    .await
+    .expect("both preconditions hold");
+    expect_eq!(db.get("c/a").await.unwrap(), doc);
+    assert_status_code(db.get("c/missing").await, Code::NotFound);
+
+    // A document created earlier in the same commit is still stored.
+    db.commit_writes(
+        WriteBatchSpec::new()
+            .put("c/new", fields!({ "v": 1i64 }))
+            .verify("c/new", Some(pre_exists(true))),
+    )
+    .await
+    .unwrap();
+    db.get("c/new").await.expect("stored");
+
+    db.put("c/a", fields!({ "v": 2i64 })).await.unwrap();
+    assert_status_code(
+        db.commit_writes(
+            WriteBatchSpec::new()
+                .put("c/skipped", fields!({ "v": 1i64 }))
+                .verify("c/a", Some(pre_update_time(read_at))),
+        )
+        .await,
+        Code::FailedPrecondition,
+    );
+    assert_status_code(db.get("c/skipped").await, Code::NotFound);
+}

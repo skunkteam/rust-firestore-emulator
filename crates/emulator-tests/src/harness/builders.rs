@@ -616,6 +616,16 @@ impl WriteBatchSpec {
         self
     }
 
+    pub(crate) fn verify(mut self, rel_doc: &str, current_document: Option<Precondition>) -> Self {
+        self.writes.push(Write {
+            update_mask: None,
+            update_transforms: vec![],
+            current_document,
+            operation: Some(write::Operation::Verify(doc_path(rel_doc))),
+        });
+        self
+    }
+
     pub(crate) fn standalone_transform(
         mut self,
         rel_doc: &str,
